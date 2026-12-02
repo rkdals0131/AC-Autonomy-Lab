@@ -54,6 +54,15 @@ PARAM_SPACE: list[ParamSpec] = [
                                          "and ramps to 1 over the course's ramp window (skidpad: first right lap)"),
     ParamSpec("dip0", 0.5, 1.0, 1.0, doc="speed dip after a transition (skidpad: from the crossing into the first "
                                         "left lap): lateral acceleration drops to this fraction and ramps back"),
+    # limit-cornering driver (trim.py)
+    ParamSpec("tr_lambda", 2.0, 15.0, 6.0, doc="trim: lateral error decays over about this distance (m)"),
+    ParamSpec("tr_zeta", 0.3, 1.5, 0.8, doc="trim: damping ratio of the lateral error"),
+    ParamSpec("tr_ki", 0.0, 0.06, 0.02, doc="trim: integral of lateral error into the curvature (1/(m^2 s))"),
+    ParamSpec("tr_kr", 0.0, 0.15, 0.04, doc="trim: yaw-rate feedback (rad of steer per rad/s)"),
+    ParamSpec("tr_preview", 0.0, 0.3, 0.08, doc="trim: path curvature taken this far ahead in time (s)"),
+    ParamSpec("alpha_cap", 4.0, 10.0, 7.0, doc="trim: front slip angle above which speed is cut and steer not added "
+                                              "(deg)"),
+    ParamSpec("k_alpha", 0.0, 2.0, 0.5, doc="trim: speed target cut per degree of front slip above the cap (m/s)"),
     # straight-line launch (acceleration event)
     ParamSpec("launch_thr", 0.2, 1.0, 1.0, doc="launch: throttle at the start of the ramp"),
     ParamSpec("launch_ramp_s", 0.0, 1.5, 0.0, doc="launch: time to ramp the throttle to 1 (s)"),

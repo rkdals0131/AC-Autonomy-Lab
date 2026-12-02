@@ -144,9 +144,14 @@ class SkidpadCourse:
                    "k_dv", "dv_band"]
     RAMP_END = 0.75   # ramps end this far into the first (untimed) lap of each circle
 
+    TRIM_PARAMS = ["line", "a_lat", "alpha_cap", "k_alpha", "tr_lambda", "tr_ki", "k_us"]
+
     def __init__(self, geo: SkidpadGeometry, vehicle: VehicleInfo, clearance_m: float = 0.10,
-                 cone_radius_m: float = 0.12, run_out_m: float = 25.0):
+                 cone_radius_m: float = 0.12, run_out_m: float = 25.0, driver: str = "path"):
         self.geo, self.vehicle = geo, vehicle
+        self.driver = driver
+        if driver == "trim":
+            self.param_names = list(self.TRIM_PARAMS)
         self.track_id = geo.track_id
         margin = vehicle.half_width_m + cone_radius_m + clearance_m
         self.r_min = geo.r_inner + margin
@@ -202,12 +207,19 @@ class SkidpadCourse:
         x, y, yaw = path.pose_at(0.0)
         return x, y, yaw
 
+    def make_driver(self, path: Route, vehicle: VehicleInfo, params: dict):
+        if self.driver == "trim":
+            from trim import TrimDriver
+            return TrimDriver(path, vehicle, params)
+        from driver import PathDriver
+        return PathDriver(path, vehicle, params)
+
     def make_timer(self, path: Route) -> "SkidpadTimer":
         return SkidpadTimer(self, path)
 
     def meta(self) -> dict:
         g = self.geo
-        return {"event": "skidpad", "c_right": g.c_right.round(3).tolist(), "c_left": g.c_left.round(3).tolist(),
+        return {"event": "skidpad", "driver": self.driver, "c_right": g.c_right.round(3).tolist(), "c_left": g.c_left.round(3).tolist(),
                 "r_inner": round(g.r_inner, 3), "r_outer": round(g.r_outer, 3), "half_d": round(g.half_d, 3),
                 "r_path_range": [round(self.r_min, 3), round(self.r_max, 3)]}
 
