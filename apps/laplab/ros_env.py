@@ -14,7 +14,7 @@ import time
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
-from ac_msgs.msg import DriveCommand, DriveState, SimCommandResult, VehicleState
+from ac_msgs.msg import DriveCommand, DriveState, SimCommandResult, VehicleState, WheelState
 from ac_msgs.srv import DriveControl, SimCommand
 from nav_msgs.msg import Odometry
 from std_msgs.msg import String
@@ -54,12 +54,14 @@ class AcRosEnv:
         self.odom: Odometry | None = None
         self.odom_count = 0
         self.vs: VehicleState | None = None
+        self.wheels: WheelState | None = None
         self.ds: DriveState | None = None
         self.config: dict | None = None
         self.sim_results: dict[int, SimCommandResult] = {}
         n.create_subscription(Odometry, "/ac/ground_truth/ego/odom", self._on_odom, rel)
         n.create_subscription(VehicleState, "/ac/vehicle/state", lambda m: setattr(self, "vs", m), rel)
         n.create_subscription(DriveState, "/ac/drive/state", lambda m: setattr(self, "ds", m), rel)
+        n.create_subscription(WheelState, "/ac/wheels/state", lambda m: setattr(self, "wheels", m), rel)
         n.create_subscription(SimCommandResult, "/ac/sim/command_result",
                               lambda m: self.sim_results.__setitem__(m.command_id, m),
                               QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE))
@@ -116,11 +118,14 @@ class AcRosEnv:
                 "car_id": self.vs.car_id or self.config.get("car_id", "")}
 
     def obs(self) -> Obs:
-        m, vs = self.odom, self.vs
+        m, vs, w = self.odom, self.vs, self.wheels
         tw = m.twist.twist
         return Obs(t=_stamp(m.header), x=m.pose.pose.position.x, y=m.pose.pose.position.y,
                    yaw=_yaw(m.pose.pose.orientation), vx=tw.linear.x, vy=tw.linear.y, yaw_rate=tw.angular.z,
-                   gear=int(vs.gear) if vs else 1, rpm=float(vs.rpm) if vs else 0.0)
+                   gear=int(vs.gear) if vs else 1, rpm=float(vs.rpm) if vs else 0.0,
+                   slip_ratio=tuple(float(v) for v in w.slip_ratio) if w else None,
+                   slip_angle_deg=tuple(float(v) for v in w.slip_angle_deg) if w else None,
+                   wheel_load_n=tuple(float(v) for v in w.load_n) if w else None)
 
     def _publish(self, c: Command) -> None:
         msg = DriveCommand()

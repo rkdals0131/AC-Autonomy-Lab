@@ -35,7 +35,7 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
             c = cmd or Command()
             traj.append([round(obs.t - t_start, 3), round(obs.x, 3), round(obs.y, 3), round(obs.speed, 3),
                          round(c.steer, 3), round(c.throttle, 3), round(c.brake, 3), round(timer.lateral(obs), 3),
-                         round(obs.yaw_rate, 3), round(obs.vy, 3)])
+                         round(obs.yaw_rate, 3), round(obs.vy, 3), *_wheel_cols(obs)])
         if timer.done:
             break
         cmd = driver.act(obs)
@@ -44,7 +44,8 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
     out = timer.result()
     out["predicted_s"] = round(driver.predicted_time(), 3)
     if traj:
-        out["traj_fields"] = ["t", "x", "y", "v", "steer", "throttle", "brake", "d", "yaw_rate", "vy"]
+        out["traj_fields"] = ["t", "x", "y", "v", "steer", "throttle", "brake", "d", "yaw_rate", "vy",
+                              "sa_f", "sa_r", "sr_f", "sr_r"]
         out["traj"] = traj
 
     # Stop (keep steering along the path), then give control back. The score is already decided:
@@ -63,6 +64,15 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
     env.release()
     out["wall_s"] = round(time.time() - wall0, 2)
     return out
+
+
+def _wheel_cols(o) -> list[float]:
+    """Mean front/rear slip angle (deg) and slip ratio; zeros without wheel data."""
+    if not o.slip_angle_deg or not o.slip_ratio:
+        return [0.0, 0.0, 0.0, 0.0]
+    a, r = o.slip_angle_deg, o.slip_ratio
+    return [round(0.5 * (a[0] + a[1]), 2), round(0.5 * (a[2] + a[3]), 2),
+            round(0.5 * (r[0] + r[1]), 3), round(0.5 * (r[2] + r[3]), 3)]
 
 
 def result_line(res: dict) -> str:

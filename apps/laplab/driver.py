@@ -47,7 +47,20 @@ PARAM_SPACE: list[ParamSpec] = [
     ParamSpec("k_cte", 0.0, 3.0, 1.0, doc="cross-track damping gain"),
     ParamSpec("kp_speed", 0.1, 1.5, 0.4, log=True, doc="speed PI proportional gain (1/(m/s))"),
     ParamSpec("k_us", 0.0, 0.006, 0.0, doc="understeer feedforward: extra steer per lateral accel (rad/(m/s^2))"),
+    ParamSpec("k_dv", 0.0, 6.0, 0.0, doc="limit governor: speed target cut (m/s) per m the car runs wide of the path "
+                                         "beyond dv_band in a corner"),
+    ParamSpec("dv_band", 0.0, 0.6, 0.2, doc="limit governor: running wide by less than this is tolerated (m)"),
+    ParamSpec("ramp0", 0.5, 1.0, 1.0, doc="limit seeking: lateral acceleration starts at this fraction of a_lat "
+                                         "and ramps to 1 over the course's ramp window (skidpad: first lap)"),
+    # straight-line launch (acceleration event)
+    ParamSpec("launch_thr", 0.2, 1.0, 1.0, doc="launch: throttle at the start of the ramp"),
+    ParamSpec("launch_ramp_s", 0.0, 1.5, 0.0, doc="launch: time to ramp the throttle to 1 (s)"),
+    ParamSpec("tc_slip", 0.03, 0.4, 0.15, doc="traction control: target slip ratio of the driven wheels"),
+    ParamSpec("tc_gain", 0.0, 20.0, 0.0, doc="traction control: throttle cut per unit slip above the target "
+                                              "(0 = off)"),
 ]
+CIRCUIT_PARAMS = ["line", "a_lat", "a_acc", "a_brake", "v_max", "t_preview", "la_min", "la_gain", "k_cte",
+                  "kp_speed", "k_us"]
 PARAM_BY_NAME = {p.name: p for p in PARAM_SPACE}
 
 
@@ -93,6 +106,10 @@ class Obs:
     yaw_rate: float = 0.0
     gear: int = 1
     rpm: float = 0.0
+    # wheels FL, FR, RL, RR (None when the environment has no wheel data)
+    slip_ratio: tuple | None = None
+    slip_angle_deg: tuple | None = None
+    wheel_load_n: tuple | None = None
 
     @property
     def speed(self) -> float:
@@ -116,7 +133,7 @@ class DriverState:
     v_target: float = 0.0
 
 
-def speed_profile(track, a_lat: float, a_acc: float, a_brake: float, v_max: float,
+def speed_profile(track, a_lat, a_acc: float, a_brake: float, v_max: float,
                   v_min: float = 3.0) -> np.ndarray:
     """Speed profile: grip limit sqrt(a_lat/|k|), then braking (backward) and acceleration (forward) passes.
     Closed tracks wrap around; open routes start from v_min and end free."""
@@ -151,7 +168,12 @@ class PathDriver:
         self.vehicle = vehicle
         self.params = {**default_params(), **(params or {})}
         p = self.params
-        self.profile = speed_profile(track, p["a_lat"], p["a_acc"], p["a_brake"], p["v_max"])
+        a_lat = p["a_lat"]
+        rw = getattr(track, "ramp_window", None)
+        if rw is not None and p["ramp0"] < 1.0:  # approach the grip limit from below
+            f = np.clip((track.s - rw[0]) / max(rw[1] - rw[0], 1e-6), 0.0, 1.0)
+            a_lat = p["a_lat"] * (p["ramp0"] + (1.0 - p["ramp0"]) * f)
+        self.profile = speed_profile(track, a_lat, p["a_acc"], p["a_brake"], p["v_max"])
         self.state = DriverState()
         self.stop_mode = False
 
@@ -182,6 +204,11 @@ class PathDriver:
 
         # speed: profile value a little ahead (actuator/latency preview), PI to throttle/brake
         v_t = 0.0 if self.stop_mode else trk.interp(self.profile, pr.s + v * p["t_preview"])
+        if p["k_dv"] > 0.0 and not self.stop_mode:
+            k_here = trk.interp(trk.curvature, pr.s)
+            if abs(k_here) > 1e-3:  # running wide in a corner: the car is past its grip at this speed
+                e_out = -math.copysign(1.0, k_here) * pr.d
+                v_t = max(v_t - p["k_dv"] * max(0.0, e_out - p["dv_band"]), 0.5 * v_t)
         st.v_target = v_t
         dt = 0.0 if st.last_t is None else o.t - st.last_t
         st.last_t = o.t

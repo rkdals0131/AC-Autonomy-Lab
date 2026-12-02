@@ -231,5 +231,52 @@ class SkidpadTests(unittest.TestCase):
             self.assertLess(best["cost"], 100.0)
 
 
+class AccelTests(unittest.TestCase):
+    def setUp(self):
+        from accel import AccelCourse
+        from envs import KinematicConfig
+        self.env = KinematicEnv(cfg=KinematicConfig(a_drive_max=12.0, traction_mps2=8.0))
+        self.course = AccelCourse.standard(self.env.vehicle)
+
+    def drive(self, **over):
+        params = {**default_params(), **over}
+        path = self.course.path(params)
+        drv = self.course.make_driver(path, self.env.vehicle, params)
+        return run_episode(self.env, drv, self.course.make_timer(path), self.course.start_pose(path),
+                           EpisodeConfig(traj_hz=0))
+
+    def test_standing_start_is_timed_from_the_line(self):
+        res = self.drive()
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(res["cones_hit"], [])
+        t = res["lap_times"][0]
+        self.assertTrue(3.0 < t < 8.0, t)
+        self.assertLess(res["splits"]["10m"], res["splits"]["20m"])
+        # the car is staged 0.30 m behind the line: the clock starts with some speed already
+        start = self.course.start_pose(self.course.path({}))
+        self.assertAlmostEqual(float(np.dot(np.array(start[:2]) - self.course.start_line, self.course.dir)),
+                               -(self.env.vehicle.front_m + 0.30), places=6)
+
+    def test_traction_control_beats_wheelspin(self):
+        spin = self.drive(tc_gain=0.0)
+        tc = self.drive(tc_gain=6.0, tc_slip=0.08)
+        self.assertEqual((spin["status"], tc["status"]), ("ok", "ok"))
+        self.assertLess(tc["cost"], spin["cost"] - 0.05)
+
+    def test_launch_course_on_the_skidpad_axis(self):
+        from accel import AccelCourse
+        from skidpad import SkidpadGeometry
+        geo = SkidpadGeometry.standard()
+        c = AccelCourse.launch_on_skidpad(geo, self.env.vehicle, length_m=20.0)
+        path = c.path({})
+        # straight through the crossing, away from both rings' inner cones
+        d = np.abs((path.xy - geo.crossing) @ c.normal)
+        self.assertLess(float(d.max()), 1e-6)
+        res = run_episode(self.env, c.make_driver(path, self.env.vehicle, default_params()), c.make_timer(path),
+                          c.start_pose(path), EpisodeConfig(traj_hz=0))
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(res["cones_hit"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

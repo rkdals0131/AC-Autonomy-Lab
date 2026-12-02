@@ -33,6 +33,7 @@ class Route:
                           else self._curvature())
         self.width_l = np.full(self.n, 50.0)
         self.width_r = np.full(self.n, 50.0)
+        self.ramp_window: tuple[float, float] | None = None  # (s0, s1): where the driver may ramp up to the limit
 
     def _curvature(self) -> np.ndarray:
         h = self.seg_heading

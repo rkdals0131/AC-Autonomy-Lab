@@ -5,7 +5,8 @@
 """
 from __future__ import annotations
 
-from driver import Obs, VehicleInfo
+from accel import AccelCourse
+from driver import CIRCUIT_PARAMS, Obs, VehicleInfo
 from line import Lines, path_track, plan_lines
 from skidpad import SkidpadCourse, SkidpadGeometry
 from timing import LapTimer, TimingConfig, episode_cost
@@ -15,6 +16,7 @@ from track import Track, oval_track
 class CircuitCourse:
     """Closed track (endurance/trackdrive style): timed lap(s) from a standing start behind the line."""
     kind = "circuit"
+    param_names = CIRCUIT_PARAMS
 
     def __init__(self, track: Track, vehicle: VehicleInfo, laps: int = 1, objective: str = "sum",
                  start_offset_m: float = 6.0, slalom: str = "alternate"):
@@ -76,13 +78,25 @@ class CircuitTimer:
         return out
 
 
+EVENTS = ("auto", "circuit", "skidpad", "accel", "launch")
+
+
 def make_course(track_id: str, vehicle: VehicleInfo, laps: int = 1, objective: str = "sum",
-                start_offset_m: float = 6.0, slalom: str = "alternate", reverse: bool | None = None):
+                start_offset_m: float = 6.0, slalom: str = "alternate", reverse: bool | None = None,
+                event: str = "auto", accel_length_m: float | None = None):
+    """track_id: a tracks/<id>.json, or synthetic 'oval', 'skidpad_std', 'accel_std'.
+    event 'auto' picks from the id; 'launch' is a short straight sprint on a skidpad map's entry axis."""
     tid = track_id.lower()
-    if tid == "oval":
-        return CircuitCourse(oval_track(), vehicle, laps, objective, start_offset_m, slalom)
-    if tid == "skidpad_std":
-        return SkidpadCourse(SkidpadGeometry.standard(), vehicle)
-    if "skidpad" in tid:
-        return SkidpadCourse(SkidpadGeometry.load(track_id), vehicle)
-    return CircuitCourse(Track.load(track_id, reverse=reverse), vehicle, laps, objective, start_offset_m, slalom)
+    if event == "auto":
+        event = ("accel" if "accel" in tid else "skidpad" if "skidpad" in tid else "circuit")
+    if event == "accel":
+        if tid != "accel_std":
+            raise ValueError("acceleration from a track file is not supported yet; use --track accel_std")
+        return AccelCourse.standard(vehicle, length_m=accel_length_m or 75.0)
+    if event in ("skidpad", "launch"):
+        geo = SkidpadGeometry.standard() if tid == "skidpad_std" else SkidpadGeometry.load(track_id)
+        if event == "launch":
+            return AccelCourse.launch_on_skidpad(geo, vehicle, length_m=accel_length_m or 20.0)
+        return SkidpadCourse(geo, vehicle)
+    track = oval_track() if tid == "oval" else Track.load(track_id, reverse=reverse)
+    return CircuitCourse(track, vehicle, laps, objective, start_offset_m, slalom)

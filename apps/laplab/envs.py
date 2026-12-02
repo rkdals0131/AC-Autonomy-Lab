@@ -32,6 +32,9 @@ class KinematicConfig:
     drag_coef: float = 0.0012      # a_drag = c v^2
     steer_tau_s: float = 0.08      # first-order steering actuator lag
     v_top: float = 33.0
+    # toy traction model of the driven (rear) axle: past `traction_mps2` the wheels spin, the slip ratio rises
+    # and the drive force falls off (peak at slip 0.1), so launch control and traction control matter
+    traction_mps2: float = 9.0
 
 
 class KinematicEnv:
@@ -43,6 +46,7 @@ class KinematicEnv:
         self.cfg = cfg or KinematicConfig()
         self.t = 0.0
         self.x = self.y = self.yaw = self.v = self.delta = self.r = 0.0
+        self.slip = 0.0
 
     def reset(self, x: float, y: float, yaw: float) -> Obs:
         self.x, self.y, self.yaw = x, y, yaw
@@ -64,6 +68,12 @@ class KinematicEnv:
         usage = min(1.0, abs(a_y) / c.grip_mps2)
         long_avail = c.grip_mps2 * math.sqrt(max(0.0, 1.0 - usage * usage))
         a_drive = min(c.a_drive_max, c.power_per_mass / max(v, 1.0)) * max(0.0, min(1.0, cmd.throttle))
+        trac = min(c.traction_mps2, long_avail)
+        if a_drive > trac > 0.0:  # wheelspin: past the peak of the tyre curve
+            self.slip = 0.1 + 0.5 * (a_drive / trac - 1.0)
+            a_drive = trac * max(0.6, 1.0 - 0.8 * (self.slip - 0.1))
+        else:
+            self.slip = 0.1 * a_drive / trac if trac > 0.0 else 0.0
         a_brk = c.a_brake_max * max(0.0, min(1.0, cmd.brake)) if v > 0.01 else 0.0
         a_x = max(-long_avail, min(long_avail, a_drive - a_brk)) - c.drag_coef * v * v
         self.v = max(0.0, min(c.v_top, v + a_x * dt))
@@ -81,4 +91,5 @@ class KinematicEnv:
         pass
 
     def _obs(self) -> Obs:
-        return Obs(t=self.t, x=self.x, y=self.y, yaw=self.yaw, vx=self.v, vy=0.0, yaw_rate=self.r, gear=1, rpm=0.0)
+        return Obs(t=self.t, x=self.x, y=self.y, yaw=self.yaw, vx=self.v, vy=0.0, yaw_rate=self.r, gear=1, rpm=0.0,
+                   slip_ratio=(0.0, 0.0, self.slip, self.slip))

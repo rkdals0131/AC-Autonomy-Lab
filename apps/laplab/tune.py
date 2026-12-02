@@ -28,10 +28,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cmaes import CMAES  # noqa: E402
-from courses import make_course  # noqa: E402
+from courses import EVENTS, make_course  # noqa: E402
 from driver import (PARAM_BY_NAME, PARAM_SPACE, PathDriver, VehicleInfo, default_params,  # noqa: E402
                     params_from_unit, unit_from_params)
-from envs import Interrupted, KinematicEnv  # noqa: E402
+from envs import Interrupted, KinematicConfig, KinematicEnv  # noqa: E402
 from episode import EpisodeConfig, result_line, run_episode  # noqa: E402
 from track import REPO, TRACKS_DIR  # noqa: E402
 
@@ -86,7 +86,8 @@ def evaluate(env, course, vehicle, params, ep_cfg, retries: int = 3) -> dict:
     last = ""
     for attempt in range(retries):
         path = course.path(params)
-        drv = PathDriver(path, vehicle, params)
+        drv = (course.make_driver(path, vehicle, params) if hasattr(course, "make_driver")
+               else PathDriver(path, vehicle, params))
         try:
             res = run_episode(env, drv, course.make_timer(path), course.start_pose(path), ep_cfg)
             res["attempts"] = attempt + 1
@@ -157,11 +158,15 @@ def write_report(sess: Session, meta: dict, names: list[str]) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--env", choices=["ros", "kinematic"], default="ros")
-    ap.add_argument("--track", default="", help="track id (tracks/<id>.json), 'oval' or 'skidpad_std' "
-                                                "(synthetic, kinematic only); ros: defaults to the game's track")
+    ap.add_argument("--track", default="", help="track id (tracks/<id>.json), or synthetic 'oval', 'skidpad_std', "
+                                                "'accel_std' (kinematic only); ros: defaults to the game's track")
+    ap.add_argument("--event", choices=EVENTS, default="auto",
+                    help="auto: from the track id; launch: short sprint on a skidpad map's entry axis")
+    ap.add_argument("--accel-length", type=float, default=0.0, help="accel/launch: timed length (m)")
     ap.add_argument("--session", default="")
     ap.add_argument("--output-root", default=str(REPO / "bridge" / "recordings" / "laptune"))
-    ap.add_argument("--params", default="all", help="comma-separated subset of: " + ", ".join(PARAM_BY_NAME))
+    ap.add_argument("--params", default="auto", help="'auto' (the course's own list), 'all', or a comma-separated "
+                                                     "subset of: " + ", ".join(PARAM_BY_NAME))
     ap.add_argument("--init", default="", help="JSON file with starting parameters (e.g. a previous best.json)")
     ap.add_argument("--set", default="", help="fixed overrides, e.g. 'v_max=20,k_cte=1.2'")
     ap.add_argument("--popsize", type=int, default=0)
@@ -182,10 +187,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-traj", action="store_true")
     args = ap.parse_args(argv)
 
-    names = list(PARAM_BY_NAME) if args.params == "all" else [n.strip() for n in args.params.split(",") if n.strip()]
-    bad = [n for n in names if n not in PARAM_BY_NAME]
-    if bad:
-        ap.error(f"unknown parameters: {bad}")
     reverse = None if args.reverse == "auto" else args.reverse == "yes"
 
     # ---- environment and course
@@ -209,11 +210,22 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_NOT_READY
         vehicle = env.vehicle
     else:
-        env = KinematicEnv()
         track_id = args.track or "oval"
+        accel = args.event in ("accel", "launch") or (args.event == "auto" and "accel" in track_id.lower())
+        env = KinematicEnv(cfg=KinematicConfig(a_drive_max=12.0, traction_mps2=8.0) if accel else None)
         vehicle = env.vehicle
     course = make_course(track_id, vehicle, laps=args.laps, objective=args.objective,
-                         start_offset_m=args.start_offset, slalom=args.slalom, reverse=reverse)
+                         start_offset_m=args.start_offset, slalom=args.slalom, reverse=reverse, event=args.event,
+                         accel_length_m=args.accel_length or None)
+    if args.params == "auto":
+        names = list(getattr(course, "param_names", PARAM_BY_NAME))
+    elif args.params == "all":
+        names = list(PARAM_BY_NAME)
+    else:
+        names = [n.strip() for n in args.params.split(",") if n.strip()]
+    bad = [n for n in names if n not in PARAM_BY_NAME]
+    if bad:
+        ap.error(f"unknown parameters: {bad}")
     for w in course.warnings:
         print(f"course: {w}", flush=True)
     ep_cfg = EpisodeConfig(start_offset_m=args.start_offset, traj_hz=0.0 if args.no_traj else 10.0)
@@ -223,6 +235,9 @@ def main(argv: list[str] | None = None) -> int:
     meta_path = sess.root / "meta.json"
     if meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("params") and meta["params"] != names:  # resuming: the CMA-ES state has these dimensions
+            print(f"resuming with the session's parameters: {', '.join(meta['params'])}", flush=True)
+            names = list(meta["params"])
     else:
         meta = {"session": session, "started": now_iso(), "env": args.env, "track_id": track_id,
                 "length_m": course.length, "car_id": car_id, "params": names, **course.meta()}

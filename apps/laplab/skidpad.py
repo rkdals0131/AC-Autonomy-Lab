@@ -140,6 +140,9 @@ def _ang(c: np.ndarray, p: np.ndarray) -> float:
 
 class SkidpadCourse:
     kind = "skidpad"
+    param_names = ["line", "a_lat", "ramp0", "t_preview", "la_min", "la_gain", "k_cte", "kp_speed", "k_us", "k_dv",
+                   "dv_band"]
+    RAMP_END = 0.75   # the ramp ends this far into the first (untimed) right lap
 
     def __init__(self, geo: SkidpadGeometry, vehicle: VehicleInfo, clearance_m: float = 0.10,
                  cone_radius_m: float = 0.12, run_out_m: float = 25.0):
@@ -172,6 +175,8 @@ class SkidpadCourse:
         t_out = _tangent_point(cL, r, F, ccw=True, arriving=False)
         b = RouteBuilder(*g.start, step=0.25)
         b.line_to(*t_in)
+        s_circle = sum(math.hypot(b.pts[i + 1][0] - b.pts[i][0], b.pts[i + 1][1] - b.pts[i][1])
+                       for i in range(len(b.pts) - 1))
         cw = (_ang(cR, t_in) - _ang(cR, q1)) % (2 * math.pi)
         b.arc(cR[0], cR[1], -(2 * math.pi + cw))
         b.line_to(*q2)
@@ -182,6 +187,7 @@ class SkidpadCourse:
         end = F + self.run_out_m * d
         b.line_to(*end)
         route = b.build(name=f"skidpad r={r:.2f}")
+        route.ramp_window = (s_circle, s_circle + self.RAMP_END * 2 * math.pi * r)
         if len(self._cache) > 64:
             self._cache.clear()
         self._cache[r] = route
