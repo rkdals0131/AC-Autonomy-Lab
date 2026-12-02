@@ -12,6 +12,13 @@ Steering (per frame):
 Speed: the path profile (a_lat, ramp/dip windows) and a speed PI, as in PathDriver, plus a cut of k_alpha m/s per
 degree of filtered front slip angle above alpha_cap. At the front limit the radius is held by the speed.
 
+Pedals at the limit (in game, bang-bang pedals at the grip limit locked the fronts under braking and then spun the
+car on full throttle):
+- friction circle: with lateral acceleration a_y the pedals get what is left, |pedal| <= sqrt(1 - (a_y/a_ref)^2)
+  (at least `PEDAL_FLOOR`), a_ref = a_lat;
+- slew limit on throttle and brake (`PEDAL_RATE` per second);
+- rear guard: rear slip angle above `rear_cap` cuts the throttle (power oversteer).
+
 Needs Obs.slip_angle_deg (game, DynEnv); without wheel data the slip cap is inactive.
 """
 from __future__ import annotations
@@ -23,13 +30,18 @@ from track import wrap_pi
 
 
 class TrimDriver(PathDriver):
-    ALPHA_TAU_S = 0.08      # low-pass on the front slip angle
+    ALPHA_TAU_S = 0.25      # low-pass on the front slip angle (per-frame values swing several degrees)
     IE_MAX = 6.0            # integral clamp (m s)
+    PEDAL_RATE = 3.0        # max pedal change per second (0 -> 1 in a third of a second)
+    PEDAL_FLOOR = 0.25      # pedals always get at least this much
 
     def reset(self) -> None:
         super().reset()
         self.ie = 0.0
         self.alpha_f = 0.0
+        self.alpha_r = 0.0
+        self.thr = 0.0
+        self.brk = 0.0
         self.last_t = None
         self.last_kappa_sign = 0.0
         self.log: dict[str, float] = {}
@@ -54,7 +66,10 @@ class TrimDriver(PathDriver):
 
         a_f = self._front_slip(o)
         if a_f is not None and dt > 0.0:
-            self.alpha_f += (a_f - self.alpha_f) * min(1.0, dt / self.ALPHA_TAU_S)
+            k = min(1.0, dt / self.ALPHA_TAU_S)
+            self.alpha_f += (a_f - self.alpha_f) * k
+            a = o.slip_angle_deg
+            self.alpha_r += (0.5 * (abs(a[2]) + abs(a[3])) - self.alpha_r) * min(1.0, dt / 0.05)
 
         # ---- steering
         e_y = pr.d
@@ -86,7 +101,21 @@ class TrimDriver(PathDriver):
         u = p["kp_speed"] * err + self.KI_SPEED * st.integ
         if self.stop_mode:
             u = min(u, -0.6)
-        throttle, brake = (min(u, 1.0), 0.0) if u >= 0.0 else (0.0, min(-u, 1.0))
+        thr_t, brk_t = (min(u, 1.0), 0.0) if u >= 0.0 else (0.0, min(-u, 1.0))
+        if not self.stop_mode:
+            ay = abs(v * o.yaw_rate)
+            room = math.sqrt(max(0.0, 1.0 - min(1.0, ay / max(p["a_lat"], 1.0)) ** 2))
+            cap = max(self.PEDAL_FLOOR, room)
+            thr_t, brk_t = min(thr_t, cap), min(brk_t, cap)
+            if self.alpha_r > p["rear_cap"]:
+                thr_t = 0.0
+        step = self.PEDAL_RATE * dt if dt > 0.0 else 1.0
+        self.thr += max(-step, min(step, thr_t - self.thr))
+        self.brk += max(-step, min(step, brk_t - self.brk))
+        if self.stop_mode and brk_t > self.brk:
+            self.brk = brk_t                   # stopping: no slew on the brake
+        throttle, brake = self.thr, self.brk
         gear = 1 if (o.gear <= 0 and v_t > 0.2) else -2
-        self.log = {"alpha_f": self.alpha_f, "kappa_des": kappa_des, "ie": self.ie, "v_t": v_t}
+        self.log = {"alpha_f": self.alpha_f, "alpha_r": self.alpha_r, "kappa_des": kappa_des, "ie": self.ie,
+                    "v_t": v_t}
         return Command(steer=steer, throttle=throttle, brake=brake, gear=gear)

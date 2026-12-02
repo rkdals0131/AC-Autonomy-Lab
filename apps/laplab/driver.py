@@ -62,7 +62,8 @@ PARAM_SPACE: list[ParamSpec] = [
     ParamSpec("tr_preview", 0.0, 0.3, 0.08, doc="trim: path curvature taken this far ahead in time (s)"),
     ParamSpec("alpha_cap", 4.0, 10.0, 7.0, doc="trim: front slip angle above which speed is cut and steer not added "
                                               "(deg)"),
-    ParamSpec("k_alpha", 0.0, 2.0, 0.5, doc="trim: speed target cut per degree of front slip above the cap (m/s)"),
+    ParamSpec("k_alpha", 0.0, 2.0, 0.3, doc="trim: speed target cut per degree of front slip above the cap (m/s)"),
+    ParamSpec("rear_cap", 3.0, 12.0, 7.0, doc="trim: rear slip angle above which the throttle is cut (deg)"),
     # straight-line launch (acceleration event)
     ParamSpec("launch_thr", 0.2, 1.0, 1.0, doc="launch: throttle at the start of the ramp"),
     ParamSpec("launch_ramp_s", 0.0, 1.5, 0.0, doc="launch: time to ramp the throttle to 1 (s)"),
