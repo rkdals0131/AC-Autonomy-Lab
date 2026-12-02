@@ -71,3 +71,21 @@ ac_relay (Windows C++20, ROS 2 Jazzy / pixi, ROS_DOMAIN_ID=43)
 | `expose_gt_ids` | false | 디버그 전용. 켜면 `Cone.id`에 GT ID가 실려 SLAM 데이터 연관이 공짜가 됨 |
 
 노이즈를 끄면(`enable_noise=false`) 확률적 효과(검출 확률, 오검출, 색 오류, 노이즈)는 빠지고 가림·지연·캘리브레이션 오차는 그대로 적용됩니다.
+
+## 5. 드라이브 바이 와이어 해제 조건
+
+`ac.overrideCarControls(0)`로 차를 몰 때, 아래 경우 즉시 제어를 놓고 사람에게 돌려줍니다. 사람 개입과 F11로 해제된 경우에는 그 epoch가 잠기므로, 호스트가 다시 arm(새 epoch)해야 재개됩니다.
+
+| 해제 사유 (`disarm_reason`) | 조건 |
+| --- | --- |
+| `1` 시간 초과 | 명령이 `lease_timeout_ms`(기본 200 ms)보다 오래 끊김. 호스트 프로세스가 죽으면 이 경로로 해제 |
+| `2` 사용자 브레이크 | 사람이 밟은 브레이크가 우리가 낸 브레이크 명령(최근 두 프레임 최대값)보다 0.08 이상 큼 |
+| `3` 사용자 조향 | 게임패드 조향 스틱이 0.3초 넘게 0.25 이상 기울어짐 |
+| `4` F11 / 패닉 버튼 | 인게임 F11 또는 앱 창의 패닉 버튼 |
+| `5`/`7` 일시정지·리플레이, `6` 호스트 해제 | 게임 상태 또는 호스트의 disarm 요청 |
+
+판정에 쓰는 입력에 대해 인게임에서 확인한 사항:
+
+- `physics.getCarInputControls()`와 `ac.getControllerSteerValue()`는 override 중에 **우리가 넣은 값**을 돌려줍니다. 페달은 최종값이 max(사람, 명령)이라 명령보다 큰 부분만 사람 입력으로 봅니다. 조향은 사람 값이 완전히 덮이므로 장치를 직접 읽습니다.
+- 조향 개입 감지는 `cfg/controls.ini`의 `INPUT_METHOD=X360`(게임패드)일 때만 동작하며, `[X360] JOYPAD_INDEX`, `STEER_THUMB` 설정을 따릅니다. 휠과 키보드에서는 조향 개입 감지가 꺼지고, 브레이크와 F11로 해제합니다.
+- `/ac/vehicle/state`의 `user_steering`은 게임패드면 스틱 원시값이고, 아니면 AC가 보고하는 값(override 중에는 명령값)입니다. `user_brake`, `user_throttle`은 max(사람, 명령)입니다.

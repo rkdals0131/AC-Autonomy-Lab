@@ -71,6 +71,32 @@ local uiManualPanic = false
 -- epoch, so only a new arm request (a different epoch) may engage again. nil = no latch.
 local latchedEpoch = nil
 local latchedReason = ipc.DISARM_NONE
+-- Our brake command of the frame before last; physics may still be reporting it.
+local prevAppliedBrake = 0.0
+
+-- Raw user steering for takeover detection. While our override is active, both
+-- physics.getCarInputControls().steer and ac.getControllerSteerValue() report the overridden value
+-- (verified in-game), so the device is read directly, as AC's controls.ini configures it.
+-- Gamepads (INPUT_METHOD=X360) are supported; for wheels and keyboard this stays nil and steering
+-- takeover is off (brake takeover and F11 still work).
+local userSteerSource = nil
+local function initUserSteerSource()
+  local ok, cfg = pcall(ac.INIConfig.load, ac.getFolder(ac.FolderID.Cfg) .. '/controls.ini', ac.INIFormat.Default)
+  if not ok or not cfg then return end
+  if cfg:get('HEADER', 'INPUT_METHOD', '') ~= 'X360' then return end
+  local pad = cfg:get('X360', 'JOYPAD_INDEX', 0)
+  local axis = ac.GamepadAxis.LeftThumbX
+  if cfg:get('X360', 'STEER_THUMB', 'LEFT') == 'RIGHT' then axis = ac.GamepadAxis.RightThumbX end
+  userSteerSource = function() return ac.getGamepadAxisValue(pad, axis) end
+end
+pcall(initUserSteerSource)
+
+local function rawUserSteer()
+  if not userSteerSource then return nil end
+  local ok, v = pcall(userSteerSource)
+  if ok and type(v) == 'number' then return v end
+  return nil
+end
 
 -- Dynamic GPU camera slots (demand-driven from ac_relay)
 local sceneRoot = nil
@@ -192,6 +218,7 @@ local function releaseControls(reason)
   end
   armed = false
   appliedGas = 0.0
+  if appliedBrake > prevAppliedBrake then prevAppliedBrake = appliedBrake end
   appliedBrake = 0.0
   appliedSteerNorm = 0.0
   if reason ~= nil then
@@ -467,23 +494,26 @@ local function processDriveCommands(dt)
     return
   end
 
-  -- Human takeover check
+  -- Human takeover check.
+  -- Brake: the input physics sees is max(user, our command), so only braking beyond what we
+  -- commanded in the last two frames counts as the user.
   local rawInput = physics.getCarInputControls()
-  if rawInput then
-    if rawInput.brake > 0.08 then
-      latchDisarm(ipc.DISARM_USER_BRAKE, epoch)
+  if rawInput and rawInput.brake > math.max(appliedBrake, prevAppliedBrake) + 0.08 then
+    latchDisarm(ipc.DISARM_USER_BRAKE, epoch)
+    return
+  end
+  -- Steering: our steer replaces the user's, so read the device itself (see rawUserSteer).
+  local userSteer = rawUserSteer()
+  if userSteer and math.abs(userSteer) > 0.25 then
+    userSteerHoldTime = userSteerHoldTime + dt
+    if userSteerHoldTime > 0.30 then
+      latchDisarm(ipc.DISARM_USER_STEER, epoch)
       return
     end
-    if math.abs(rawInput.steer) > 0.25 then
-      userSteerHoldTime = userSteerHoldTime + dt
-      if userSteerHoldTime > 0.30 then
-        latchDisarm(ipc.DISARM_USER_STEER, epoch)
-        return
-      end
-    else
-      userSteerHoldTime = 0.0
-    end
+  else
+    userSteerHoldTime = 0.0
   end
+  local lastAppliedBrake = appliedBrake
 
   local ctrl = ac.overrideCarControls(0)
   if not ctrl then
@@ -516,6 +546,7 @@ local function processDriveCommands(dt)
     appliedGas = 0.0
     appliedBrake = 0.0
   end
+  prevAppliedBrake = lastAppliedBrake
 
   if bit.band(axesMask, ipc.AXIS_GEAR) ~= 0 then
     if reqGear >= -1 then
@@ -612,7 +643,7 @@ local function publishState()
   stateMm.steer_deg_applied = car.steer
   stateMm.user_gas = rawInput and rawInput.gas or car.gas
   stateMm.user_brake = rawInput and rawInput.brake or car.brake
-  stateMm.user_steer = rawInput and rawInput.steer or 0.0
+  stateMm.user_steer = rawUserSteer() or (rawInput and rawInput.steer) or 0.0
   stateMm.drivetrain_torque_nm = car.drivetrainTorque
   stateMm.drivetrain_power_w = car.drivetrainPower
   stateMm.kers_charge = car.kersCharge
