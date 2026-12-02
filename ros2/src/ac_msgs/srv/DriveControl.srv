@@ -1,0 +1,7 @@
+string owner
+bool arm
+uint8 axes
+---
+bool accepted
+uint64 epoch
+string message

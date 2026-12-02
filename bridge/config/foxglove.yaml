@@ -1,0 +1,21 @@
+foxglove_bridge:
+  ros__parameters:
+    port: 8765
+    topic_whitelist:
+      - '^/ac/camera/[^/]+/preview/.*$'
+      - '^/ac/camera/[^/]+/camera_info$'
+      - '^/ac/lidar/.*$'
+      - '^/ac/ground_truth/.*$'
+      - '^/ac/sensing/.*$'
+      - '^/ac/vehicle/.*$'
+      - '^/ac/wheels/.*$'
+      - '^/ac/imu/.*$'
+      - '^/ac/gnss/.*$'
+      - '^/ac/drive/.*$'
+      - '^/ac/overlay/.*$'
+      - '^/ac/sensors/.*$'
+      - '^/tf$'
+      - '^/tf_static$'
+      - '^/clock$'
+      - '^/diagnostics$'
+    capabilities: [connectionGraph]

@@ -1,0 +1,10 @@
+std_msgs/Header header
+bool armed
+bool override_active
+string owner
+uint64 epoch
+uint64 last_sequence
+uint32 disarm_reason
+float32 applied_steering
+float32 applied_throttle
+float32 applied_brake

@@ -1,0 +1,91 @@
+{
+  "configById": {
+    "3D!fsk_world": {
+      "cameraState": {
+        "perspective": true,
+        "distance": 26,
+        "phi": 58,
+        "thetaOffset": 45,
+        "targetOffset": [0, 0, 0],
+        "fovy": 45
+      },
+      "followTf": "base_link",
+      "followMode": "follow-position",
+      "scene": {
+        "transforms": {
+          "showLabel": true,
+          "axisScale": 0.6
+        }
+      },
+      "topics": {
+        "/ac/ground_truth/cone_markers": { "visible": true },
+        "/ac/ground_truth/track_centerline": { "visible": true },
+        "/ac/sensing/cone_markers": { "visible": true },
+        "/ac/overlay/path": { "visible": true },
+        "/ac/lidar/L_NOSE/preview/points": {
+          "visible": true,
+          "pointSize": 4,
+          "colorMode": "colormap",
+          "colorField": "range",
+          "colorMap": "turbo",
+          "minValue": 0,
+          "maxValue": 35
+        }
+      }
+    },
+    "Image!cam_front": {
+      "cameraState": {},
+      "imageMode": {
+        "imageTopic": "/ac/camera/C_FRONT/preview/image/compressed",
+        "calibrationTopic": "/ac/camera/C_FRONT/camera_info"
+      }
+    },
+    "Plot!imu_accel": {
+      "title": "IMU Specific Force (m/s^2)",
+      "paths": [
+        { "value": "/ac/imu/data_raw.linear_acceleration.x", "enabled": true, "label": "ax" },
+        { "value": "/ac/imu/data_raw.linear_acceleration.y", "enabled": true, "label": "ay" },
+        { "value": "/ac/imu/data_raw.linear_acceleration.z", "enabled": true, "label": "az" }
+      ],
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!vehicle_speed": {
+      "title": "Vehicle Speed & Yaw Rate",
+      "paths": [
+        { "value": "/ac/vehicle/state.speed_mps", "enabled": true, "label": "speed (m/s)" },
+        { "value": "/ac/wheels/odometry.twist.twist.linear.x", "enabled": true, "label": "wheel_vx (m/s)" },
+        { "value": "/ac/imu/data_raw.angular_velocity.z", "enabled": true, "label": "gyro_z (rad/s)" }
+      ],
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "map!rtk_gnss": {
+      "topic": "/ac/gnss/fix",
+      "followTopic": "/ac/gnss/fix",
+      "zoomLevel": 18
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": { "speed": 1 },
+  "layout": {
+    "first": "3D!fsk_world",
+    "second": {
+      "first": "Image!cam_front",
+      "second": {
+        "first": "Plot!imu_accel",
+        "second": {
+          "first": "Plot!vehicle_speed",
+          "second": "map!rtk_gnss",
+          "direction": "row"
+        },
+        "direction": "column"
+      },
+      "direction": "column",
+      "splitPercentage": 38
+    },
+    "direction": "row",
+    "splitPercentage": 54
+  }
+}

@@ -1,0 +1,1098 @@
+// Windows ROS 2 Jazzy relay node for AC-Autonomy-Lab.
+// Bridges Local\AC_Autonomy_{State,Control,Overlay} + DX11 shared GPU textures to ROS 2 topics.
+
+#include "ac_ipc_layout.hpp"
+#include "coord_frames.hpp"
+#include "depth_lidar.hpp"
+#include "gpu_texture_reader.hpp"
+#include "sensor_synthesizer.hpp"
+#include "track_loader.hpp"
+#include "win_shm.hpp"
+
+#include <ac_msgs/msg/cone_array.hpp>
+#include <ac_msgs/msg/drive_command.hpp>
+#include <ac_msgs/msg/drive_state.hpp>
+#include <ac_msgs/msg/vehicle_state.hpp>
+#include <ac_msgs/msg/wheel_state.hpp>
+#include <ac_msgs/srv/drive_control.hpp>
+
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/transform_stamped.hpp>
+#include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <rosgraph_msgs/msg/clock.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+#include <sensor_msgs/msg/nav_sat_fix.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+std::string read_cstr(const char* buf, size_t max_len) {
+    size_t n = 0;
+    while (n < max_len && buf[n] != '\0') ++n;
+    return std::string(buf, n);
+}
+
+builtin_interfaces::msg::Time stamp_from_us(uint64_t us) {
+    builtin_interfaces::msg::Time t{};
+    t.sec = static_cast<int32_t>(us / 1000000ULL);
+    t.nanosec = static_cast<uint32_t>((us % 1000000ULL) * 1000ULL);
+    return t;
+}
+
+visualization_msgs::msg::Marker make_cone_marker(
+    int32_t id,
+    const std::string& ns,
+    const std::string& frame_id,
+    const builtin_interfaces::msg::Time& stamp,
+    const ac_core::Vec3& pos,
+    ac_core::ConeColor color) {
+    visualization_msgs::msg::Marker m{};
+    m.header.stamp = stamp;
+    m.header.frame_id = frame_id;
+    m.ns = ns;
+    m.id = id;
+    m.type = visualization_msgs::msg::Marker::CYLINDER;
+    m.action = visualization_msgs::msg::Marker::ADD;
+    m.pose.position.x = pos.x;
+    m.pose.position.y = pos.y;
+    m.pose.position.z = pos.z + 0.16;
+    m.pose.orientation.w = 1.0;
+    const bool big = (color == ac_core::ConeColor::OrangeLarge);
+    m.scale.x = big ? 0.28 : 0.22;
+    m.scale.y = big ? 0.28 : 0.22;
+    m.scale.z = big ? 0.50 : 0.32;
+    m.color.a = 0.95f;
+    switch (color) {
+        case ac_core::ConeColor::Blue:
+            m.color.r = 0.10f; m.color.g = 0.40f; m.color.b = 1.00f;
+            break;
+        case ac_core::ConeColor::Yellow:
+            m.color.r = 1.00f; m.color.g = 0.85f; m.color.b = 0.05f;
+            break;
+        case ac_core::ConeColor::OrangeSmall:
+        case ac_core::ConeColor::OrangeLarge:
+            m.color.r = 1.00f; m.color.g = 0.35f; m.color.b = 0.02f;
+            break;
+        default:
+            m.color.r = 0.80f; m.color.g = 0.80f; m.color.b = 0.80f;
+            break;
+    }
+    return m;
+}
+
+sensor_msgs::msg::PointCloud2 make_lidar_cloud(
+    const std::vector<ac_core::LidarPoint>& pts,
+    const std::string& frame_id,
+    const builtin_interfaces::msg::Time& stamp) {
+    sensor_msgs::msg::PointCloud2 msg{};
+    msg.header.stamp = stamp;
+    msg.header.frame_id = frame_id;
+    msg.height = 1;
+    msg.width = static_cast<uint32_t>(pts.size());
+    msg.is_bigendian = false;
+    msg.is_dense = true;
+
+    auto add_field = [&](const char* name, uint32_t offset, uint8_t dt) {
+        sensor_msgs::msg::PointField f{};
+        f.name = name;
+        f.offset = offset;
+        f.datatype = dt;
+        f.count = 1;
+        msg.fields.push_back(f);
+    };
+    add_field("x", 0, sensor_msgs::msg::PointField::FLOAT32);
+    add_field("y", 4, sensor_msgs::msg::PointField::FLOAT32);
+    add_field("z", 8, sensor_msgs::msg::PointField::FLOAT32);
+    add_field("range", 12, sensor_msgs::msg::PointField::FLOAT32);
+    add_field("ring", 16, sensor_msgs::msg::PointField::UINT16);
+
+    msg.point_step = 20;
+    msg.row_step = msg.point_step * msg.width;
+    msg.data.resize(msg.row_step);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        uint8_t* dst = msg.data.data() + i * msg.point_step;
+        std::memcpy(dst + 0, &pts[i].x, 4);
+        std::memcpy(dst + 4, &pts[i].y, 4);
+        std::memcpy(dst + 8, &pts[i].z, 4);
+        std::memcpy(dst + 12, &pts[i].range, 4);
+        std::memcpy(dst + 16, &pts[i].ring, 2);
+        dst[18] = 0;
+        dst[19] = 0;
+    }
+    return msg;
+}
+
+class AcRelayNode : public rclcpp::Node {
+public:
+    explicit AcRelayNode(const std::filesystem::path& config_path)
+        : Node("ac_relay") {
+        load_config(config_path);
+
+        std::string err;
+        if (!state_shm_.open_or_create(ac_ipc::kShmNameState, &err) ||
+            !control_shm_.open_or_create(ac_ipc::kShmNameControl, &err) ||
+            !overlay_shm_.open_or_create(ac_ipc::kShmNameOverlay, &err)) {
+            throw std::runtime_error("Failed to open AC shared memory: " + err);
+        }
+
+        // Standard QoS profiles
+        auto qos_rel = rclcpp::QoS(10).reliable();
+        auto qos_tl = rclcpp::QoS(1).reliable().transient_local();
+        auto qos_be = rclcpp::QoS(2).best_effort();
+
+        pub_clock_ = create_publisher<rosgraph_msgs::msg::Clock>("/clock", qos_rel);
+        pub_tf_ = create_publisher<tf2_msgs::msg::TFMessage>("/tf", qos_rel);
+        pub_tf_static_ = create_publisher<tf2_msgs::msg::TFMessage>("/tf_static", qos_tl);
+        pub_vehicle_ = create_publisher<ac_msgs::msg::VehicleState>("/ac/vehicle/state", qos_rel);
+        pub_wheels_ = create_publisher<ac_msgs::msg::WheelState>("/ac/wheels/state", qos_rel);
+        pub_wheel_odom_ = create_publisher<nav_msgs::msg::Odometry>("/ac/wheels/odometry", qos_rel);
+        pub_imu_ = create_publisher<sensor_msgs::msg::Imu>("/ac/imu/data_raw", qos_rel);
+        pub_gnss_ = create_publisher<sensor_msgs::msg::NavSatFix>("/ac/gnss/fix", qos_rel);
+        pub_gnss_vel_ = create_publisher<geometry_msgs::msg::TwistWithCovarianceStamped>("/ac/gnss/vel", qos_rel);
+        pub_gt_pose_ = create_publisher<geometry_msgs::msg::PoseStamped>("/ac/ground_truth/ego/pose", qos_rel);
+        pub_gt_odom_ = create_publisher<nav_msgs::msg::Odometry>("/ac/ground_truth/ego/odom", qos_rel);
+        pub_track_path_ = create_publisher<nav_msgs::msg::Path>("/ac/ground_truth/track_centerline", qos_tl);
+        pub_gt_cones_ = create_publisher<ac_msgs::msg::ConeArray>("/ac/ground_truth/cones", qos_tl);
+        pub_gt_cone_markers_ = create_publisher<visualization_msgs::msg::MarkerArray>("/ac/ground_truth/cone_markers", qos_tl);
+        pub_det_cones_ = create_publisher<ac_msgs::msg::ConeArray>("/ac/sensing/cones", qos_be);
+        pub_det_cone_markers_ = create_publisher<visualization_msgs::msg::MarkerArray>("/ac/sensing/cone_markers", qos_be);
+        pub_drive_state_ = create_publisher<ac_msgs::msg::DriveState>("/ac/drive/state", qos_rel);
+        pub_sensors_cfg_ = create_publisher<std_msgs::msg::String>("/ac/sensors/config", qos_tl);
+        pub_diag_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", qos_rel);
+
+        // Camera & LiDAR publishers based on active preset
+        setup_sensor_publishers();
+
+        sub_cmd_ = create_subscription<ac_msgs::msg::DriveCommand>(
+            "/ac/drive/command", rclcpp::QoS(1).best_effort(),
+            [this](const ac_msgs::msg::DriveCommand::SharedPtr msg) { on_drive_command(*msg); });
+
+        sub_overlay_ = create_subscription<nav_msgs::msg::Path>(
+            "/ac/overlay/path", qos_be,
+            [this](const nav_msgs::msg::Path::SharedPtr msg) { on_overlay_path(*msg); });
+
+        srv_drive_ctrl_ = create_service<ac_msgs::srv::DriveControl>(
+            "/ac/drive/control",
+            [this](
+                const std::shared_ptr<ac_msgs::srv::DriveControl::Request> req,
+                std::shared_ptr<ac_msgs::srv::DriveControl::Response> res) {
+                on_drive_control(req, res);
+            });
+
+        publish_static_tf();
+        publish_sensors_config_json();
+        push_sensor_rig_to_shm(true);
+
+        const auto period_ms = std::chrono::milliseconds(
+            std::max<int>(5, static_cast<int>(1000.0 / std::max(10.0, publish_hz_))));
+        timer_ = create_wall_timer(period_ms, [this]() { on_tick(); });
+
+        RCLCPP_INFO(
+            get_logger(),
+            "ac_relay ready | preset=%s | tracks_dir=%s | publish_hz=%.0f",
+            preset_.preset_id.c_str(),
+            tracks_dir_.string().c_str(),
+            publish_hz_);
+    }
+
+private:
+    struct CameraPubs {
+        size_t slot_index = 0;
+        ac_core::CameraMountConfig cfg{};
+        rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr rgb;
+        rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr preview;
+        rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr depth;
+        rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr info;
+        uint64_t last_frame_id = 0;
+        uint64_t last_preview_ns = 0;
+    };
+
+    struct LidarPubs {
+        ac_core::LidarMountConfig cfg{};
+        size_t source_cam_idx = 0;
+        rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points;
+        rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr preview;
+    };
+
+    void load_config(const std::filesystem::path& config_path) {
+        presets_dir_ = "bridge/presets";
+        tracks_dir_ = "tracks";
+        std::string preset_name = "fsk_e_m17c";
+
+        if (std::filesystem::exists(config_path)) {
+            std::ifstream in(config_path);
+            nlohmann::json j;
+            in >> j;
+            preset_name = j.value("preset", preset_name);
+            auto_match_car_preset_ = j.value("auto_match_car_preset", true);
+            presets_dir_ = j.value("presets_dir", presets_dir_.string());
+            tracks_dir_ = j.value("tracks_dir", tracks_dir_.string());
+            gt_localization_tf_ = j.value("gt_localization_tf", true);
+            publish_hz_ = j.value("publish_hz", 100.0);
+            max_command_age_ms_ = j.value("max_command_age_ms", 50.0);
+            lease_timeout_ms_ = j.value("lease_timeout_ms", 200u);
+            enable_gpu_cameras_ = j.value("enable_gpu_cameras", true);
+            enable_sensor_noise_ = j.value("enable_sensor_noise", true);
+        }
+
+        const auto preset_file = presets_dir_ / (preset_name + ".json");
+        std::string err;
+        if (!ac_core::load_rig_preset(preset_file, preset_, &err)) {
+            RCLCPP_WARN(get_logger(), "Could not load preset %s (%s); using built-in defaults",
+                        preset_file.string().c_str(), err.c_str());
+        }
+        synth_ = std::make_unique<ac_core::SensorSynthesizer>(preset_, enable_sensor_noise_, 42);
+    }
+
+    void setup_sensor_publishers() {
+        cam_pubs_.clear();
+        lidar_pubs_.clear();
+        auto qos_be = rclcpp::QoS(2).best_effort();
+
+        const size_t n_cams = std::min(preset_.cameras.size(), ac_ipc::kMaxCameras);
+        for (size_t i = 0; i < n_cams; ++i) {
+            const auto& c = preset_.cameras[i];
+            if (!c.enabled) continue;
+            CameraPubs cp{};
+            cp.slot_index = i;
+            cp.cfg = c;
+            const std::string base = "/ac/camera/" + c.name;
+            cp.rgb = create_publisher<sensor_msgs::msg::Image>(base + "/image_raw", qos_be);
+            cp.preview = create_publisher<sensor_msgs::msg::CompressedImage>(base + "/preview/image/compressed", qos_be);
+            cp.depth = create_publisher<sensor_msgs::msg::Image>(base + "/depth/image_raw", qos_be);
+            cp.info = create_publisher<sensor_msgs::msg::CameraInfo>(base + "/camera_info", qos_be);
+            cam_pubs_.push_back(cp);
+        }
+
+        for (const auto& l : preset_.lidars) {
+            if (!l.enabled) continue;
+            for (size_t i = 0; i < cam_pubs_.size(); ++i) {
+                if (cam_pubs_[i].cfg.name == l.source_camera) {
+                    LidarPubs lp{};
+                    lp.cfg = l;
+                    lp.source_cam_idx = i;
+                    const std::string base = "/ac/lidar/" + l.name;
+                    lp.points = create_publisher<sensor_msgs::msg::PointCloud2>(base + "/points", qos_be);
+                    lp.preview = create_publisher<sensor_msgs::msg::PointCloud2>(base + "/preview/points", qos_be);
+                    lidar_pubs_.push_back(lp);
+                    break;
+                }
+            }
+        }
+    }
+
+    void publish_static_tf() {
+        tf2_msgs::msg::TFMessage msg{};
+        const auto stamp = now();
+
+        auto add_tf = [&](const std::string& parent, const std::string& child,
+                          const ac_core::Vec3& t, const ac_core::Quat& q) {
+            geometry_msgs::msg::TransformStamped ts{};
+            ts.header.stamp = stamp;
+            ts.header.frame_id = parent;
+            ts.child_frame_id = child;
+            ts.transform.translation.x = t.x;
+            ts.transform.translation.y = t.y;
+            ts.transform.translation.z = t.z;
+            ts.transform.rotation.x = q.x;
+            ts.transform.rotation.y = q.y;
+            ts.transform.rotation.z = q.z;
+            ts.transform.rotation.w = q.w;
+            msg.transforms.push_back(ts);
+        };
+
+        add_tf("base_link", preset_.imu.frame_id, preset_.imu.mount_pos_base_m,
+               ac_core::quat_from_rpy_deg(
+                   preset_.imu.mount_rpy_deg.x, preset_.imu.mount_rpy_deg.y, preset_.imu.mount_rpy_deg.z));
+
+        add_tf("base_link", preset_.gnss.frame_id, preset_.gnss.mount_pos_base_m, {0, 0, 0, 1});
+
+        const auto q_opt = ac_core::quat_flu_to_optical();
+        for (const auto& cp : cam_pubs_) {
+            const std::string link = "camera_" + cp.cfg.name + "_link";
+            const auto q_mount = ac_core::quat_from_rpy_deg(
+                cp.cfg.mount_rpy_deg.x, cp.cfg.mount_rpy_deg.y, cp.cfg.mount_rpy_deg.z);
+            add_tf("base_link", link, cp.cfg.mount_pos_base_m, q_mount);
+            add_tf(link, cp.cfg.frame_id, {0, 0, 0}, q_opt);
+        }
+
+        for (const auto& lp : lidar_pubs_) {
+            const auto& src_cam = cam_pubs_[lp.source_cam_idx].cfg;
+            const auto q_mount = ac_core::quat_from_rpy_deg(
+                src_cam.mount_rpy_deg.x, src_cam.mount_rpy_deg.y, src_cam.mount_rpy_deg.z);
+            add_tf("base_link", lp.cfg.frame_id, src_cam.mount_pos_base_m, q_mount);
+        }
+
+        pub_tf_static_->publish(msg);
+    }
+
+    void publish_sensors_config_json() {
+        nlohmann::json j;
+        j["preset_id"] = preset_.preset_id;
+        j["car_id"] = active_car_id_.empty() ? preset_.car_id : active_car_id_;
+        j["track_id"] = active_track_id_;
+        j["vehicle"] = {
+            {"wheelbase_m", preset_.vehicle.wheelbase_m},
+            {"max_wheel_steer_deg", preset_.vehicle.max_wheel_steer_deg},
+            {"steer_lock_deg", preset_.vehicle.steer_lock_deg},
+            {"gear_count", preset_.vehicle.gear_count},
+            {"auto_shift", preset_.vehicle.auto_shift},
+            {"shift_up_rpm", preset_.vehicle.shift_up_rpm},
+            {"shift_down_rpm", preset_.vehicle.shift_down_rpm},
+        };
+        const auto& p = synth_->projection();
+        j["projection"] = {
+            {"lat0", p.lat0}, {"lng0", p.lng0}, {"alt0", p.alt0},
+            {"mlat", p.mlat}, {"mlng", p.mlng},
+        };
+        j["imu"] = {
+            {"frame_id", preset_.imu.frame_id},
+            {"mount_pos_base_m", {preset_.imu.mount_pos_base_m.x, preset_.imu.mount_pos_base_m.y, preset_.imu.mount_pos_base_m.z}},
+        };
+        j["gnss"] = {
+            {"frame_id", preset_.gnss.frame_id},
+            {"mount_pos_base_m", {preset_.gnss.mount_pos_base_m.x, preset_.gnss.mount_pos_base_m.y, preset_.gnss.mount_pos_base_m.z}},
+            {"rate_hz", preset_.gnss.rate_hz},
+        };
+        std_msgs::msg::String msg{};
+        msg.data = j.dump();
+        pub_sensors_cfg_->publish(msg);
+    }
+
+    void push_sensor_rig_to_shm(bool force_seq_bump) {
+        auto* ctl = control_shm_.get();
+        if (!ctl) return;
+
+        bool demand_changed = force_seq_bump;
+        std::array<bool, ac_ipc::kMaxCameras> want_rgb{};
+        std::array<bool, ac_ipc::kMaxCameras> want_depth{};
+
+        if (enable_gpu_cameras_) {
+            for (size_t i = 0; i < cam_pubs_.size() && i < ac_ipc::kMaxCameras; ++i) {
+                const auto& cp = cam_pubs_[i];
+                want_rgb[i] = (cp.rgb->get_subscription_count() > 0 || cp.preview->get_subscription_count() > 0);
+                want_depth[i] = (cp.depth->get_subscription_count() > 0);
+            }
+            for (const auto& lp : lidar_pubs_) {
+                if (lp.points->get_subscription_count() > 0 || lp.preview->get_subscription_count() > 0) {
+                    want_depth[lp.source_cam_idx] = true;
+                }
+            }
+        }
+
+        if (want_rgb != last_want_rgb_ || want_depth != last_want_depth_) {
+            last_want_rgb_ = want_rgb;
+            last_want_depth_ = want_depth;
+            demand_changed = true;
+        }
+
+        const uint64_t hb = ac_win::now_qpc_ns();
+        if (!demand_changed && (hb - last_cfg_heartbeat_ns_) < 250000000ULL) {
+            return;
+        }
+        last_cfg_heartbeat_ns_ = hb;
+
+        cfg_seq_ += 1;
+        ctl->cfg_seq_begin = cfg_seq_;
+        std::atomic_thread_fence(std::memory_order_release);
+        ctl->magic = ac_ipc::kMagicControl;
+        ctl->abi_version = ac_ipc::kAbiVersion;
+        ctl->relay_heartbeat_qpc_ns = hb;
+        ctl->show_sensor_mounts_3d = preset_.show_mounts_3d ? 1u : 0u;
+        ctl->camera_count = static_cast<uint32_t>(std::min(cam_pubs_.size(), ac_ipc::kMaxCameras));
+
+        for (size_t i = 0; i < ac_ipc::kMaxCameras; ++i) {
+            auto& dst = ctl->cameras[i];
+            std::memset(&dst, 0, sizeof(dst));
+            if (i < cam_pubs_.size()) {
+                const auto& c = cam_pubs_[i].cfg;
+                std::strncpy(dst.name, c.name.c_str(), sizeof(dst.name) - 1);
+                dst.enabled = c.enabled ? 1u : 0u;
+                dst.want_rgb = want_rgb[i] ? 1u : 0u;
+                dst.want_depth = want_depth[i] ? 1u : 0u;
+                dst.width = c.width;
+                dst.height = c.height;
+                dst.fov_deg = c.fov_deg;
+                dst.near_m = c.near_m;
+                dst.far_m = c.far_m;
+                dst.target_hz = c.target_hz;
+                dst.mount_pos_base_m[0] = c.mount_pos_base_m.x;
+                dst.mount_pos_base_m[1] = c.mount_pos_base_m.y;
+                dst.mount_pos_base_m[2] = c.mount_pos_base_m.z;
+                dst.mount_rpy_deg[0] = c.mount_rpy_deg.x;
+                dst.mount_rpy_deg[1] = c.mount_rpy_deg.y;
+                dst.mount_rpy_deg[2] = c.mount_rpy_deg.z;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        cfg_seq_ += 1;
+        ctl->cfg_seq_end = cfg_seq_;
+        std::atomic_thread_fence(std::memory_order_release);
+        ctl->cfg_seq_begin = cfg_seq_;
+    }
+
+    void maybe_switch_car_and_track(const ac_ipc::AcStateShm& st) {
+        const std::string car_id = read_cstr(st.car_id, sizeof(st.car_id));
+        const std::string track_id = read_cstr(st.track_id, sizeof(st.track_id));
+
+        if (!car_id.empty() && car_id != active_car_id_) {
+            active_car_id_ = car_id;
+            if (auto_match_car_preset_) {
+                for (const auto& entry : std::filesystem::directory_iterator(presets_dir_)) {
+                    if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+                    ac_core::RigPreset cand{};
+                    if (ac_core::load_rig_preset(entry.path(), cand) && cand.car_id == car_id) {
+                        preset_ = cand;
+                        synth_ = std::make_unique<ac_core::SensorSynthesizer>(preset_, enable_sensor_noise_, 42);
+                        if (has_track_ && track_.has_projection) {
+                            synth_->set_track_projection(track_.projection);
+                        }
+                        publish_static_tf();
+                        push_sensor_rig_to_shm(true);
+                        RCLCPP_INFO(get_logger(), "Auto-matched car '%s' -> preset '%s'",
+                                    car_id.c_str(), preset_.preset_id.c_str());
+                        break;
+                    }
+                }
+            }
+            publish_sensors_config_json();
+        }
+
+        if (!track_id.empty() && track_id != active_track_id_) {
+            active_track_id_ = track_id;
+            std::string err;
+            ac_core::TrackMap loaded{};
+            if (ac_core::find_and_load_track_map(tracks_dir_, track_id, loaded, &err)) {
+                track_ = std::move(loaded);
+                has_track_ = true;
+                if (track_.has_projection) {
+                    synth_->set_track_projection(track_.projection);
+                }
+                publish_track_gt();
+                publish_sensors_config_json();
+                RCLCPP_INFO(get_logger(), "Loaded track GT '%s' (%zu cones, %zu centerline pts)",
+                            track_.name.c_str(), track_.cones.size(), track_.centerline.size());
+            } else {
+                has_track_ = false;
+                RCLCPP_WARN(get_logger(), "No track GT JSON for '%s' (%s)", track_id.c_str(), err.c_str());
+            }
+        }
+    }
+
+    void publish_track_gt() {
+        if (!has_track_) return;
+        const auto stamp = stamp_from_us(last_sim_us_);
+
+        nav_msgs::msg::Path path{};
+        path.header.stamp = stamp;
+        path.header.frame_id = "world";
+        path.poses.reserve(track_.centerline.size());
+        for (const auto& cp : track_.centerline) {
+            geometry_msgs::msg::PoseStamped ps{};
+            ps.header = path.header;
+            ps.pose.position.x = cp.pos_enu.x;
+            ps.pose.position.y = cp.pos_enu.y;
+            ps.pose.position.z = cp.pos_enu.z;
+            ps.pose.orientation.w = 1.0;
+            path.poses.push_back(ps);
+        }
+        pub_track_path_->publish(path);
+
+        ac_msgs::msg::ConeArray cones{};
+        cones.header.stamp = stamp;
+        cones.header.frame_id = "world";
+        visualization_msgs::msg::MarkerArray markers{};
+        cones.cones.reserve(track_.cones.size());
+        markers.markers.reserve(track_.cones.size());
+
+        for (size_t i = 0; i < track_.cones.size(); ++i) {
+            const auto& tc = track_.cones[i];
+            ac_msgs::msg::Cone c{};
+            c.id = tc.id;
+            c.color = static_cast<uint8_t>(tc.color);
+            c.position.x = tc.pos_enu.x;
+            c.position.y = tc.pos_enu.y;
+            c.position.z = tc.pos_enu.z;
+            c.confidence = 1.0f;
+            cones.cones.push_back(c);
+            markers.markers.push_back(
+                make_cone_marker(static_cast<int32_t>(i), "gt_cones", "world", stamp, tc.pos_enu, tc.color));
+        }
+        pub_gt_cones_->publish(cones);
+        pub_gt_cone_markers_->publish(markers);
+    }
+
+    void publish_gpu_sensors(const ac_ipc::AcStateShm& st, const builtin_interfaces::msg::Time& stamp) {
+        if (!enable_gpu_cameras_) return;
+
+        std::vector<uint8_t> rgb_buf;
+        std::vector<float> depth_buf;
+        const uint64_t now_ns = ac_win::now_qpc_ns();
+
+        for (size_t i = 0; i < cam_pubs_.size() && i < ac_ipc::kMaxCameras; ++i) {
+            auto& cp = cam_pubs_[i];
+            const auto& slot = st.cameras[i];
+            if (!slot.enabled || slot.frame_id == 0 || slot.frame_id == cp.last_frame_id) continue;
+            cp.last_frame_id = slot.frame_id;
+
+            const bool need_rgb = cp.rgb->get_subscription_count() > 0;
+            const bool need_preview = cp.preview->get_subscription_count() > 0;
+            bool need_depth = cp.depth->get_subscription_count() > 0;
+            for (const auto& lp : lidar_pubs_) {
+                if (lp.source_cam_idx == i &&
+                    (lp.points->get_subscription_count() > 0 || lp.preview->get_subscription_count() > 0)) {
+                    need_depth = true;
+                }
+            }
+
+            if (cp.info->get_subscription_count() > 0 && slot.width > 0 && slot.height > 0) {
+                sensor_msgs::msg::CameraInfo ci{};
+                ci.header.stamp = stamp;
+                ci.header.frame_id = cp.cfg.frame_id;
+                ci.width = slot.width;
+                ci.height = slot.height;
+                const double fy = 0.5 * slot.height / std::tan(0.5 * slot.fov_deg * ac_core::kDegToRad);
+                const double fx = fy;
+                const double cx = 0.5 * slot.width;
+                const double cy = 0.5 * slot.height;
+                ci.k = {fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0};
+                ci.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+                ci.p = {fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0};
+                cp.info->publish(ci);
+            }
+
+            if ((need_rgb || need_preview) && slot.rgb_shared_handle != 0) {
+                uint32_t w = 0, h = 0;
+                std::string err;
+                if (gpu_reader_.read_rgba_as_rgb8(slot.rgb_shared_handle, st.producer_pid, w, h, rgb_buf, &err)) {
+                    if (need_rgb) {
+                        sensor_msgs::msg::Image img{};
+                        img.header.stamp = stamp;
+                        img.header.frame_id = cp.cfg.frame_id;
+                        img.width = w;
+                        img.height = h;
+                        img.encoding = "rgb8";
+                        img.step = w * 3;
+                        img.data = rgb_buf;
+                        cp.rgb->publish(img);
+                    }
+                    if (need_preview) {
+                        const uint64_t preview_period_ns = static_cast<uint64_t>(1e9 / std::max(1.0f, cp.cfg.preview_hz));
+                        if (now_ns - cp.last_preview_ns >= preview_period_ns) {
+                            cp.last_preview_ns = now_ns;
+                            sensor_msgs::msg::CompressedImage jpeg{};
+                            jpeg.header.stamp = stamp;
+                            jpeg.header.frame_id = cp.cfg.frame_id;
+                            jpeg.format = "jpeg";
+                            if (ac_win::GpuTextureReader::encode_rgb8_to_jpeg(
+                                    rgb_buf.data(), w, h, true, 0.78f, jpeg.data)) {
+                                cp.preview->publish(jpeg);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (need_depth && slot.depth_shared_handle != 0) {
+                uint32_t w = 0, h = 0;
+                std::string err;
+                if (gpu_reader_.read_r32f_depth(slot.depth_shared_handle, st.producer_pid, w, h, depth_buf, &err)) {
+                    if (cp.depth->get_subscription_count() > 0) {
+                        sensor_msgs::msg::Image dimg{};
+                        dimg.header.stamp = stamp;
+                        dimg.header.frame_id = cp.cfg.frame_id;
+                        dimg.width = w;
+                        dimg.height = h;
+                        dimg.encoding = "32FC1";
+                        dimg.step = w * 4;
+                        dimg.data.resize(depth_buf.size() * sizeof(float));
+                        std::memcpy(dimg.data.data(), depth_buf.data(), dimg.data.size());
+                        cp.depth->publish(dimg);
+                    }
+                    for (const auto& lp : lidar_pubs_) {
+                        if (lp.source_cam_idx != i) continue;
+                        if (lp.points->get_subscription_count() > 0) {
+                            auto pts = ac_core::sample_lidar_from_depth(
+                                depth_buf.data(), w, h, slot.fov_deg, lp.cfg, 1);
+                            lp.points->publish(make_lidar_cloud(pts, lp.cfg.frame_id, stamp));
+                        }
+                        if (lp.preview->get_subscription_count() > 0) {
+                            auto pts = ac_core::sample_lidar_from_depth(
+                                depth_buf.data(), w, h, slot.fov_deg, lp.cfg, lp.cfg.preview_stride);
+                            lp.preview->publish(make_lidar_cloud(pts, lp.cfg.frame_id, stamp));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void on_drive_control(
+        const std::shared_ptr<ac_msgs::srv::DriveControl::Request> req,
+        std::shared_ptr<ac_msgs::srv::DriveControl::Response> res) {
+        std::lock_guard<std::mutex> lk(cmd_mtx_);
+        if (req->arm) {
+            armed_epoch_ += 1;
+            armed_owner_ = req->owner.empty() ? "default" : req->owner;
+            armed_axes_ = req->axes != 0 ? req->axes : static_cast<uint8_t>(ac_ipc::kAxisSteer | ac_ipc::kAxisPedals | ac_ipc::kAxisGear);
+            armed_requested_ = true;
+            res->accepted = true;
+            res->epoch = armed_epoch_;
+            res->message = "Armed for owner " + armed_owner_;
+        } else {
+            armed_requested_ = false;
+            write_disarm_to_shm();
+            res->accepted = true;
+            res->epoch = armed_epoch_;
+            res->message = "Disarmed";
+        }
+    }
+
+    void write_disarm_to_shm() {
+        auto* ctl = control_shm_.get();
+        if (!ctl) return;
+        cmd_seq_ += 1;
+        ctl->cmd_seq_begin = cmd_seq_;
+        std::atomic_thread_fence(std::memory_order_release);
+        ctl->magic = ac_ipc::kMagicControl;
+        ctl->abi_version = ac_ipc::kAbiVersion;
+        ctl->arm_requested = 0;
+        ctl->axes_mask = 0;
+        ctl->steer_norm = 0.0f;
+        ctl->throttle = 0.0f;
+        ctl->brake = 0.0f;
+        ctl->clutch = 1.0f;
+        ctl->requested_gear = -2;
+        std::atomic_thread_fence(std::memory_order_release);
+        cmd_seq_ += 1;
+        ctl->cmd_seq_end = cmd_seq_;
+        std::atomic_thread_fence(std::memory_order_release);
+        ctl->cmd_seq_begin = cmd_seq_;
+    }
+
+    void on_drive_command(const ac_msgs::msg::DriveCommand& msg) {
+        std::lock_guard<std::mutex> lk(cmd_mtx_);
+        if (!armed_requested_ || msg.epoch != armed_epoch_) {
+            ++dropped_commands_;
+            return;
+        }
+        const uint64_t now_ns = ac_win::now_qpc_ns();
+        if (msg.sent_steady_ns > 0 && now_ns > msg.sent_steady_ns) {
+            const double age_ms = static_cast<double>(now_ns - msg.sent_steady_ns) * 1e-6;
+            if (age_ms > max_command_age_ms_) {
+                ++dropped_commands_;
+                return;
+            }
+        }
+        auto* ctl = control_shm_.get();
+        if (!ctl) return;
+
+        cmd_seq_ += 1;
+        ctl->cmd_seq_begin = cmd_seq_;
+        std::atomic_thread_fence(std::memory_order_release);
+        ctl->magic = ac_ipc::kMagicControl;
+        ctl->abi_version = ac_ipc::kAbiVersion;
+        ctl->arm_requested = 1;
+        ctl->axes_mask = msg.axes != 0 ? msg.axes : armed_axes_;
+        ctl->epoch = msg.epoch;
+        ctl->sequence = msg.sequence;
+        ctl->sent_qpc_ns = now_ns;
+        ctl->lease_timeout_ms = lease_timeout_ms_;
+        ctl->owner_hash = ac_win::fnv1a_hash(msg.owner);
+        ctl->steer_norm = std::clamp(msg.steering, -1.0f, 1.0f);
+        ctl->throttle = std::clamp(msg.throttle, 0.0f, 1.0f);
+        ctl->brake = std::clamp(msg.brake, 0.0f, 1.0f);
+        ctl->clutch = std::clamp(msg.clutch, 0.0f, 1.0f);
+        ctl->requested_gear = msg.requested_gear;
+        ctl->gear_up_pulses = msg.gear_up_pulses;
+        ctl->gear_down_pulses = msg.gear_down_pulses;
+        std::atomic_thread_fence(std::memory_order_release);
+        cmd_seq_ += 1;
+        ctl->cmd_seq_end = cmd_seq_;
+        std::atomic_thread_fence(std::memory_order_release);
+        ctl->cmd_seq_begin = cmd_seq_;
+    }
+
+    void on_overlay_path(const nav_msgs::msg::Path& msg) {
+        auto* ov = overlay_shm_.get();
+        if (!ov) return;
+        const size_t n = std::min(msg.poses.size(), ac_ipc::kMaxOverlayPathPoints);
+        overlay_seq_ += 1;
+        ov->seq_begin = overlay_seq_;
+        std::atomic_thread_fence(std::memory_order_release);
+        ov->magic = ac_ipc::kMagicOverlay;
+        ov->abi_version = ac_ipc::kAbiVersion;
+        ov->updated_qpc_ns = ac_win::now_qpc_ns();
+        ov->path_count = static_cast<uint32_t>(n);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& p = msg.poses[i].pose.position;
+            const auto ac_pt = ac_core::enu_to_ac({p.x, p.y, p.z});
+            ov->path_points_ac[i][0] = static_cast<float>(ac_pt.x);
+            ov->path_points_ac[i][1] = static_cast<float>(ac_pt.y);
+            ov->path_points_ac[i][2] = static_cast<float>(ac_pt.z);
+            ov->path_points_ac[i][3] = 0.7f;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        overlay_seq_ += 1;
+        ov->seq_end = overlay_seq_;
+        std::atomic_thread_fence(std::memory_order_release);
+        ov->seq_begin = overlay_seq_;
+    }
+
+    void on_tick() {
+        push_sensor_rig_to_shm(false);
+
+        ac_ipc::AcStateShm st{};
+        if (!ac_win::read_state_seqlock(state_shm_.get(), st)) {
+            return;
+        }
+        if (st.session_id != active_session_id_) {
+            active_session_id_ = st.session_id;
+            last_frame_index_ = 0;
+            synth_->reset();
+            for (auto& cp : cam_pubs_) cp.last_frame_id = 0;
+            RCLCPP_INFO(get_logger(), "Connected to AC producer PID=%u session=%llu",
+                        st.producer_pid, static_cast<unsigned long long>(st.session_id));
+        }
+        if (st.frame_index == last_frame_index_) return;
+        last_frame_index_ = st.frame_index;
+        last_sim_us_ = st.paused_sim_time_us;
+
+        maybe_switch_car_and_track(st);
+
+        const auto frame = synth_->update(st, has_track_ ? &track_ : nullptr);
+        const auto stamp = stamp_from_us(frame.stamp_us);
+
+        // /clock
+        rosgraph_msgs::msg::Clock clk{};
+        clk.clock = stamp;
+        pub_clock_->publish(clk);
+
+        // /tf: world -> gt/base_link (always) and world -> base_link (when gt_localization_tf)
+        {
+            tf2_msgs::msg::TFMessage tf_msg{};
+            auto add = [&](const std::string& child) {
+                geometry_msgs::msg::TransformStamped ts{};
+                ts.header.stamp = stamp;
+                ts.header.frame_id = "world";
+                ts.child_frame_id = child;
+                ts.transform.translation.x = frame.ego_pose.pos.x;
+                ts.transform.translation.y = frame.ego_pose.pos.y;
+                ts.transform.translation.z = frame.ego_pose.pos.z;
+                ts.transform.rotation.x = frame.ego_pose.quat.x;
+                ts.transform.rotation.y = frame.ego_pose.quat.y;
+                ts.transform.rotation.z = frame.ego_pose.quat.z;
+                ts.transform.rotation.w = frame.ego_pose.quat.w;
+                tf_msg.transforms.push_back(ts);
+            };
+            add("gt/base_link");
+            if (gt_localization_tf_) add("base_link");
+            pub_tf_->publish(tf_msg);
+        }
+
+        // /ac/ground_truth/ego/pose & odom
+        {
+            geometry_msgs::msg::PoseStamped ps{};
+            ps.header.stamp = stamp;
+            ps.header.frame_id = "world";
+            ps.pose.position.x = frame.ego_pose.pos.x;
+            ps.pose.position.y = frame.ego_pose.pos.y;
+            ps.pose.position.z = frame.ego_pose.pos.z;
+            ps.pose.orientation.x = frame.ego_pose.quat.x;
+            ps.pose.orientation.y = frame.ego_pose.quat.y;
+            ps.pose.orientation.z = frame.ego_pose.quat.z;
+            ps.pose.orientation.w = frame.ego_pose.quat.w;
+            pub_gt_pose_->publish(ps);
+
+            nav_msgs::msg::Odometry odom{};
+            odom.header = ps.header;
+            odom.child_frame_id = "gt/base_link";
+            odom.pose.pose = ps.pose;
+            odom.twist.twist.linear.x = frame.vel_base.x;
+            odom.twist.twist.linear.y = frame.vel_base.y;
+            odom.twist.twist.linear.z = frame.vel_base.z;
+            odom.twist.twist.angular.x = frame.omega_base.x;
+            odom.twist.twist.angular.y = frame.omega_base.y;
+            odom.twist.twist.angular.z = frame.omega_base.z;
+            pub_gt_odom_->publish(odom);
+        }
+
+        // /ac/vehicle/state
+        {
+            ac_msgs::msg::VehicleState vs{};
+            vs.header.stamp = stamp;
+            vs.header.frame_id = "base_link";
+            vs.frame_index = st.frame_index;
+            vs.paused = (st.flags & ac_ipc::kFlagPaused) != 0;
+            vs.sim_time_us = st.sim_time_us;
+            vs.paused_sim_time_us = st.paused_sim_time_us;
+            vs.car_id = active_car_id_;
+            vs.track_id = active_track_id_;
+            vs.speed_mps = st.speed_mps;
+            vs.rpm = st.rpm;
+            vs.gear = st.gear;
+            vs.engaged_gear = st.engaged_gear;
+            vs.steering_deg_applied = st.steer_deg_applied;
+            vs.throttle_applied = st.gas_applied;
+            vs.brake_applied = st.brake_applied;
+            vs.clutch_applied = st.clutch_applied;
+            vs.user_steering = st.user_steer;
+            vs.user_throttle = st.user_gas;
+            vs.user_brake = st.user_brake;
+            vs.velocity_base_mps = {frame.vel_base.x, frame.vel_base.y, frame.vel_base.z};
+            vs.angular_velocity_base_radps = {frame.omega_base.x, frame.omega_base.y, frame.omega_base.z};
+            vs.acceleration_base_mps2 = {frame.accel_base.x, frame.accel_base.y, frame.accel_base.z};
+            vs.drivetrain_torque_nm = st.drivetrain_torque_nm;
+            vs.drivetrain_power_w = st.drivetrain_power_w;
+            vs.spline_position = st.spline_pos;
+            vs.lap_count = st.lap_count;
+            vs.lap_time_ms = st.lap_time_ms;
+            pub_vehicle_->publish(vs);
+        }
+
+        // /ac/wheels/state & /ac/wheels/odometry
+        {
+            ac_msgs::msg::WheelState ws{};
+            ws.header.stamp = stamp;
+            ws.header.frame_id = "base_link";
+            for (size_t i = 0; i < 4; ++i) {
+                ws.index[i] = static_cast<uint32_t>(i);
+                ws.angular_velocity_radps[i] = st.wheels[i].angular_speed_radps;
+                ws.steering_angle_rad[i] = frame.wheel_odom.steering_angle_rad[i];
+                ws.radius_m[i] = st.wheels[i].tyre_radius_m;
+                ws.loaded_radius_m[i] = st.wheels[i].tyre_loaded_radius_m;
+                ws.suspension_travel_m[i] = st.wheels[i].suspension_travel_m;
+                ws.load_n[i] = st.wheels[i].load_n;
+                ws.slip_angle_deg[i] = st.wheels[i].slip_angle_deg;
+                ws.slip_ratio[i] = st.wheels[i].slip_ratio;
+                ws.fx[i] = st.wheels[i].fx;
+                ws.fy[i] = st.wheels[i].fy;
+                ws.mz[i] = st.wheels[i].mz;
+                ws.surface_grip[i] = st.wheels[i].surface_grip;
+                ws.on_ground[i] = st.wheels[i].on_ground != 0;
+            }
+            pub_wheels_->publish(ws);
+
+            nav_msgs::msg::Odometry wo{};
+            wo.header.stamp = stamp;
+            wo.header.frame_id = "wheel_odom";
+            wo.child_frame_id = "base_link";
+            wo.pose.pose.position.x = frame.wheel_odom.x;
+            wo.pose.pose.position.y = frame.wheel_odom.y;
+            const auto q_yaw = ac_core::quat_from_rpy_deg(0.0, 0.0, frame.wheel_odom.yaw * ac_core::kRadToDeg);
+            wo.pose.pose.orientation.x = q_yaw.x;
+            wo.pose.pose.orientation.y = q_yaw.y;
+            wo.pose.pose.orientation.z = q_yaw.z;
+            wo.pose.pose.orientation.w = q_yaw.w;
+            wo.twist.twist.linear.x = frame.wheel_odom.vx;
+            wo.twist.twist.angular.z = frame.wheel_odom.wz;
+            pub_wheel_odom_->publish(wo);
+        }
+
+        // /ac/imu/data_raw
+        {
+            sensor_msgs::msg::Imu imu{};
+            imu.header.stamp = stamp;
+            imu.header.frame_id = preset_.imu.frame_id;
+            imu.orientation.x = frame.imu.orientation.x;
+            imu.orientation.y = frame.imu.orientation.y;
+            imu.orientation.z = frame.imu.orientation.z;
+            imu.orientation.w = frame.imu.orientation.w;
+            imu.angular_velocity.x = frame.imu.angular_vel_radps.x;
+            imu.angular_velocity.y = frame.imu.angular_vel_radps.y;
+            imu.angular_velocity.z = frame.imu.angular_vel_radps.z;
+            imu.linear_acceleration.x = frame.imu.linear_accel_mps2.x;
+            imu.linear_acceleration.y = frame.imu.linear_accel_mps2.y;
+            imu.linear_acceleration.z = frame.imu.linear_accel_mps2.z;
+            const double av = preset_.imu.accel_noise_std_mps2 * preset_.imu.accel_noise_std_mps2;
+            const double gv = preset_.imu.gyro_noise_std_radps * preset_.imu.gyro_noise_std_radps;
+            imu.linear_acceleration_covariance = {av, 0, 0, 0, av, 0, 0, 0, av};
+            imu.angular_velocity_covariance = {gv, 0, 0, 0, gv, 0, 0, 0, gv};
+            pub_imu_->publish(imu);
+        }
+
+        // /ac/gnss/fix & /ac/gnss/vel
+        if (frame.gnss.has_value()) {
+            const auto& g = *frame.gnss;
+            sensor_msgs::msg::NavSatFix fix{};
+            fix.header.stamp = stamp;
+            fix.header.frame_id = preset_.gnss.frame_id;
+            fix.status.status = sensor_msgs::msg::NavSatStatus::STATUS_GBAS_FIX;
+            fix.status.service = sensor_msgs::msg::NavSatStatus::SERVICE_GPS;
+            fix.latitude = g.latitude_deg;
+            fix.longitude = g.longitude_deg;
+            fix.altitude = g.altitude_m;
+            fix.position_covariance = {g.cov_e, 0, 0, 0, g.cov_n, 0, 0, 0, g.cov_u};
+            fix.position_covariance_type = sensor_msgs::msg::NavSatFix::COVARIANCE_TYPE_DIAGONAL_KNOWN;
+            pub_gnss_->publish(fix);
+
+            geometry_msgs::msg::TwistWithCovarianceStamped gv{};
+            gv.header.stamp = stamp;
+            gv.header.frame_id = "world";
+            gv.twist.twist.linear.x = g.vel_enu_mps.x;
+            gv.twist.twist.linear.y = g.vel_enu_mps.y;
+            gv.twist.twist.linear.z = g.vel_enu_mps.z;
+            pub_gnss_vel_->publish(gv);
+        }
+
+        // /ac/sensing/cones
+        if (frame.detected_cones.has_value()) {
+            ac_msgs::msg::ConeArray arr{};
+            arr.header.stamp = stamp;
+            arr.header.frame_id = preset_.cone_detector.frame_id;
+            visualization_msgs::msg::MarkerArray marr{};
+            visualization_msgs::msg::Marker clear{};
+            clear.action = visualization_msgs::msg::Marker::DELETEALL;
+            marr.markers.push_back(clear);
+
+            for (size_t i = 0; i < frame.detected_cones->size(); ++i) {
+                const auto& dc = (*frame.detected_cones)[i];
+                ac_msgs::msg::Cone c{};
+                c.id = dc.id;
+                c.color = static_cast<uint8_t>(dc.color);
+                c.position.x = dc.pos_base.x;
+                c.position.y = dc.pos_base.y;
+                c.position.z = dc.pos_base.z;
+                c.confidence = dc.confidence;
+                c.covariance_xy = dc.cov_xy;
+                arr.cones.push_back(c);
+                marr.markers.push_back(
+                    make_cone_marker(static_cast<int32_t>(i + 1), "det_cones", arr.header.frame_id, stamp, dc.pos_base, dc.color));
+            }
+            pub_det_cones_->publish(arr);
+            pub_det_cone_markers_->publish(marr);
+        }
+
+        // /ac/drive/state
+        {
+            ac_msgs::msg::DriveState ds{};
+            ds.header.stamp = stamp;
+            ds.header.frame_id = "base_link";
+            ds.armed = (st.flags & ac_ipc::kFlagArmed) != 0;
+            ds.override_active = (st.flags & ac_ipc::kFlagOverrideActive) != 0;
+            ds.owner = armed_owner_;
+            ds.epoch = st.active_epoch;
+            ds.last_sequence = st.last_cmd_seq;
+            ds.disarm_reason = st.disarm_reason;
+            ds.applied_steering = st.steer_deg_applied;
+            ds.applied_throttle = st.gas_applied;
+            ds.applied_brake = st.brake_applied;
+            pub_drive_state_->publish(ds);
+        }
+
+        // GPU cameras + Depth-LiDAR (demand-driven)
+        publish_gpu_sensors(st, stamp);
+    }
+
+    std::filesystem::path presets_dir_;
+    std::filesystem::path tracks_dir_;
+    bool auto_match_car_preset_ = true;
+    bool gt_localization_tf_ = true;
+    double publish_hz_ = 100.0;
+    double max_command_age_ms_ = 50.0;
+    uint32_t lease_timeout_ms_ = 200;
+    bool enable_gpu_cameras_ = true;
+    bool enable_sensor_noise_ = true;
+
+    ac_core::RigPreset preset_{};
+    std::unique_ptr<ac_core::SensorSynthesizer> synth_;
+    ac_core::TrackMap track_{};
+    bool has_track_ = false;
+    std::string active_car_id_;
+    std::string active_track_id_;
+    uint64_t active_session_id_ = 0;
+    uint64_t last_frame_index_ = 0;
+    uint64_t last_sim_us_ = 0;
+
+    ac_win::SharedMemory<ac_ipc::AcStateShm> state_shm_;
+    ac_win::SharedMemory<ac_ipc::AcControlShm> control_shm_;
+    ac_win::SharedMemory<ac_ipc::AcOverlayShm> overlay_shm_;
+    ac_win::GpuTextureReader gpu_reader_;
+
+    uint64_t cfg_seq_ = 0;
+    uint64_t cmd_seq_ = 0;
+    uint64_t overlay_seq_ = 0;
+    uint64_t last_cfg_heartbeat_ns_ = 0;
+    std::array<bool, ac_ipc::kMaxCameras> last_want_rgb_{};
+    std::array<bool, ac_ipc::kMaxCameras> last_want_depth_{};
+
+    std::mutex cmd_mtx_;
+    bool armed_requested_ = false;
+    uint64_t armed_epoch_ = 0;
+    uint8_t armed_axes_ = 0;
+    std::string armed_owner_;
+    uint64_t dropped_commands_ = 0;
+
+    rclcpp::Publisher<rosgraph_msgs::msg::Clock>::SharedPtr pub_clock_;
+    rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr pub_tf_;
+    rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr pub_tf_static_;
+    rclcpp::Publisher<ac_msgs::msg::VehicleState>::SharedPtr pub_vehicle_;
+    rclcpp::Publisher<ac_msgs::msg::WheelState>::SharedPtr pub_wheels_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_wheel_odom_;
+    rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr pub_imu_;
+    rclcpp::Publisher<sensor_msgs::msg::NavSatFix>::SharedPtr pub_gnss_;
+    rclcpp::Publisher<geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr pub_gnss_vel_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_gt_pose_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_gt_odom_;
+    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_track_path_;
+    rclcpp::Publisher<ac_msgs::msg::ConeArray>::SharedPtr pub_gt_cones_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_gt_cone_markers_;
+    rclcpp::Publisher<ac_msgs::msg::ConeArray>::SharedPtr pub_det_cones_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_det_cone_markers_;
+    rclcpp::Publisher<ac_msgs::msg::DriveState>::SharedPtr pub_drive_state_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_sensors_cfg_;
+    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pub_diag_;
+
+    std::vector<CameraPubs> cam_pubs_;
+    std::vector<LidarPubs> lidar_pubs_;
+
+    rclcpp::Subscription<ac_msgs::msg::DriveCommand>::SharedPtr sub_cmd_;
+    rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr sub_overlay_;
+    rclcpp::Service<ac_msgs::srv::DriveControl>::SharedPtr srv_drive_ctrl_;
+    rclcpp::TimerBase::SharedPtr timer_;
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    rclcpp::init(argc, argv);
+    std::filesystem::path cfg_path = "bridge/config/bridge.local.json";
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--config") {
+            cfg_path = argv[i + 1];
+        }
+    }
+    try {
+        auto node = std::make_shared<AcRelayNode>(cfg_path);
+        rclcpp::spin(node);
+    } catch (const std::exception& e) {
+        RCLCPP_FATAL(rclcpp::get_logger("ac_relay"), "Fatal error: %s", e.what());
+        rclcpp::shutdown();
+        return 1;
+    }
+    rclcpp::shutdown();
+    return 0;
+}

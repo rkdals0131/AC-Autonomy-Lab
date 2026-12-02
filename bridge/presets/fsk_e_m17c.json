@@ -1,0 +1,98 @@
+{
+  "preset_id": "fsk_e_m17c",
+  "car_id": "m17c",
+  "vehicle_class": "e_formula_rwd",
+  "vehicle": {
+    "wheelbase_m": 1.55,
+    "track_front_m": 1.10,
+    "track_rear_m": 1.10,
+    "cg_location": 0.40,
+    "mass_kg": 275.0,
+    "steer_lock_deg": 120.0,
+    "steer_ratio": 5.0,
+    "max_wheel_steer_deg": 24.0,
+    "tyre_radius_m": 0.22,
+    "gear_count": 6,
+    "auto_shift": true,
+    "shift_up_rpm": 11500.0,
+    "shift_down_rpm": 6000.0
+  },
+  "sensors": {
+    "show_mounts_3d": true,
+    "imu": {
+      "frame_id": "imu_link",
+      "mount_pos_base_m": [0.62, 0.0, 0.28],
+      "mount_rpy_deg": [0.0, 0.0, 0.0],
+      "include_gravity": true,
+      "accel_noise_std_mps2": 0.02,
+      "gyro_noise_std_radps": 0.002
+    },
+    "gnss": {
+      "frame_id": "gnss_link",
+      "mount_pos_base_m": [0.42, 0.0, 1.06],
+      "rate_hz": 20.0,
+      "rtk_sigma_xy_m": 0.015,
+      "rtk_sigma_z_m": 0.030,
+      "reference_lla": [35.29215989591741, 126.5745131515104, 45.0]
+    },
+    "cameras": [
+      {
+        "name": "C_FRONT",
+        "frame_id": "camera_front_optical_frame",
+        "enabled": true,
+        "width": 1280,
+        "height": 720,
+        "fov_deg": 70.0,
+        "near_m": 0.2,
+        "far_m": 80.0,
+        "target_hz": 30.0,
+        "preview_hz": 10.0,
+        "mount_pos_base_m": [0.48, 0.0, 1.02],
+        "mount_rpy_deg": [0.0, 6.0, 0.0]
+      },
+      {
+        "name": "C_NOSE_WIDE",
+        "frame_id": "camera_nose_optical_frame",
+        "enabled": true,
+        "width": 640,
+        "height": 360,
+        "fov_deg": 110.0,
+        "near_m": 0.2,
+        "far_m": 60.0,
+        "target_hz": 10.0,
+        "preview_hz": 5.0,
+        "mount_pos_base_m": [1.62, 0.0, 0.34],
+        "mount_rpy_deg": [0.0, 1.0, 0.0]
+      }
+    ],
+    "lidars": [
+      {
+        "name": "L_NOSE",
+        "frame_id": "lidar_nose_link",
+        "source_camera": "C_NOSE_WIDE",
+        "enabled": true,
+        "rings": 16,
+        "min_elev_deg": -12.0,
+        "max_elev_deg": 8.0,
+        "horiz_fov_deg": 110.0,
+        "horiz_samples": 320,
+        "min_range_m": 0.3,
+        "max_range_m": 45.0,
+        "preview_stride": 2
+      }
+    ],
+    "cone_detector": {
+      "enabled": true,
+      "frame_id": "base_link",
+      "mount_pos_base_m": [0.48, 0.0, 1.02],
+      "rate_hz": 20.0,
+      "max_range_m": 25.0,
+      "min_range_m": 0.8,
+      "hfov_deg": 110.0,
+      "range_noise_pct": 0.015,
+      "bearing_noise_deg": 0.3,
+      "color_accuracy": 0.96,
+      "dropout_prob": 0.02
+    }
+  }
+}

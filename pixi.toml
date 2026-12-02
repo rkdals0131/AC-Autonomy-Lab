@@ -1,0 +1,36 @@
+# Windows-native ROS 2 Jazzy (RoboStack) workspace for AC-Autonomy-Lab.
+# Visual Studio 2022+ C++ Build Tools must be installed separately.
+# Always run ROS builds/tests through `pixi run` or `pixi shell` (global PATH may hold Python 2.7).
+[workspace]
+name = "ac-autonomy-lab"
+channels = ["https://prefix.dev/robostack-jazzy", "conda-forge"]
+platforms = ["win-64"]
+
+[dependencies]
+ros-jazzy-ros-base = "*"
+ros-jazzy-rmw-fastrtps-cpp = "*"
+ros-jazzy-vision-msgs = "*"
+ros-jazzy-foxglove-bridge = "*"
+ros-jazzy-rosbag2-storage-mcap = "*"
+ros-jazzy-ament-cmake-gtest = "*"
+colcon-common-extensions = "*"
+compilers = "*"
+nlohmann_json = "*"
+cmake = "*"
+ninja = "*"
+pkg-config = "*"
+
+[activation]
+scripts = ["ros2/activate.bat"]
+env = { ROS_DOMAIN_ID = "43", RMW_IMPLEMENTATION = "rmw_fastrtps_cpp", ROS_AUTOMATIC_DISCOVERY_RANGE = "LOCALHOST" }
+
+[tasks]
+configure = { cmd = "python bridge/configure.py" }
+build = { cmd = "colcon build --merge-install --packages-select ac_msgs ac_relay ac_autonomy --cmake-args -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON", cwd = "ros2" }
+relay = { cmd = "ros2/install/lib/ac_relay/ac_relay.exe" }
+mock = { cmd = "ros2/install/lib/ac_relay/mock_ac.exe" }
+driver = { cmd = "ros2/install/lib/ac_autonomy/baseline_driver_node.exe" }
+launcher = { cmd = "cmd /c start \"\" pythonw apps/launcher/launcher.py" }
+test-portable = { cmd = "cmake -S tests -B tests/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build tests/build && ctest --test-dir tests/build --output-on-failure" }
+test-python = { cmd = "python -m unittest discover -s tests/python -v" }
+test = { cmd = "colcon test --merge-install --packages-select ac_relay ac_autonomy && colcon test-result --verbose", cwd = "ros2", depends-on = ["build", "test-portable", "test-python"] }

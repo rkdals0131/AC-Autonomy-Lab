@@ -1,0 +1,23 @@
+# Pixi / conda environment
+.pixi/
+
+# ROS 2 colcon artifacts
+ros2/build*/
+ros2/install*/
+ros2/log*/
+
+# Portable C++ test builds
+tests/build*/
+
+# Local machine config and recordings
+bridge/config/bridge.local.json
+bridge/recordings/
+*.mcap
+*.db3
+
+# Python & IDE
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+*.stackdump

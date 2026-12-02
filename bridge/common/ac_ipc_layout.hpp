@@ -1,0 +1,232 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+namespace ac_ipc {
+
+// Shared-memory ABI between in-game CSP Lua app (ac_autonomy_bridge) and Windows C++ ac_relay.
+// Every struct uses natural 8-byte alignment with fixed-width fields only (no bool) so MSVC x64
+// and LuaJIT FFI share identical byte layouts.
+
+constexpr uint32_t kMagicState = 0x41434155u;    // 'ACAU'
+constexpr uint32_t kMagicControl = 0x41434354u;  // 'ACCT'
+constexpr uint32_t kMagicOverlay = 0x41434F56u;  // 'ACOV'
+constexpr uint32_t kAbiVersion = 1u;
+
+constexpr size_t kMaxCameras = 4;
+constexpr size_t kMaxOverlayPathPoints = 256;
+constexpr size_t kMaxOverlayMarkers = 128;
+
+constexpr const wchar_t* kShmNameState = L"Local\\AC_Autonomy_State";
+constexpr const wchar_t* kShmNameControl = L"Local\\AC_Autonomy_Control";
+constexpr const wchar_t* kShmNameOverlay = L"Local\\AC_Autonomy_Overlay";
+
+// State flags bitmask
+constexpr uint32_t kFlagPaused = 1u << 0;
+constexpr uint32_t kFlagReplay = 1u << 1;
+constexpr uint32_t kFlagPhysicsAvailable = 1u << 2;
+constexpr uint32_t kFlagArmed = 1u << 3;
+constexpr uint32_t kFlagOverrideActive = 1u << 4;
+
+// Control axes bitmask
+constexpr uint32_t kAxisSteer = 1u << 0;
+constexpr uint32_t kAxisPedals = 1u << 1;
+constexpr uint32_t kAxisGear = 1u << 2;
+
+// Disarm reasons
+enum class DisarmReason : uint32_t {
+    None = 0,
+    LeaseTimeout = 1,
+    UserBrake = 2,
+    UserSteer = 3,
+    PanicKeyF11 = 4,
+    GamePaused = 5,
+    HostDisarm = 6,
+    ReplayMode = 7,
+};
+
+struct AcWheelSample {
+    double pos_ac[3];
+    double contact_pos_ac[3];
+    double look_ac[3];
+    float angular_speed_radps;
+    float tyre_radius_m;
+    float tyre_loaded_radius_m;
+    float suspension_travel_m;
+    float load_n;
+    float slip_angle_deg;
+    float slip_ratio;
+    float fx;
+    float fy;
+    float mz;
+    float surface_grip;
+    uint32_t on_ground;
+};
+static_assert(sizeof(AcWheelSample) == 120, "AcWheelSample size must be 120 bytes");
+
+struct AcCameraStreamSlot {
+    uint64_t frame_id;
+    uint64_t rgb_shared_handle;
+    uint64_t depth_shared_handle;
+    double world_pos_ac[3];
+    double world_look_ac[3];
+    double world_up_ac[3];
+    float proj_matrix[16];
+    uint32_t enabled;
+    uint32_t width;
+    uint32_t height;
+    float fov_deg;
+    float near_m;
+    float far_m;
+    uint32_t has_depth;
+    uint32_t reserved;
+};
+static_assert(sizeof(AcCameraStreamSlot) == 192, "AcCameraStreamSlot size must be 192 bytes");
+
+struct AcStateShm {
+    // Seqlock: writer increments seq_begin (odd), memory barrier, writes payload, barrier, writes seq_end = seq_begin + 1 (even)
+    uint64_t seq_begin;
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t producer_pid;
+    uint32_t flags;
+    uint64_t session_id;
+    uint64_t frame_index;
+    uint64_t qpc_ns;
+    uint64_t sim_time_us;
+    uint64_t paused_sim_time_us;
+    uint64_t active_epoch;
+    uint64_t last_cmd_seq;
+    uint32_t disarm_reason;
+    uint32_t active_owner_hash;
+
+    // Session & vehicle static metadata
+    char car_id[64];
+    char track_id[64];
+    char track_layout[64];
+    float mass_kg;
+    float steer_lock_deg;
+    float cg_height_m;
+    float rpm_limiter;
+    int32_t gear_count;
+    int32_t traction_type;
+
+    // Ego kinematics & dynamics in AC world (X=East, Y=Up, Z=South) and car-local axes
+    double pos_ac[3];
+    double vel_ac[3];
+    double look_ac[3];
+    double up_ac[3];
+    double local_vel[3];
+    double accel_g[3];
+    double angular_vel_ac[3];
+    double local_angular_vel[3];
+    double ground_normal_ac[3];
+    double ground_dist_m;
+    double spline_pos;
+    int32_t lap_count;
+    int32_t lap_time_ms;
+
+    // Powertrain & inputs
+    float speed_mps;
+    float rpm;
+    int32_t gear;
+    int32_t engaged_gear;
+    float gas_applied;
+    float brake_applied;
+    float clutch_applied;
+    float handbrake_applied;
+    float steer_deg_applied;
+    float user_gas;
+    float user_brake;
+    float user_steer;
+    float drivetrain_torque_nm;
+    float drivetrain_power_w;
+    float kers_charge;
+    float fuel_l;
+
+    // 4 wheels: 0=FL, 1=FR, 2=RL, 3=RR
+    AcWheelSample wheels[4];
+
+    // Up to 4 GPU sensor cameras
+    AcCameraStreamSlot cameras[kMaxCameras];
+
+    uint64_t seq_end;
+};
+static_assert(offsetof(AcStateShm, car_id) == 88, "AcStateShm.car_id offset mismatch");
+static_assert(offsetof(AcStateShm, pos_ac) == 304, "AcStateShm.pos_ac offset mismatch");
+static_assert(offsetof(AcStateShm, wheels) == 608, "AcStateShm.wheels offset mismatch");
+static_assert(offsetof(AcStateShm, cameras) == 1088, "AcStateShm.cameras offset mismatch");
+static_assert(offsetof(AcStateShm, seq_end) == 1856, "AcStateShm.seq_end offset mismatch");
+static_assert(sizeof(AcStateShm) == 1864, "AcStateShm total size mismatch");
+
+struct AcCameraConfigSlot {
+    char name[16];
+    uint32_t enabled;
+    uint32_t want_rgb;
+    uint32_t want_depth;
+    uint32_t width;
+    uint32_t height;
+    float fov_deg;
+    float near_m;
+    float far_m;
+    float target_hz;
+    uint32_t reserved;
+    double mount_pos_base_m[3];
+    double mount_rpy_deg[3];
+};
+static_assert(sizeof(AcCameraConfigSlot) == 104, "AcCameraConfigSlot size must be 104 bytes");
+
+struct AcControlShm {
+    // Drive command section (seqlock)
+    uint64_t cmd_seq_begin;
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t arm_requested;
+    uint32_t axes_mask;
+    uint64_t epoch;
+    uint64_t sequence;
+    uint64_t sent_qpc_ns;
+    uint32_t lease_timeout_ms;
+    uint32_t owner_hash;
+    float steer_norm;
+    float throttle;
+    float brake;
+    float clutch;
+    int32_t requested_gear;     // -2 = keep, -1 = R, 0 = N, 1..N = gear
+    uint32_t gear_up_pulses;
+    uint32_t gear_down_pulses;
+    uint32_t cmd_reserved;
+    uint64_t cmd_seq_end;
+
+    // Sensor rig config section (seqlock)
+    uint64_t cfg_seq_begin;
+    uint64_t relay_heartbeat_qpc_ns;
+    double base_offset_car_m[3];  // Optional override for rear-axle ground point in AC car space (NaN = auto from rear wheels)
+    uint32_t show_sensor_mounts_3d;
+    uint32_t camera_count;
+    AcCameraConfigSlot cameras[kMaxCameras];
+    uint64_t cfg_seq_end;
+};
+static_assert(offsetof(AcControlShm, cmd_seq_end) == 88, "AcControlShm.cmd_seq_end offset mismatch");
+static_assert(offsetof(AcControlShm, cfg_seq_begin) == 96, "AcControlShm.cfg_seq_begin offset mismatch");
+static_assert(offsetof(AcControlShm, cameras) == 144, "AcControlShm.cameras offset mismatch");
+static_assert(offsetof(AcControlShm, cfg_seq_end) == 560, "AcControlShm.cfg_seq_end offset mismatch");
+static_assert(sizeof(AcControlShm) == 568, "AcControlShm total size mismatch");
+
+struct AcOverlayShm {
+    uint64_t seq_begin;
+    uint32_t magic;
+    uint32_t abi_version;
+    uint64_t updated_qpc_ns;
+    uint32_t path_count;
+    uint32_t marker_count;
+    float path_points_ac[kMaxOverlayPathPoints][4];   // x, y, z, speed_ratio
+    float markers_ac[kMaxOverlayMarkers][8];          // x, y, z, radius, r, g, b, a
+    uint64_t seq_end;
+};
+static_assert(offsetof(AcOverlayShm, path_points_ac) == 32, "AcOverlayShm.path_points_ac offset mismatch");
+static_assert(offsetof(AcOverlayShm, markers_ac) == 4128, "AcOverlayShm.markers_ac offset mismatch");
+static_assert(offsetof(AcOverlayShm, seq_end) == 8224, "AcOverlayShm.seq_end offset mismatch");
+static_assert(sizeof(AcOverlayShm) == 8232, "AcOverlayShm total size mismatch");
+
+}  // namespace ac_ipc

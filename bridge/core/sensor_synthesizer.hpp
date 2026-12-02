@@ -1,0 +1,185 @@
+#pragma once
+#include "ac_ipc_layout.hpp"
+#include "coord_frames.hpp"
+#include "track_loader.hpp"
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace ac_core {
+
+struct ImuConfig {
+    std::string frame_id = "imu_link";
+    Vec3 mount_pos_base_m{0.65, 0.0, 0.28};
+    Vec3 mount_rpy_deg{0.0, 0.0, 0.0};
+    bool include_gravity = true;
+    double accel_noise_std_mps2 = 0.02;
+    double gyro_noise_std_radps = 0.002;
+};
+
+struct GnssConfig {
+    std::string frame_id = "gnss_link";
+    Vec3 mount_pos_base_m{0.42, 0.0, 1.05};
+    double rate_hz = 20.0;
+    double rtk_sigma_xy_m = 0.015;
+    double rtk_sigma_z_m = 0.030;
+    Vec3 reference_lla{35.29215989591741, 126.5745131515104, 45.0};
+};
+
+struct CameraMountConfig {
+    std::string name = "C_FRONT";
+    std::string frame_id = "camera_front_optical_frame";
+    bool enabled = true;
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    float fov_deg = 70.0f;
+    float near_m = 0.2f;
+    float far_m = 80.0f;
+    float target_hz = 30.0f;
+    float preview_hz = 10.0f;
+    Vec3 mount_pos_base_m{0.48, 0.0, 1.02};
+    Vec3 mount_rpy_deg{0.0, 6.0, 0.0};
+};
+
+struct LidarMountConfig {
+    std::string name = "L_NOSE";
+    std::string frame_id = "lidar_nose_link";
+    std::string source_camera = "C_NOSE_WIDE";
+    bool enabled = true;
+    uint32_t rings = 16;
+    double min_elev_deg = -12.0;
+    double max_elev_deg = 8.0;
+    double horiz_fov_deg = 110.0;
+    uint32_t horiz_samples = 320;
+    double min_range_m = 0.3;
+    double max_range_m = 45.0;
+    uint32_t preview_stride = 2;
+};
+
+struct ConeDetectorConfig {
+    bool enabled = true;
+    std::string frame_id = "base_link";
+    Vec3 mount_pos_base_m{0.48, 0.0, 1.02};
+    double rate_hz = 20.0;
+    double max_range_m = 25.0;
+    double min_range_m = 0.8;
+    double hfov_deg = 110.0;
+    double range_noise_pct = 0.015;
+    double bearing_noise_deg = 0.3;
+    double color_accuracy = 0.96;
+    double dropout_prob = 0.02;
+};
+
+struct VehicleParams {
+    double wheelbase_m = 1.55;
+    double track_front_m = 1.15;
+    double track_rear_m = 1.15;
+    double cg_location = 0.45;
+    double mass_kg = 260.0;
+    double steer_lock_deg = 120.0;
+    double steer_ratio = 5.0;
+    double max_wheel_steer_deg = 24.0;
+    double tyre_radius_m = 0.225;
+    int32_t gear_count = 6;
+    bool auto_shift = true;
+    double shift_up_rpm = 11500.0;
+    double shift_down_rpm = 6000.0;
+};
+
+struct RigPreset {
+    std::string preset_id = "default";
+    std::string car_id = "*";
+    std::string vehicle_class = "generic_fs";
+    bool show_mounts_3d = true;
+    VehicleParams vehicle{};
+    ImuConfig imu{};
+    GnssConfig gnss{};
+    std::vector<CameraMountConfig> cameras;
+    std::vector<LidarMountConfig> lidars;
+    ConeDetectorConfig cone_detector{};
+};
+
+bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, std::string* error = nullptr);
+
+struct ImuOutput {
+    Vec3 linear_accel_mps2{};
+    Vec3 angular_vel_radps{};
+    Quat orientation{};
+};
+
+struct GnssOutput {
+    double latitude_deg = 0.0;
+    double longitude_deg = 0.0;
+    double altitude_m = 0.0;
+    Vec3 vel_enu_mps{};
+    double cov_e = 0.0;
+    double cov_n = 0.0;
+    double cov_u = 0.0;
+};
+
+struct WheelOdomOutput {
+    double x = 0.0;
+    double y = 0.0;
+    double yaw = 0.0;
+    double vx = 0.0;
+    double wz = 0.0;
+    std::array<double, 4> steering_angle_rad{};
+};
+
+struct DetectedCone {
+    uint32_t id = 0;
+    ConeColor color = ConeColor::Unknown;
+    Vec3 pos_base{};
+    float confidence = 1.0f;
+    std::array<double, 4> cov_xy{};
+};
+
+struct SynthesizedFrame {
+    uint64_t stamp_us = 0;
+    Pose3D ego_pose{};
+    Vec3 vel_base{};
+    Vec3 omega_base{};
+    Vec3 accel_base{};
+    ImuOutput imu{};
+    WheelOdomOutput wheel_odom{};
+    std::optional<GnssOutput> gnss;
+    std::optional<std::vector<DetectedCone>> detected_cones;
+};
+
+class SensorSynthesizer {
+public:
+    explicit SensorSynthesizer(const RigPreset& preset, bool enable_noise = true, uint64_t seed = 42);
+
+    void set_track_projection(const GeoProjection& proj);
+    void set_noise_enabled(bool enabled) { enable_noise_ = enabled; }
+    void reset();
+
+    SynthesizedFrame update(const ac_ipc::AcStateShm& state, const TrackMap* track = nullptr);
+
+    const RigPreset& preset() const { return preset_; }
+    const GeoProjection& projection() const { return projection_; }
+
+private:
+    RigPreset preset_;
+    GeoProjection projection_{};
+    Basis3 imu_basis_in_base_{};
+    bool enable_noise_ = true;
+    std::mt19937_64 rng_;
+
+    bool initialized_ = false;
+    uint64_t prev_sim_us_ = 0;
+    uint64_t next_gnss_us_ = 0;
+    uint64_t next_cone_us_ = 0;
+    Vec3 prev_vel_enu_{};
+    Vec3 prev_omega_base_{};
+    Vec3 filtered_alpha_base_{};
+    double odom_x_ = 0.0;
+    double odom_y_ = 0.0;
+    double odom_yaw_ = 0.0;
+};
+
+}  // namespace ac_core
