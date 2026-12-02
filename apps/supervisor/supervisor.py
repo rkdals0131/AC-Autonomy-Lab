@@ -889,9 +889,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+SMOKE_SKIP_CODE = 77  # CTest SKIP_RETURN_CODE for supervisor_mock_smoke_test
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     sup = Supervisor(args)
+    if args.smoke_test:
+        track_id = sup.plan.get("track_id", "FSK-2026-Skidpad")
+        if not (REPO_ROOT / "tracks" / f"{track_id}.json").exists():
+            print(f"[SKIP] tracks/{track_id}.json not installed (see tracks/README.md)")
+            return SMOKE_SKIP_CODE
     return sup.run()
 
 

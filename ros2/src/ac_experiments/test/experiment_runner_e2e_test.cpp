@@ -174,6 +174,9 @@ protected:
 }  // namespace
 
 TEST_F(RunnerE2E, NominalTwoManeuversWithTeleportResets) {
+    if (!std::filesystem::exists(kRoot / "tracks" / "FSK-2026-Skidpad.json")) {
+        GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed (see tracks/README.md)";
+    }
     Stack stack;
     ASSERT_TRUE(stack.start("", "nominal"));
     Observer obs("e2e_runner_observer_nominal");
@@ -206,6 +209,9 @@ TEST_F(RunnerE2E, NominalTwoManeuversWithTeleportResets) {
 }
 
 TEST_F(RunnerE2E, TeleportMissingFallsBackToResetToTrack) {
+    if (!std::filesystem::exists(kRoot / "tracks" / "FSK-2026-Skidpad.json")) {
+        GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed (see tracks/README.md)";
+    }
     Stack stack;
     ASSERT_TRUE(stack.start("--simcmd-missing teleport", "fallback"));
     Observer obs("e2e_runner_observer_fallback");
@@ -226,6 +232,9 @@ TEST_F(RunnerE2E, TeleportMissingFallsBackToResetToTrack) {
 }
 
 TEST_F(RunnerE2E, HumanTakeoverPausesPlanWithoutReset) {
+    if (!std::filesystem::exists(kRoot / "tracks" / "FSK-2026-Skidpad.json")) {
+        GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed (see tracks/README.md)";
+    }
     Stack stack;
     ASSERT_TRUE(stack.start("--takeover-at-s 6", "takeover"));
     Observer obs("e2e_runner_observer_takeover");
@@ -237,7 +246,15 @@ TEST_F(RunnerE2E, HumanTakeoverPausesPlanWithoutReset) {
 
     const auto runs = read_jsonl(stack.session_dir / "runs.jsonl");
     ASSERT_EQ(runs.size(), 1u);
-    EXPECT_EQ(runs[0].value("status", ""), "takeover") << runs[0].dump();
+    // The injection time is wall-clock dependent: it can land during the excitation (run status
+    // "takeover") or after it completed, during RECOVER (status "ok": the excitation data is valid,
+    // and the takeover is noted as a post_issue). Either way the plan must pause.
+    const std::string run_status = runs[0].value("status", "");
+    if (run_status == "ok") {
+        EXPECT_NE(runs[0]["excite"].value("post_issue", "").find("USER_BRAKE"), std::string::npos) << runs[0].dump();
+    } else {
+        EXPECT_EQ(run_status, "takeover") << runs[0].dump();
+    }
     EXPECT_EQ(runs[0].value("disarm_reason", ""), "USER_BRAKE");
     const auto status = read_json(stack.session_dir / "status.json");
     EXPECT_TRUE(status.value("paused", false));

@@ -70,6 +70,8 @@ if(BUILD_TESTING)
             --plan ${CMAKE_CURRENT_SOURCE_DIR}/test/e2e_tiny_plan.json --allow-unvalidated-safe-area
             --output-root ${CMAKE_CURRENT_BINARY_DIR}/supervisor_smoke
     TIMEOUT 300
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    SKIP_RETURN_CODE 77  # the supervisor exits 77 when the (not redistributed) track data is missing
     WORKING_DIRECTORY ${REPO_ROOT}
     ENV ROS_DOMAIN_ID=74 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST AC_AUTONOMY_SHM_NAMESPACE=e2e74)
 endif()

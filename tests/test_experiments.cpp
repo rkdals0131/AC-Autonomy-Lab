@@ -36,6 +36,13 @@ void check(bool cond, const char* expr, int line) {
 
 const std::filesystem::path kRoot = AC_LAB_ROOT;
 
+// FSK track data is not redistributed with the repo (see tracks/README.md); tests that need it skip.
+bool have_skidpad() {
+    if (std::filesystem::exists(kRoot / "tracks" / "FSK-2026-Skidpad.json")) return true;
+    std::cout << "[SKIP] tracks/FSK-2026-Skidpad.json not installed\n";
+    return false;
+}
+
 ac_exp::Plan load_plan(const std::filesystem::path& p) {
     ac_exp::Plan plan;
     std::vector<std::string> warnings;
@@ -264,6 +271,7 @@ void test_tracker_closed_loop() {
     CHECK_NEAR(b.v, 8.0, 0.3);
 
     // Polyline following on the skidpad centerline from the entry.
+    if (!have_skidpad()) return;
     ac_core::TrackMap track;
     CHECK(ac_core::find_and_load_track_map(kRoot / "tracks", "FSK-2026-Skidpad", track));
     std::vector<ac_exp::Vec2> cl;
@@ -712,12 +720,14 @@ int main() {
     test_safe_area_and_routes();
     test_signals();
     test_tracker_closed_loop();
-    test_engine_nominal();
-    test_engine_teleport_unavailable_falls_back();
-    test_engine_takeover_pauses_without_reset();
-    test_engine_game_pause_and_resume_history();
-    test_engine_safe_area_abort_and_give_up();
-    test_engine_reset_failure_pauses();
+    if (have_skidpad()) {  // the engine fixture drives on the skidpad centerline
+        test_engine_nominal();
+        test_engine_teleport_unavailable_falls_back();
+        test_engine_takeover_pauses_without_reset();
+        test_engine_game_pause_and_resume_history();
+        test_engine_safe_area_abort_and_give_up();
+        test_engine_reset_failure_pauses();
+    }
     if (g_failures == 0) {
         std::cout << "[PASS] All experiment core tests passed.\n";
         return 0;

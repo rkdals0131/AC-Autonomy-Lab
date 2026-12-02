@@ -48,22 +48,41 @@ struct Options {
 };
 
 // PID of a live process currently publishing on the state mapping (0 = none / not alive / not ours).
+// Returns the producer's PID if another live producer writes the State mapping, kLiveUnknownPid if
+// one is live but did not report a PID, 0 if none. The in-game CSP Lua app cannot call Win32 through
+// ffi.C, so it reports producer_pid = 0; liveness is then judged by its frame counter advancing.
+constexpr uint32_t kLiveUnknownPid = 0xFFFFFFFFu;
+
 uint32_t live_state_producer(const std::wstring& name) {
     HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
     if (!h) return 0;
-    uint32_t pid = 0;
-    if (const void* view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(ac_ipc::AcStateShm))) {
-        const auto* st = static_cast<const ac_ipc::AcStateShm*>(view);
-        if (st->magic == ac_ipc::kMagicState) pid = st->producer_pid;
-        UnmapViewOfFile(view);
+    const auto* st = static_cast<const ac_ipc::AcStateShm*>(MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(ac_ipc::AcStateShm)));
+    if (!st) {
+        CloseHandle(h);
+        return 0;
     }
+    uint32_t result = 0;
+    if (st->magic == ac_ipc::kMagicState) {
+        const uint32_t pid = st->producer_pid;
+        if (pid != 0 && pid != GetCurrentProcessId()) {
+            if (HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                if (WaitForSingleObject(proc, 0) == WAIT_TIMEOUT) result = pid;
+                CloseHandle(proc);
+            }
+        }
+        if (result == 0 && pid != GetCurrentProcessId()) {
+            // No usable PID: watch the seqlock counter for a moment (the game writes every frame).
+            const volatile uint64_t* seq = &st->seq_begin;
+            const uint64_t s0 = *seq;
+            for (int i = 0; i < 25 && result == 0; ++i) {
+                Sleep(20);
+                if (*seq != s0) result = (pid != 0) ? pid : kLiveUnknownPid;
+            }
+        }
+    }
+    UnmapViewOfFile(st);
     CloseHandle(h);
-    if (pid == 0 || pid == GetCurrentProcessId()) return 0;
-    HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!proc) return 0;
-    const bool alive = WaitForSingleObject(proc, 0) == WAIT_TIMEOUT;
-    CloseHandle(proc);
-    return alive ? pid : 0;
+    return result;
 }
 
 uint32_t parse_api_list(const std::string& list) {
@@ -131,7 +150,9 @@ int main(int argc, char** argv) {
     // Never fight a live producer (the game, or another mock) on the same mappings: a mock + relay pair
     // on the game's names would let a test drive the user's in-game car.
     if (const auto other = live_state_producer(ac_win::shm_name(ac_ipc::kShmNameState)); other != 0 && !opt.force_shared) {
-        std::cerr << "[mock_ac] Another producer (PID " << other << ") is publishing on these shared-memory names "
+        std::cerr << "[mock_ac] Another producer ("
+                  << (other == kLiveUnknownPid ? std::string("live, PID not reported") : "PID " + std::to_string(other))
+                  << ") is publishing on these shared-memory names "
                   << "(Assetto Corsa or another mock). Set AC_AUTONOMY_SHM_NAMESPACE for an isolated run, "
                   << "or pass --force-shared.\n";
         return 3;
