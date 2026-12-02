@@ -322,6 +322,31 @@ class AccelTests(unittest.TestCase):
         return run_episode(self.env, drv, self.course.make_timer(path), self.course.start_pose(path),
                            EpisodeConfig(traj_hz=0))
 
+    def test_course_from_a_track_json(self):
+        from accel import AccelCourse
+        P = {"lat0": 36.0, "lng0": 127.0, "mlat": 111000.0, "mlng": 90000.0}
+
+        def ll(x, y):
+            return {"lat": P["lat0"] + y / P["mlat"], "lng": P["lng0"] + x / P["mlng"]}
+
+        # heading north-east, 75 m, cones every 5 m on both sides
+        d = np.array([0.6, 0.8])
+        n = np.array([-0.8, 0.6])
+        start = np.array([10.0, -20.0])
+        cones = [dict(ll(*(start + s * d + k * 1.5 * n)), event="accel") for s in range(0, 76, 5) for k in (-1, 1)]
+        cones.append(dict(ll(*(start + 30 * d + 40 * n)), event="skidpad"))   # another event's cone: ignored
+        j = {"projection": P, "cones": cones,
+             "accel": {"start_line": ll(*start), "finish_line": ll(*(start + 75 * d)), "lane_width_m": 3.0,
+                       "stage_gap_m": 0.3, "run_off_m": 125.0}}
+        c = AccelCourse.from_json(j, self.env.vehicle, "test-accel")
+        self.assertAlmostEqual(c.length_m, 75.0, places=3)
+        np.testing.assert_allclose(c.dir, d, atol=1e-6)
+        self.assertEqual(len(c.cones_xy), 32)
+        self.course = c
+        res = self.drive()
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(res["cones_hit"], [])
+
     def test_standing_start_is_timed_from_the_line(self):
         res = self.drive()
         self.assertEqual(res["status"], "ok", res)

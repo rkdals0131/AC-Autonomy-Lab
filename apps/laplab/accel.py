@@ -3,6 +3,9 @@ start line to the finish line (75 m), cone down/out +2 s, the whole car outside 
 
 Courses:
 - AccelCourse.standard(): the rulebook layout (75 m, 3 m wide, cones every 5 m), synthetic; for offline runs.
+- AccelCourse.from_json() / load(): a track JSON with an "accel" block (start_line, finish_line, lane_width_m,
+  stage_gap_m, run_off_m; points as lat/lng in the file's projection) and cones tagged "event": "accel", e.g.
+  the generated tools/trackgen tracks.
 - AccelCourse.launch_on_skidpad(): a short sprint on the skidpad's entry -> exit axis, so launch control can be
   tuned in the game while the skidpad map is loaded (the first 20 m decide most of an acceleration run).
 
@@ -11,13 +14,15 @@ The launch driver keeps the path follower's steering and replaces the speed cont
 """
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 
 import numpy as np
 
 from driver import Command, Obs, PathDriver, VehicleInfo
 from route import Route, RouteBuilder
-from track import wrap_pi
+from track import TRACKS_DIR, wrap_pi
 
 ACCEL_PARAMS = ["launch_thr", "launch_ramp_s", "tc_slip", "tc_gain", "la_min", "k_cte"]
 
@@ -78,6 +83,30 @@ class AccelCourse:
     def standard(vehicle: VehicleInfo, length_m: float = 75.0, width_m: float = 3.0) -> "AccelCourse":
         cones = [(x, s * width_m / 2) for x in np.arange(0.0, length_m + 0.1, 5.0) for s in (-1, 1)]
         return AccelCourse(np.zeros(2), np.array([1.0, 0.0]), vehicle, length_m, width_m / 2, np.array(cones))
+
+    @staticmethod
+    def from_json(j: dict, vehicle: VehicleInfo, track_id: str = "", length_m: float | None = None,
+                  run_out_m: float = 60.0) -> "AccelCourse":
+        """Course from the "accel" block of a track JSON. length_m: timed length (default: start to finish line);
+        run_out_m: braking distance after the finish, at most the file's run_off_m."""
+        P = j["projection"]
+
+        def xy(p: dict) -> np.ndarray:
+            return np.array([(p["lng"] - P["lng0"]) * P["mlng"], (p["lat"] - P["lat0"]) * P["mlat"]])
+
+        a = j["accel"]
+        start, finish = xy(a["start_line"]), xy(a["finish_line"])
+        full = float(np.linalg.norm(finish - start))
+        cones = np.array([xy(c) for c in j.get("cones", []) if c.get("event") == "accel"]).reshape(-1, 2)
+        run_out = min(run_out_m, float(a.get("run_off_m", run_out_m)) + full - (length_m or full))
+        return AccelCourse(start, (finish - start) / full, vehicle, length_m or full,
+                           half_width_m=0.5 * float(a["lane_width_m"]), cones_xy=cones,
+                           stage_gap_m=float(a.get("stage_gap_m", 0.30)), run_out_m=run_out, track_id=track_id)
+
+    @staticmethod
+    def load(track_id: str, vehicle: VehicleInfo, tracks_dir: Path = TRACKS_DIR, **kw) -> "AccelCourse":
+        path = Path(tracks_dir) / f"{track_id}.json"
+        return AccelCourse.from_json(json.loads(path.read_text(encoding="utf-8")), vehicle, track_id, **kw)
 
     @staticmethod
     def launch_on_skidpad(geo, vehicle: VehicleInfo, length_m: float = 20.0) -> "AccelCourse":

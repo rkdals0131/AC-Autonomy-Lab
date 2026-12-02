@@ -91,9 +91,9 @@ def make_course(track_id: str, vehicle: VehicleInfo, laps: int = 1, objective: s
     if event == "auto":
         event = ("accel" if "accel" in tid else "skidpad" if "skidpad" in tid else "circuit")
     if event == "accel":
-        if tid != "accel_std":
-            raise ValueError("acceleration from a track file is not supported yet; use --track accel_std")
-        return AccelCourse.standard(vehicle, length_m=accel_length_m or 75.0)
+        if tid == "accel_std":
+            return AccelCourse.standard(vehicle, length_m=accel_length_m or 75.0)
+        return AccelCourse.load(track_id, vehicle, length_m=accel_length_m)
     if event in ("skidpad", "launch"):
         geo = SkidpadGeometry.standard() if tid == "skidpad_std" else SkidpadGeometry.load(track_id)
         if event == "launch":
