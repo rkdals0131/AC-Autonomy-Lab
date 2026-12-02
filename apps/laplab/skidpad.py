@@ -140,9 +140,9 @@ def _ang(c: np.ndarray, p: np.ndarray) -> float:
 
 class SkidpadCourse:
     kind = "skidpad"
-    param_names = ["line", "a_lat", "ramp0", "t_preview", "la_min", "la_gain", "k_cte", "kp_speed", "k_us", "k_dv",
-                   "dv_band"]
-    RAMP_END = 0.75   # the ramp ends this far into the first (untimed) right lap
+    param_names = ["line", "a_lat", "ramp0", "dip0", "t_preview", "la_min", "la_gain", "k_cte", "kp_speed", "k_us",
+                   "k_dv", "dv_band"]
+    RAMP_END = 0.75   # ramps end this far into the first (untimed) lap of each circle
 
     def __init__(self, geo: SkidpadGeometry, vehicle: VehicleInfo, clearance_m: float = 0.10,
                  cone_radius_m: float = 0.12, run_out_m: float = 25.0):
@@ -173,21 +173,26 @@ class SkidpadCourse:
         q1 = _tangent_point(cR, r, X, ccw=False, arriving=False)
         q2 = _tangent_point(cL, r, X, ccw=True, arriving=True)
         t_out = _tangent_point(cL, r, F, ccw=True, arriving=False)
+        def two_laps(a: float) -> float:
+            """Sweep from the join to the leave tangent point that holds two full laps past the timing line: the
+            join and leave points both lie near the line, on either side of it or both before it."""
+            return a + (2 * math.pi if a > math.pi else 4 * math.pi)
+
         b = RouteBuilder(*g.start, step=0.25)
         b.line_to(*t_in)
-        s_circle = sum(math.hypot(b.pts[i + 1][0] - b.pts[i][0], b.pts[i + 1][1] - b.pts[i][1])
-                       for i in range(len(b.pts) - 1))
-        cw = (_ang(cR, t_in) - _ang(cR, q1)) % (2 * math.pi)
-        b.arc(cR[0], cR[1], -(2 * math.pi + cw))
+        s_right = b.length
+        b.arc(cR[0], cR[1], -two_laps((_ang(cR, t_in) - _ang(cR, q1)) % (2 * math.pi)))
+        s_cross = b.length + 0.5 * float(np.linalg.norm(q2 - q1))  # the crossing: end of the 2nd right lap
         b.line_to(*q2)
-        ccw = (_ang(cL, t_out) - _ang(cL, q2)) % (2 * math.pi)
-        b.arc(cL[0], cL[1], 2 * math.pi + ccw)
+        b.arc(cL[0], cL[1], two_laps((_ang(cL, t_out) - _ang(cL, q2)) % (2 * math.pi)))
         b.line_to(*F)
         d = (F - t_out) / np.linalg.norm(F - t_out)
         end = F + self.run_out_m * d
         b.line_to(*end)
         route = b.build(name=f"skidpad r={r:.2f}")
-        route.ramp_window = (s_circle, s_circle + self.RAMP_END * 2 * math.pi * r)
+        lap = 2 * math.pi * r
+        route.ramp_windows = [("ramp0", s_right, s_right + self.RAMP_END * lap, False),
+                              ("dip0", s_cross, s_cross + self.RAMP_END * lap, True)]
         if len(self._cache) > 64:
             self._cache.clear()
         self._cache[r] = route

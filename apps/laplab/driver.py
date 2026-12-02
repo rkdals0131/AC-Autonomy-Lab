@@ -51,7 +51,9 @@ PARAM_SPACE: list[ParamSpec] = [
                                          "beyond dv_band in a corner"),
     ParamSpec("dv_band", 0.0, 0.6, 0.2, doc="limit governor: running wide by less than this is tolerated (m)"),
     ParamSpec("ramp0", 0.5, 1.0, 1.0, doc="limit seeking: lateral acceleration starts at this fraction of a_lat "
-                                         "and ramps to 1 over the course's ramp window (skidpad: first lap)"),
+                                         "and ramps to 1 over the course's ramp window (skidpad: first right lap)"),
+    ParamSpec("dip0", 0.5, 1.0, 1.0, doc="speed dip after a transition (skidpad: from the crossing into the first "
+                                        "left lap): lateral acceleration drops to this fraction and ramps back"),
     # straight-line launch (acceleration event)
     ParamSpec("launch_thr", 0.2, 1.0, 1.0, doc="launch: throttle at the start of the ramp"),
     ParamSpec("launch_ramp_s", 0.0, 1.5, 0.0, doc="launch: time to ramp the throttle to 1 (s)"),
@@ -168,14 +170,34 @@ class PathDriver:
         self.vehicle = vehicle
         self.params = {**default_params(), **(params or {})}
         p = self.params
-        a_lat = p["a_lat"]
-        rw = getattr(track, "ramp_window", None)
-        if rw is not None and p["ramp0"] < 1.0:  # approach the grip limit from below
-            f = np.clip((track.s - rw[0]) / max(rw[1] - rw[0], 1e-6), 0.0, 1.0)
-            a_lat = p["a_lat"] * (p["ramp0"] + (1.0 - p["ramp0"]) * f)
-        self.profile = speed_profile(track, a_lat, p["a_acc"], p["a_brake"], p["v_max"])
+        self.profile = self._profile(track, p)
         self.state = DriverState()
         self.stop_mode = False
+
+    @staticmethod
+    def _profile(track, p: dict) -> np.ndarray:
+        """Speed profile with the course's ramp windows: (param, s0, s1, after_only). The lateral acceleration
+        limit is scaled from p[param] at s0 to 1 at s1. after_only: the slowdown must not reach back before s0
+        (it starts there as a step, e.g. right after a timing line), so the part before s0 ignores the window."""
+        windows = [w for w in (getattr(track, "ramp_windows", None) or []) if p.get(w[0], 1.0) < 1.0]
+
+        def a_lat_with(ws):
+            a = np.full(track.n, p["a_lat"])
+            for name, s0, s1, after_only in ws:
+                f = np.clip((track.s - s0) / max(s1 - s0, 1e-6), 0.0, 1.0)
+                scale = p[name] + (1.0 - p[name]) * f
+                if after_only:
+                    scale = np.where(track.s >= s0, scale, 1.0)
+                a = np.minimum(a, p["a_lat"] * scale)
+            return a
+
+        prof = speed_profile(track, a_lat_with(windows), p["a_acc"], p["a_brake"], p["v_max"])
+        for w in windows:
+            if w[3]:
+                free = speed_profile(track, a_lat_with([x for x in windows if x is not w]), p["a_acc"], p["a_brake"],
+                                     p["v_max"])
+                prof = np.where(track.s < w[1], free, prof)
+        return prof
 
     def reset(self) -> None:
         self.state = DriverState()

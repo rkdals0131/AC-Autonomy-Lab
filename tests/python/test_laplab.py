@@ -207,6 +207,26 @@ class SkidpadTests(unittest.TestCase):
             self.assertAlmostEqual(lap, 2 * math.pi * r / v, delta=0.35)
         self.assertAlmostEqual(res["cost"], sum(res["lap_times"]) / 2, places=3)
 
+    def test_ramp_and_dip_windows(self):
+        base = {**default_params(), "a_lat": 12.0}
+        path = self.course.path(base)
+        names = [w[0] for w in path.ramp_windows]
+        self.assertEqual(names, ["ramp0", "dip0"])
+        free = PathDriver(path, self.env.vehicle, base).profile
+        ramp = PathDriver(path, self.env.vehicle, {**base, "ramp0": 0.7}).profile
+        dip = PathDriver(path, self.env.vehicle, {**base, "dip0": 0.7}).profile
+        _, r0, r1, _ = path.ramp_windows[0]
+        _, d0, d1, _ = path.ramp_windows[1]
+        s = path.s
+        # the ramp slows the entry and the start of the first right lap, nothing after it
+        self.assertTrue(np.all(ramp <= free + 1e-9))
+        self.assertLess(float(ramp[np.searchsorted(s, r0 + 1.0)]), float(free[np.searchsorted(s, r0 + 1.0)]) - 0.5)
+        np.testing.assert_allclose(ramp[s > r1 + 1.0], free[s > r1 + 1.0])
+        # the dip starts at the crossing: the timed right lap before it is untouched
+        np.testing.assert_allclose(dip[s < d0], free[s < d0])
+        self.assertLess(float(dip[np.searchsorted(s, d0 + 5.0)]), float(free[np.searchsorted(s, d0 + 5.0)]) - 0.5)
+        np.testing.assert_allclose(dip[s > d1 + 1.0], free[s > d1 + 1.0])
+
     def test_too_fast_is_a_dnf(self):
         p = {**default_params(), "a_lat": 22.0}  # beyond the kinematic model's grip (13 m/s^2)
         res = self.drive(p)

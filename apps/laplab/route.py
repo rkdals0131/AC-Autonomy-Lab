@@ -33,7 +33,8 @@ class Route:
                           else self._curvature())
         self.width_l = np.full(self.n, 50.0)
         self.width_r = np.full(self.n, 50.0)
-        self.ramp_window: tuple[float, float] | None = None  # (s0, s1): where the driver may ramp up to the limit
+        # (param, s0, s1, after_only): where the driver ramps its lateral acceleration (see PathDriver._profile)
+        self.ramp_windows: list[tuple[str, float, float, bool]] = []
 
     def _curvature(self) -> np.ndarray:
         h = self.seg_heading
@@ -104,6 +105,11 @@ class RouteBuilder:
     @property
     def end(self) -> np.ndarray:
         return np.array(self.pts[-1])
+
+    @property
+    def length(self) -> float:
+        p = np.array(self.pts)
+        return float(np.hypot(*np.diff(p, axis=0).T).sum()) if len(p) > 1 else 0.0
 
     def line_to(self, x: float, y: float) -> "RouteBuilder":
         p0 = self.end

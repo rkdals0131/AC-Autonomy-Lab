@@ -1,6 +1,14 @@
 # 자동 랩타임 튜닝 (`apps/laplab`)
 
-트랙 한 바퀴를 에피소드 하나로 보고, 주행기 파라미터를 CMA-ES로 바꿔 가며 랩타임을 줄입니다. 게임에서 밤새 돌릴 수도 있고, 게임 없이 오프라인 대역(kinematic 모델)으로 파이프라인만 확인할 수도 있습니다.
+한 번의 주행(에피소드)을 점수 하나로 보고, 주행기 파라미터를 CMA-ES로 바꿔 가며 기록을 줄입니다. 게임에서 밤새 돌릴 수도 있고, 게임 없이 오프라인 대역(kinematic 모델)으로 파이프라인만 확인할 수도 있습니다.
+
+지원하는 종목은 다음과 같습니다.
+
+| 종목 | 코스 | 점수 |
+| --- | --- | --- |
+| Skidpad (`skidpad.py`) | 콘에서 두 원의 중심·반경을 맞추고 8자 경로를 만듦 | 오른쪽 2바퀴째와 왼쪽 2바퀴째의 평균 + 콘 0.2초 |
+| Acceleration (`accel.py`) | 규정 배치(75 m, 폭 3 m) 합성, 또는 Skidpad 맵의 진입 축 위 짧은 발진 구간 | 출발선→결승선 시간 + 콘 2초 |
+| 닫힌 트랙 (`courses.py`) | 트랙 JSON 중심선과 콘 코리도 | 랩타임 + 콘 2초, OC 10초 |
 
 ```text
 tracks/<id>.json ─▶ 코리도(경계 콘) ─▶ 주행선(가운데 / 최소 곡률, 슬라럼 회피) ─▶ 주행기(pure pursuit + 속도 프로파일)
@@ -14,6 +22,8 @@ tracks/<id>.json ─▶ 코리도(경계 콘) ─▶ 주행선(가운데 / 최�
 
 ```powershell
 # 게임 없이: 오프라인 대역으로 파이프라인 확인 (실제 AC 물리가 아님)
+pixi run tune-dry -- --track FSK-2026-Skidpad --generations 10
+pixi run tune-dry -- --track accel_std --generations 10     # 규정 배치 가속 (합성)
 pixi run tune-dry -- --track FSK-2026-Endurance --generations 10
 pixi run tune-dry -- --track oval --generations 5          # 합성 타원 트랙
 
@@ -21,6 +31,7 @@ pixi run tune-dry -- --track oval --generations 5          # 합성 타원 트�
 pixi run relay
 pixi run tune -- --hours 8                                  # 트랙은 게임에서 자동 인식
 pixi run tune -- --hours 8 --session <이름>                 # 같은 이름으로 다시 실행하면 이어서 진행
+pixi run tune -- --event launch --hours 1                   # Skidpad 맵에서 20 m 발진 구간 (가속 종목 준비)
 
 # 찾은 최고 파라미터로 주행만 (구경용)
 pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats 3
@@ -30,7 +41,9 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `--params` | `all` | 튜닝할 파라미터 (쉼표 구분). 나머지는 기본값 또는 `--init`의 값으로 고정 |
+| `--event` | `auto` | 종목. `auto`는 트랙 이름으로 정함(`skidpad`, `accel`, 그 밖은 닫힌 트랙). `launch`는 Skidpad 맵의 발진 구간 |
+| `--params` | `auto` | 튜닝할 파라미터 (쉼표 구분). `auto`는 종목별 목록, `all`은 전부. 나머지는 기본값 또는 `--init`의 값으로 고정 |
+| `--set` | - | 고정값 덮어쓰기, 예: `a_acc=6,v_max=20` |
 | `--init` | - | 시작 파라미터 JSON (예: 이전 세션의 `best.json`) |
 | `--popsize` / `--sigma` | 4+3ln(n) / 0.2 | CMA-ES 세대 크기와 초기 탐색 폭 (정규화된 [0, 1] 공간 기준) |
 | `--laps` / `--objective` | 1 / `sum` | 에피소드당 계측 랩 수, 비용을 랩 합(`sum`) 또는 최고 랩(`best`)으로 |
@@ -44,7 +57,7 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
 | 파일 | 내용 |
 | --- | --- |
 | `trials.jsonl` | 에피소드마다 한 줄: 파라미터, 상태(ok/DNF), 랩타임, 페널티, 맞은 콘, 최고 속도, 비용 |
-| `traj/<trial>.json` | 10 Hz 궤적 (t, x, y, v, steer, throttle, brake, 중심선 기준 횡오프셋) |
+| `traj/<trial>.json` | 10 Hz 궤적 (t, x, y, v, steer, throttle, brake, 경로 기준 횡오프셋, yaw rate, 횡속도, 앞·뒤 평균 슬립각, 앞·뒤 평균 슬립 비) |
 | `cma_state.json` | CMA-ES 상태 (이어서 실행할 때 사용) |
 | `best.json` | 지금까지 가장 좋은 파라미터 |
 | `REPORT.md` | 기준 대비 개선, 세대별 최고 비용, 최고 파라미터 표 |
@@ -52,7 +65,7 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
 - 사람이 개입하면(브레이크·조향·F11) 튜너가 멈추고 종료 코드 2로 끝납니다. 같은 명령을 다시 실행하면 이어서 합니다.
 - 게임 일시정지, 리스 만료, 상태 끊김은 그 에피소드만 다시 달립니다(점수에 넣지 않음).
 
-## 2. 에피소드와 비용
+## 2. 에피소드와 비용 (닫힌 트랙)
 
 1. 출발선 `--start-offset` m 뒤, 주행선 위로 teleport합니다.
 2. 정지 상태에서 arm하고 출발합니다.
@@ -80,11 +93,36 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
   - 상자 제약 QP를 projected Newton으로 풉니다(numpy만 사용).
   - 파라미터 `line`이 두 경로를 섞습니다. 볼록 결합이라 항상 제약을 만족합니다.
 
-## 4. 튜닝 파라미터 (`driver.py`)
+## 4. Skidpad (`skidpad.py`)
+
+- **기하:** 트랙 JSON의 경로 마커 M1(출발)–M5(결승)와 콘으로 두 원을 맞춥니다.
+  - 중심은 M2(교차점)와 M3/M4의 중점에서 시작해, 안쪽·바깥쪽 콘 고리 반경의 분산이 최소가 되도록 Gauss-Newton으로 다듬습니다.
+  - FSK 2026 Skidpad: 중심 간 거리 17.78 m, 안쪽 콘 반경 최대 7.57 m, 바깥쪽 최소 10.36 m.
+- **주행 순서:** 진입 → 오른쪽 원 2바퀴(시계 방향) → 교차 → 왼쪽 원 2바퀴(반시계) → 탈출. 두 원은 같은 반경의 동심원이고, 교차점을 지나는 내접선으로 잇습니다.
+- **경로 반경:** 파라미터 `line`이 반경을 고릅니다. 0은 차선 가운데, 1은 안쪽 콘 + 차 반폭 + 콘 반경 + 여유 0.10 m입니다. 정상 원선회에서 랩타임은 2π√(r/a)라 반경이 작을수록 빠르지만, 추적 오차가 있으면 안쪽 콘을 칩니다.
+- **계측:** 두 원 중심을 잇는 선(교차점 ±4 m)을 진행 방향으로 지날 때마다 시각을 보간해 기록합니다.
+  - 2→3번째 통과가 오른쪽 계측 랩, 4→5번째가 왼쪽 계측 랩이고, 점수는 둘의 평균입니다.
+  - 각 원에서 실제로 한 바퀴(±0.4바퀴)를 돌았는지 각도로 확인합니다.
+  - 콘 접촉 1개당 0.2초입니다. 차 전체가 차선(두 고리, 진입·탈출 차선) 밖으로 나가면 DNF입니다.
+- **한계 주행:** 첫 바퀴는 계측하지 않으므로, 여기서 한계에 다가갑니다.
+  - `ramp0`: 횡가속 목표를 `a_lat`의 이 비율에서 시작해 첫 바퀴의 75 % 지점까지 1로 올립니다.
+  - `k_dv`, `dv_band`: 코너에서 경로보다 바깥으로 `dv_band` 넘게 밀리면, 넘은 만큼 속도 목표를 낮춥니다. 접지 한계를 넘은 속도에서 스스로 물러납니다.
+  - `k_us`: 횡가속에 비례해 조향을 더하는 언더스티어 보상입니다.
+
+## 5. Acceleration (`accel.py`)
+
+- **규정형 계측:** 차 앞끝을 출발선 0.30 m 뒤에 세우고, 앞끝이 출발선을 지날 때부터 결승선(75 m)을 지날 때까지 잽니다. 10·20·40·60 m 구간 기록도 남깁니다.
+- **점수:** 시간 + 콘 접촉 1개당 2초. 차 전체가 차선 밖으로 나가면 DNF입니다.
+- **코스:** FSK Acceleration 트랙 데이터가 아직 없어 두 가지를 씁니다.
+  - `--track accel_std`: 규정 배치(75 m, 폭 3 m, 콘 5 m 간격) 합성 코스. 오프라인 전용입니다.
+  - `--event launch`: Skidpad 맵의 진입 → 교차점 → 탈출 축 위 20 m 직선입니다. 가속 기록은 처음 20 m의 발진이 대부분을 정하므로, 게임에서 발진 제어를 지금 맞출 수 있습니다.
+- **발진 주행기 (`LaunchDriver`):** 조향은 경로 추종 그대로입니다. 스로틀은 `launch_thr`에서 1까지 `launch_ramp_s` 동안 올리고, 구동 바퀴 슬립 비가 `tc_slip`을 넘으면 넘은 만큼 줄입니다(`tc_gain`, 0이면 끔). 슬립 비는 relay의 `/ac/wheels/state`에서 옵니다.
+
+## 6. 튜닝 파라미터 (`driver.py`)
 
 | 이름 | 범위 | 기본 | 의미 |
 | --- | --- | --- | --- |
-| `line` | 0–1 | 0 | 0 = 가운데 경로, 1 = 최소 곡률 경로 |
+| `line` | 0–1 | 0 | 닫힌 트랙: 0 = 가운데 경로, 1 = 최소 곡률 경로. Skidpad: 0 = 차선 가운데, 1 = 가장 작은 반경 |
 | `a_lat` | 4–22 | 8 | 속도 프로파일의 횡가속 한계 (m/s²) |
 | `a_acc` | 2–14 | 5 | 가속 한계 (m/s²) |
 | `a_brake` | 3–20 | 8 | 제동 한계 (m/s²) |
@@ -94,8 +132,22 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
 | `la_gain` | 0.05–0.6 | 0.22 | 속도당 전방주시 증가 (s) |
 | `k_cte` | 0–3 | 1.0 | 횡오차 감쇠 이득 |
 | `kp_speed` | 0.1–1.5 (log) | 0.4 | 속도 PI 비례 이득 |
+| `k_us` | 0–0.006 | 0 | 언더스티어 보상: 횡가속당 추가 조향 (rad/(m/s²)) |
+| `k_dv` | 0–6 | 0 | 한계 조속기: 코너에서 바깥으로 밀린 거리당 속도 목표 감소 (m/s per m) |
+| `dv_band` | 0–0.6 | 0.2 | 한계 조속기: 이만큼까지 밀리는 것은 허용 (m) |
+| `ramp0` | 0.5–1 | 1 | 한계 탐색: 횡가속 목표의 시작 비율 (Skidpad 첫 바퀴에서 1까지 올림) |
+| `launch_thr` | 0.2–1 | 1 | 발진: 램프 시작 스로틀 |
+| `launch_ramp_s` | 0–1.5 | 0 | 발진: 스로틀을 1까지 올리는 시간 (s) |
+| `tc_slip` | 0.03–0.4 | 0.15 | 트랙션 컨트롤 목표 슬립 비 |
+| `tc_gain` | 0–20 | 0 | 트랙션 컨트롤: 목표를 넘은 슬립 비당 스로틀 감소 (0 = 끔) |
 
-## 5. 확인된 것과 한계
+종목별 기본 튜닝 목록(`--params auto`)은 다음과 같습니다.
+
+- 닫힌 트랙: `line`부터 `k_us`까지 11개.
+- Skidpad: `line, a_lat, ramp0, t_preview, la_min, la_gain, k_cte, kp_speed, k_us, k_dv, dv_band`.
+- Acceleration/launch: `launch_thr, launch_ramp_s, tc_slip, tc_gain, la_min, k_cte`.
+
+## 7. 확인된 것과 한계
 
 - **오프라인 대역 (2026-12-02):** Endurance에서 기준 89.4초가 3세대 만에 76.5초가 됐습니다. 이 수치는 파이프라인 확인용이고, AC 물리와는 다릅니다.
 - **mock_ac + relay (격리된 이름·도메인):** teleport → arm → Endurance 한 바퀴(85.3초) → 정지 → 해제가 ROS 경로로 동작했습니다.
