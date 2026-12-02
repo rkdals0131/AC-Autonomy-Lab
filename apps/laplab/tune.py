@@ -160,7 +160,9 @@ def write_report(sess: Session, meta: dict, names: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--env", choices=["ros", "kinematic"], default="ros")
+    ap.add_argument("--env", choices=["ros", "kinematic", "dyn"], default="ros",
+                    help="dyn: the fitted dynamics model (dynenv.py, needs --dyn-model); like kinematic, no game")
+    ap.add_argument("--dyn-model", default="", help="--env dyn: model JSON written by dynfit.py")
     ap.add_argument("--track", default="", help="track id (tracks/<id>.json), or synthetic 'oval', 'skidpad_std', "
                                                 "'accel_std' (kinematic only); ros: defaults to the game's track")
     ap.add_argument("--event", choices=EVENTS, default="auto",
@@ -217,6 +219,15 @@ def main(argv: list[str] | None = None) -> int:
         if game_track and track_id.lower() != game_track.lower():
             print(f"--track {track_id} but the game is on {info['track_id']}", file=sys.stderr)
             return EXIT_NOT_READY
+        vehicle = env.vehicle
+    elif args.env == "dyn":
+        from dynenv import DynEnv
+        if not args.dyn_model:
+            print("--env dyn needs --dyn-model <json>", file=sys.stderr)
+            return 2
+        env = DynEnv(args.dyn_model)
+        car_id = env.params.get("meta", {}).get("car_id", "")
+        track_id = args.track or "oval"
         vehicle = env.vehicle
     else:
         track_id = args.track or "oval"

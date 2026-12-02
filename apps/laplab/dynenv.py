@@ -1,0 +1,504 @@
+"""Data-driven lightweight vehicle simulator (planar double-track), fitted to logged game data by dynfit.py.
+
+DynEnv has the same interface as KinematicEnv / AcRosEnv:
+
+    obs = env.reset(x, y, yaw)   # standstill there
+    obs = env.step(cmd)          # one game frame (sub-stepped inside)
+    env.release(); env.close()
+
+Model (all numpy, batch-vectorized so dynfit can roll out many start points at once):
+- planar rigid body at the centre of gravity: vx, vy (body), yaw rate r; aero drag + rolling resistance;
+- quasi-static wheel loads: Fz_i = fz0_i + k_ax_i ax + k_ay_i ay + k_v2_i vx^2 (regressed), ax/ay low-passed;
+- tyres: normalized combined slip (sx = kappa/kappa_pk, sy = alpha/alpha_pk, s = |(sx, sy)|) with a Magic Formula
+  shape per direction and power-law load sensitivity of the friction coefficient (friction ellipse);
+- wheel spin: one rotational state per wheel, semi-implicit (linearized tyre stiffness) so wheelspin is stable at
+  the frame rate; brakes lock a wheel when they can stop it within the sub-step;
+- powertrain: front wheels each get the front-wheel torque map, the rear axle gets the rear map through a
+  torque-sensitive viscous limited-slip differential; maps are bilinear tables over (throttle, speed);
+- steering: applied command -> per-wheel angle (odd polynomial, Ackermann via the inner/outer asymmetry),
+  dead time in frames (no rate limit observed);
+- Obs.slip_ratio is the slip ratio as the game reports it: a relaxation-length lag of the wheel-speed slip
+  (sim.slip_obs_relax_m; the tyre forces use the wheel-speed slip). Traction-control drivers react to it.
+- optional throttle response lag (powertrain.throttle_tau_s, default 0: the fit found it hurts closed-loop
+  agreement of traction-control launches).
+
+Sign conventions follow the game's logs: slip angle > 0 gives a positive (leftward) lateral force; slip ratio is
+(omega R - v_long) / |v_long|. Obs x, y are the rear-axle point (base_link); Obs.vy is reported at the point the
+game reports it (chassis "obs_vy_ref_m" ahead of the rear axle; the game's odom twist is not at base_link).
+"""
+from __future__ import annotations
+
+import json
+import math
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from driver import Command, Obs, VehicleInfo
+
+FORMAT = "laplab-dynenv/1"
+G = 9.81
+
+
+# ----------------------------------------------------------------------------------------------- tyre shape
+def mf_b_for_peak(c: float, e: float) -> float:
+    """B such that sin(C atan(B s - E (B s - atan(B s)))) peaks at s = 1."""
+    c = min(max(c, 1.01), 1.99)
+    target = math.tan(math.pi / (2.0 * c))
+    lo, hi = 1e-4, 1e4
+    for _ in range(200):  # g(B) = B - E (B - atan B) is increasing for E < 1
+        mid = math.sqrt(lo * hi)
+        g = mid - e * (mid - math.atan(mid))
+        lo, hi = (mid, hi) if g < target else (lo, mid)
+    return math.sqrt(lo * hi)
+
+
+def mf_shape(s: np.ndarray, b, c, e) -> tuple[np.ndarray, np.ndarray]:
+    """Normalized force f(s) (peak 1 at s = 1) and df/ds for s >= 0."""
+    bs = b * s
+    u = bs - e * (bs - np.arctan(bs))
+    phi = np.arctan(u)
+    f = np.sin(c * phi)
+    du = b - e * (b - b / (1.0 + bs * bs))
+    df = np.cos(c * phi) * c / (1.0 + u * u) * du
+    return f, df
+
+
+@dataclass
+class TyreVec:
+    """Tyre parameters, each a scalar or an array broadcastable against the wheel axis."""
+    mu_y: np.ndarray
+    mu_x: np.ndarray
+    fz_ref: np.ndarray
+    ls_y: np.ndarray
+    ls_x: np.ndarray
+    a_pk: np.ndarray      # rad
+    k_pk: np.ndarray
+    b_y: np.ndarray
+    c_y: np.ndarray
+    e_y: np.ndarray
+    b_x: np.ndarray
+    c_x: np.ndarray
+    e_x: np.ndarray
+    x_drive: np.ndarray = 1.0   # friction scale for driving slip (kappa > 0); the game's tyre is asymmetric
+
+    @staticmethod
+    def from_axle(t: dict) -> "TyreVec":
+        return TyreVec(t["mu_y"], t["mu_x"], t["fz_ref"], t["ls_y"], t["ls_x"], math.radians(t["alpha_pk_deg"]),
+                       t["kappa_pk"], mf_b_for_peak(t["c_y"], t["e_y"]), t["c_y"], t["e_y"],
+                       mf_b_for_peak(t["c_x"], t["e_x"]), t["c_x"], t["e_x"], t.get("mu_x_drive", 1.0))
+
+
+def tyre_eval(alpha, kappa, fz, grip, tv: TyreVec):
+    """Normalized combined slip with Magic Formula shapes and power-law load sensitivity.
+    Returns wheel-frame (F_long, F_lat, dF_long/dkappa). alpha in rad (game sign: alpha > 0 -> F_lat > 0)."""
+    fzp = np.maximum(fz, 1.0)
+    rel = fzp / tv.fz_ref
+    muy = tv.mu_y * rel ** (tv.ls_y - 1.0) * grip
+    mux = tv.mu_x * rel ** (tv.ls_x - 1.0) * grip * np.where(kappa > 0.0, tv.x_drive, 1.0)
+    sx = kappa / tv.k_pk
+    sy = alpha / tv.a_pk
+    s = np.sqrt(sx * sx + sy * sy)
+    small = s < 1e-6
+    s_safe = np.maximum(s, 1e-6)
+    fy_s, _ = mf_shape(s_safe, tv.b_y, tv.c_y, tv.e_y)
+    fx_s, dfx_s = mf_shape(s_safe, tv.b_x, tv.c_x, tv.e_x)
+    gx = np.where(small, tv.b_x * tv.c_x, fx_s / s_safe)   # f(s)/s, finite at s = 0
+    gy = np.where(small, tv.b_y * tv.c_y, fy_s / s_safe)
+    fz_pos = np.maximum(fz, 0.0)
+    fl = mux * fz_pos * gx * sx
+    ft = muy * fz_pos * gy * sy
+    cx2 = np.where(small, 1.0, (sx / s_safe) ** 2)
+    dfl = mux * fz_pos / tv.k_pk * (np.where(small, tv.b_x * tv.c_x, dfx_s) * cx2 + gx * (1.0 - cx2))
+    return fl, ft, dfl
+
+
+# ----------------------------------------------------------------------------------------------- defaults
+def default_params() -> dict:
+    """Synthetic, round-number parameters of a generic ~280 kg formula-student-like car (loads from textbook
+    statics). Used by the unit tests and as dynfit's starting point; NOT fitted to any data."""
+    m, L, lf, h, tw = 280.0, 1.55, 0.80, 0.30, 1.20
+    lr = L - lf
+    fzf, fzr = m * G * lr / (2.0 * L), m * G * lf / (2.0 * L)
+    kx = m * h / (2.0 * L)                  # per wheel, N per m/s^2 of ax
+    ky = m * h / tw / 2.0                   # per wheel, N per m/s^2 of ay (half per axle)
+    tyre = {"mu_y": 1.5, "mu_x": 1.5, "fz_ref": 700.0, "ls_y": 0.8, "ls_x": 0.8, "alpha_pk_deg": 7.0,
+            "kappa_pk": 0.10, "c_y": 1.45, "e_y": -0.5, "c_x": 1.55, "e_x": 0.0, "mu_x_drive": 1.0}
+    return {
+        "format": FORMAT,
+        "meta": {"model": "v0", "car_id": "synthetic", "fit_date": None, "data": [], "notes": "synthetic defaults"},
+        "chassis": {"mass": m, "iz": 150.0, "lf": lf, "wheelbase": L, "track_f": tw, "track_r": tw,
+                    "obs_vy_ref_m": lr},
+        "loads": {"fz0": [fzf, fzf, fzr, fzr], "k_ax": [-kx, -kx, kx, kx], "k_ay": [-ky, ky, -ky, ky],
+                  "k_v2": [0.2, 0.2, 0.3, 0.3], "tau_s": 0.02, "fz_min": 0.0},
+        "tyre_front": dict(tyre),
+        "tyre_rear": dict(tyre),
+        "surface_grip": 1.0,
+        "steering": {"poly_fl": [math.radians(25.0), 0.0, 0.0], "delay_frames": 1},
+        "powertrain": {
+            "thr_knots": [0.0, 1.0],
+            "v_knots": [0.0, 30.0],
+            "front_wheel_nm": [[0.0, 0.0], [100.0, 100.0]],   # [thr][v], per front wheel
+            "rear_axle_nm": [[0.0, 0.0], [200.0, 200.0]],     # [thr][v], whole rear axle
+            "power_limit_w": 80000.0,
+            "lsd_c0": 0.5, "lsd_c1": 0.05,
+            "wheel_inertia_f": 0.4, "wheel_inertia_r": 0.6,
+            "wheel_radius": 0.23,
+            "rolling_nm": 3.0,
+            "delay_frames": 1,
+            "throttle_tau_s": 0.0,
+        },
+        "brakes": {"front_nm": 500.0, "rear_nm": 100.0},
+        "aero": {"drag_n_per_v2": 0.6, "rolling_n": 30.0},
+        "sim": {"dt": 1.0 / 60.0, "substeps": 5, "v_eps": 1.0, "slip_obs_relax_m": 0.0, "slip_obs_relax_v0": 0.0},
+        "validation": {},
+    }
+
+
+def load_params(path: str | Path) -> dict:
+    p = json.loads(Path(path).read_text(encoding="utf-8"))
+    if p.get("format") != FORMAT:
+        raise ValueError(f"{path}: not a {FORMAT} model file")
+    return p
+
+
+def save_params(p: dict, path: str | Path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(p, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+# ----------------------------------------------------------------------------------------------- model
+class Table2:
+    """Bilinear table z[thr][v] with clamped ends."""
+
+    def __init__(self, thr_knots, v_knots, z):
+        self.t = np.asarray(thr_knots, dtype=float)
+        self.v = np.asarray(v_knots, dtype=float)
+        self.z = np.asarray(z, dtype=float).reshape(len(self.t), len(self.v))
+
+    def __call__(self, thr: np.ndarray, v: np.ndarray) -> np.ndarray:
+        it, ft = _locate(self.t, thr)
+        iv, fv = _locate(self.v, v)
+        z = self.z
+        return ((1 - ft) * ((1 - fv) * z[it, iv] + fv * z[it, iv + 1])
+                + ft * ((1 - fv) * z[it + 1, iv] + fv * z[it + 1, iv + 1]))
+
+
+def _locate(knots: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if len(knots) == 1:
+        raise ValueError("table needs two knots per axis")
+    x = np.clip(x, knots[0], knots[-1])
+    i = np.clip(np.searchsorted(knots, x, side="right") - 1, 0, len(knots) - 2)
+    f = (x - knots[i]) / (knots[i + 1] - knots[i])
+    return i, f
+
+
+class State:
+    """Batch state (B cars). Positions/velocities at the centre of gravity, body frame velocities."""
+
+    def __init__(self, n: int):
+        z = lambda: np.zeros(n)  # noqa: E731
+        self.X, self.Y, self.psi = z(), z(), z()
+        self.vx, self.vy, self.r = z(), z(), z()
+        self.omega = np.zeros((n, 4))
+        self.ax_f, self.ay_f = z(), z()
+        self.thr_f = z()          # throttle after the powertrain's response lag
+        self.gear_on = np.ones(n, dtype=bool)
+        # diagnostics of the last sub-step
+        self.fz = np.zeros((n, 4))
+        self.kappa = np.zeros((n, 4))
+        self.kappa_obs = np.zeros((n, 4))   # slip ratio as the game reports it (relaxed)
+        self.alpha = np.zeros((n, 4))
+        self.fl = np.zeros((n, 4))
+        self.ft = np.zeros((n, 4))
+        self.delta = np.zeros((n, 4))
+
+    def copy(self) -> "State":
+        s = State.__new__(State)
+        for k, v in self.__dict__.items():
+            setattr(s, k, v.copy())
+        return s
+
+
+class DynModel:
+    def __init__(self, params: dict):
+        self.p = params
+        c = params["chassis"]
+        self.m = float(c["mass"])
+        self.iz = float(c["iz"])
+        self.L = float(c["wheelbase"])
+        self.lf = float(c["lf"])
+        self.lr = self.L - self.lf
+        tf, tr = float(c["track_f"]), float(c["track_r"])
+        self.wx = np.array([self.lf, self.lf, -self.lr, -self.lr])
+        self.wy = np.array([tf / 2, -tf / 2, tr / 2, -tr / 2])
+        self.obs_ref = float(c.get("obs_vy_ref_m", self.lr))
+        ld = params["loads"]
+        self.fz0 = np.asarray(ld["fz0"], float)
+        self.k_ax = np.asarray(ld["k_ax"], float)
+        self.k_ay = np.asarray(ld["k_ay"], float)
+        self.k_v2 = np.asarray(ld["k_v2"], float)
+        self.load_tau = float(ld.get("tau_s", 0.0))
+        self.fz_min = float(ld.get("fz_min", 0.0))
+        self.grip = float(params.get("surface_grip", 1.0))
+        # per-wheel tyre parameter vectors (front, front, rear, rear)
+        tf_, tr_ = params["tyre_front"], params["tyre_rear"]
+
+        def vec(key):
+            return np.array([tf_[key], tf_[key], tr_[key], tr_[key]], dtype=float)
+
+        self.mu_y, self.mu_x = vec("mu_y"), vec("mu_x")
+        self.fz_ref = vec("fz_ref")
+        self.ls_y, self.ls_x = vec("ls_y"), vec("ls_x")
+        self.a_pk = np.radians(vec("alpha_pk_deg"))
+        self.k_pk = vec("kappa_pk")
+        self.c_y, self.e_y = vec("c_y"), vec("e_y")
+        self.c_x, self.e_x = vec("c_x"), vec("e_x")
+        self.b_y = np.array([mf_b_for_peak(c_, e_) for c_, e_ in zip(self.c_y, self.e_y)])
+        self.b_x = np.array([mf_b_for_peak(c_, e_) for c_, e_ in zip(self.c_x, self.e_x)])
+        self.x_drive = np.array([tf_.get("mu_x_drive", 1.0)] * 2 + [tr_.get("mu_x_drive", 1.0)] * 2)
+        self.tyre_vec = TyreVec(self.mu_y, self.mu_x, self.fz_ref, self.ls_y, self.ls_x, self.a_pk, self.k_pk,
+                                self.b_y, self.c_y, self.e_y, self.b_x, self.c_x, self.e_x, self.x_drive)
+        st = params["steering"]
+        self.steer_poly = np.asarray(st["poly_fl"], float)  # FL angle = a1 u + a2 u^2 + a3 u^3
+        pt = params["powertrain"]
+        self.tq_f = Table2(pt["thr_knots"], pt["v_knots"], pt["front_wheel_nm"])
+        self.tq_r = Table2(pt["thr_knots"], pt["v_knots"], pt["rear_axle_nm"])
+        self.p_lim = float(pt.get("power_limit_w", 0.0) or 0.0)
+        self.thr_tau = float(pt.get("throttle_tau_s", 0.0) or 0.0)
+        self.lsd_c0, self.lsd_c1 = float(pt.get("lsd_c0", 0.0)), float(pt.get("lsd_c1", 0.0))
+        self.J = np.array([pt["wheel_inertia_f"]] * 2 + [pt["wheel_inertia_r"]] * 2, dtype=float)
+        self.R = float(pt["wheel_radius"])
+        self.t_roll = float(pt.get("rolling_nm", 0.0))
+        br = params["brakes"]
+        self.tb = np.array([br["front_nm"]] * 2 + [br["rear_nm"]] * 2, dtype=float)
+        ae = params["aero"]
+        self.c_drag = float(ae["drag_n_per_v2"])
+        self.f_roll = float(ae.get("rolling_n", 0.0))
+        sim = params["sim"]
+        self.dt = float(sim["dt"])
+        self.n_sub = int(sim["substeps"])
+        self.v_eps = float(sim["v_eps"])
+        # the game's reported slip ratio lags the wheel-speed slip like a relaxation length (m); 0 = no lag
+        self.slip_obs_sigma = float(sim.get("slip_obs_relax_m", 0.0) or 0.0)
+        self.slip_obs_v0 = float(sim.get("slip_obs_relax_v0", 0.0) or 0.0)
+
+    # ------------------------------------------------------------------ pieces
+    def wheel_angles(self, u: np.ndarray) -> np.ndarray:
+        """Applied steering command u (B,) -> wheel angles (B, 4), + left. FR(u) = -FL(-u) by symmetry."""
+        a = self.steer_poly
+        u = np.clip(u, -1.0, 1.0)
+        fl = a[0] * u + a[1] * u * u + a[2] * u ** 3
+        fr = a[0] * u - a[1] * u * u + a[2] * u ** 3
+        z = np.zeros_like(u)
+        return np.stack([fl, fr, z, z], axis=1)
+
+    def loads(self, s: State) -> np.ndarray:
+        fz = (self.fz0 + self.k_ax * s.ax_f[:, None] + self.k_ay * s.ay_f[:, None]
+              + self.k_v2 * (s.vx * s.vx)[:, None])
+        return np.maximum(fz, self.fz_min)
+
+    def tyre(self, alpha, kappa, fz):
+        """Wheel-frame forces (F_long, F_lat) and dF_long/dkappa. alpha (rad, game sign), kappa, fz (N)."""
+        return tyre_eval(alpha, kappa, fz, self.grip, self.tyre_vec)
+
+    def drive_torques(self, thr: np.ndarray, vx: np.ndarray, gear_on: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        v = np.abs(vx)
+        tf = self.tq_f(thr, v)
+        tr = self.tq_r(thr, v)
+        # coast/regen torque (negative table values) fades out near standstill instead of reversing the car
+        fade = np.clip(vx / 0.3, 0.0, 1.0)
+        tf = np.where(tf < 0.0, tf * fade, tf)
+        tr = np.where(tr < 0.0, tr * fade, tr)
+        if self.p_lim > 0.0:
+            p = (2.0 * tf + tr) * np.maximum(v, 1.0) / self.R
+            scale = np.minimum(1.0, self.p_lim / np.maximum(p, 1.0))
+            tf, tr = tf * scale, tr * scale
+        on = gear_on.astype(float)
+        return tf * on, tr * on
+
+    # ------------------------------------------------------------------ integration
+    def substep(self, s: State, delta: np.ndarray, thr: np.ndarray, brk: np.ndarray, dt: float) -> None:
+        veps = self.v_eps
+        fz = self.loads(s)
+        # wheel-point velocities, wheel frame
+        vxw = s.vx[:, None] - s.r[:, None] * self.wy
+        vyw = s.vy[:, None] + s.r[:, None] * self.wx
+        cd, sd = np.cos(delta), np.sin(delta)
+        vl = vxw * cd + vyw * sd
+        vt = -vxw * sd + vyw * cd
+        den = np.maximum(np.abs(vl), veps)
+        alpha = -np.arctan2(vt, den)
+        kappa = (s.omega * self.R - vl) / den
+        fl, ft, dfl = self.tyre(alpha, kappa, fz)
+        # wheel spin first: semi-implicit with the linearized tyre stiffness (only its stabilizing part)
+        tf, tr = self.drive_torques(thr, s.vx, s.gear_on)
+        dw_r = s.omega[:, 2] - s.omega[:, 3]
+        c_lsd = np.minimum(self.lsd_c0 + self.lsd_c1 * np.abs(tr), 0.8 * min(self.J[2:]) / dt)
+        t_drive = np.stack([tf, tf, 0.5 * tr - c_lsd * dw_r, 0.5 * tr + c_lsd * dw_r], axis=1)
+        t_roll = self.t_roll * np.tanh(s.omega / 2.0)
+        net = t_drive - self.R * fl - t_roll
+        k_force = np.maximum(dfl, 0.0) * self.R / den          # dF_long / d omega
+        jeff = self.J + dt * self.R * k_force
+        w_free = s.omega + dt * net / jeff
+        tb = self.tb * np.clip(brk, 0.0, 1.0)[:, None]
+        dw_b = dt * tb / jeff
+        # brake opposes the rotation; a wheel the brake can stop within the step stays at zero
+        sign = np.sign(w_free)
+        w_new = np.where(np.abs(w_free) <= dw_b, 0.0, w_free - sign * dw_b)
+        # the body gets the tyre force consistent with the updated wheel speed (as implicit Euler would);
+        # using the pre-update force lags it by k_force * d_omega while the car accelerates
+        fl_cap = 1.2 * self.mu_x * np.maximum(self.x_drive, 1.0) * np.maximum(fz, 0.0) * (np.maximum(fz, 1.0) / self.fz_ref) ** (self.ls_x - 1.0)             * self.grip
+        fl = np.clip(fl + k_force * (w_new - s.omega), -fl_cap, fl_cap)
+        # body forces
+        fxb = fl * cd - ft * sd
+        fyb = fl * sd + ft * cd
+        v = s.vx
+        drag = self.c_drag * v * np.abs(v) + self.f_roll * np.tanh(v / 0.5)
+        fx_sum = fxb.sum(1) - drag
+        fy_sum = fyb.sum(1)
+        mz = (self.wx * fyb - self.wy * fxb).sum(1)
+        ax = fx_sum / self.m
+        ay = fy_sum / self.m
+        # body integration (semi-implicit Euler)
+        vx_dot = ax + s.vy * s.r
+        vy_dot = ay - s.vx * s.r
+        r_dot = mz / self.iz
+        s.vx = s.vx + dt * vx_dot
+        s.vy = s.vy + dt * vy_dot
+        s.r = s.r + dt * r_dot
+        # standstill: no creeping from rolling resistance
+        stop = (np.abs(s.vx) < 0.02) & (thr <= 0.0) & (np.abs(s.vy) < 0.02)
+        s.vx = np.where(stop, 0.0, s.vx)
+        s.vy = np.where(stop, 0.0, s.vy)
+        s.r = np.where(stop & (np.abs(s.r) < 0.02), 0.0, s.r)
+        w_new = np.where(stop[:, None] & (np.abs(w_new) < 0.1), 0.0, w_new)
+        s.omega = w_new
+        c, sn = np.cos(s.psi), np.sin(s.psi)
+        s.X = s.X + dt * (s.vx * c - s.vy * sn)
+        s.Y = s.Y + dt * (s.vx * sn + s.vy * c)
+        s.psi = s.psi + dt * s.r
+        if self.load_tau > 0.0:
+            a = min(1.0, dt / self.load_tau)
+            s.ax_f = s.ax_f + a * (ax - s.ax_f)
+            s.ay_f = s.ay_f + a * (ay - s.ay_f)
+        else:
+            s.ax_f, s.ay_f = ax, ay
+        s.fz, s.kappa, s.alpha, s.fl, s.ft, s.delta = fz, kappa, alpha, fl, ft, delta
+        if self.slip_obs_sigma > 0.0:
+            a = np.minimum(1.0, dt * (np.abs(vl) + self.slip_obs_v0) / self.slip_obs_sigma)
+            s.kappa_obs = s.kappa_obs + a * (kappa - s.kappa_obs)
+        else:
+            s.kappa_obs = kappa
+
+    def frame(self, s: State, steer_u: np.ndarray, thr: np.ndarray, brk: np.ndarray) -> None:
+        """One game frame with the applied (already delayed) inputs."""
+        delta = self.wheel_angles(steer_u)
+        thr = np.clip(thr, 0.0, 1.0)
+        h = self.dt / self.n_sub
+        a = min(1.0, h / self.thr_tau) if self.thr_tau > 0.0 else 1.0
+        for _ in range(self.n_sub):
+            s.thr_f = s.thr_f + a * (thr - s.thr_f)
+            self.substep(s, delta, s.thr_f, brk, h)
+        s.psi = (s.psi + math.pi) % (2.0 * math.pi) - math.pi
+
+    # ------------------------------------------------------------------ conversions
+    def rear_axle_xy(self, s: State) -> tuple[np.ndarray, np.ndarray]:
+        return s.X - self.lr * np.cos(s.psi), s.Y - self.lr * np.sin(s.psi)
+
+    def set_rear_axle_pose(self, s: State, x, y, yaw) -> None:
+        s.psi = np.asarray(yaw, float) + 0.0 * s.psi
+        s.X = np.asarray(x, float) + self.lr * np.cos(s.psi)
+        s.Y = np.asarray(y, float) + self.lr * np.sin(s.psi)
+
+    def obs_vy(self, s: State) -> np.ndarray:
+        """Lateral velocity at the point the game reports it (obs_ref ahead of the rear axle)."""
+        return s.vy + s.r * (self.obs_ref - self.lr)
+
+    def set_from_obs_vy(self, s: State, vy_obs, r) -> None:
+        s.r = np.asarray(r, float) + 0.0 * s.r
+        s.vy = np.asarray(vy_obs, float) - s.r * (self.obs_ref - self.lr)
+
+    def settle_omega(self, s: State) -> None:
+        """Free-rolling wheel speeds for the current body velocity (used when a state is set from data)."""
+        vxw = s.vx[:, None] - s.r[:, None] * self.wy
+        s.omega = vxw / self.R
+
+
+# ----------------------------------------------------------------------------------------------- environment
+class DynEnv:
+    """Fitted double-track model behind the episode-environment interface (no game, no ROS)."""
+
+    def __init__(self, params: dict | str | Path | None = None, vehicle: VehicleInfo | None = None):
+        if params is None:
+            params = default_params()
+        elif not isinstance(params, dict):
+            params = load_params(params)
+        self.params = params
+        self.model = DynModel(params)
+        self.vehicle = vehicle or VehicleInfo(wheelbase_m=self.model.L)
+        st, pt = params["steering"], params["powertrain"]
+        self.steer_delay = int(st.get("delay_frames", 1))
+        self.pedal_delay = int(pt.get("delay_frames", 1))
+        self.t = 0.0
+        self.s = State(1)
+        self.gear = 0
+        self.frames = 0
+        self._q_steer: deque = deque()
+        self._q_pedal: deque = deque()
+        self._applied = Command(steer=0.0, throttle=0.0, brake=1.0, gear=0)
+
+    def reset(self, x: float, y: float, yaw: float) -> Obs:
+        self.s = State(1)
+        self.model.set_rear_axle_pose(self.s, np.array([x]), np.array([y]), np.array([yaw]))
+        self.s.fz[:] = self.model.loads(self.s)
+        self.gear = 0  # the game puts the car in neutral after a teleport; the driver asks for gear 1
+        self.s.gear_on[:] = False
+        self.t += 1.0
+        self.frames = 0
+        hold = Command(steer=0.0, throttle=0.0, brake=1.0, gear=-2)
+        self._q_steer = deque([hold] * self.steer_delay)
+        self._q_pedal = deque([hold] * self.pedal_delay)
+        return self._obs()
+
+    def step(self, cmd: Command) -> Obs:
+        self._q_steer.append(cmd)
+        self._q_pedal.append(cmd)
+        cs = self._q_steer.popleft()
+        cp = self._q_pedal.popleft()
+        if cp.gear is not None and cp.gear >= 0:
+            self.gear = min(int(cp.gear), max(1, self.vehicle.gear_count))
+        self.s.gear_on[:] = self.gear >= 1
+        self.model.frame(self.s, np.array([float(cs.steer)]), np.array([float(cp.throttle)]),
+                         np.array([float(cp.brake)]))
+        if not (np.isfinite(self.s.vx).all() and np.isfinite(self.s.X).all() and np.isfinite(self.s.omega).all()):
+            # should not happen; keep the episode alive as a stopped car (the timer will call it stuck)
+            x, y = self.model.rear_axle_xy(self.s)
+            yaw = self.s.psi
+            self.s = State(1)
+            self.model.set_rear_axle_pose(self.s, np.nan_to_num(x), np.nan_to_num(y), np.nan_to_num(yaw))
+        self._applied = cp
+        self.t += self.model.dt
+        self.frames += 1
+        return self._obs()
+
+    def release(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def _obs(self) -> Obs:
+        s, m = self.s, self.model
+        x, y = m.rear_axle_xy(s)
+        rpm = float(s.omega[0, 2:].mean() * 60.0 / (2.0 * math.pi)) if self.gear >= 1 else 0.0
+        return Obs(t=self.t, x=float(x[0]), y=float(y[0]), yaw=float(s.psi[0]), vx=float(s.vx[0]),
+                   vy=float(m.obs_vy(s)[0]), yaw_rate=float(s.r[0]), gear=self.gear, rpm=rpm,
+                   slip_ratio=tuple(float(k) for k in s.kappa_obs[0]),
+                   slip_angle_deg=tuple(float(math.degrees(a)) for a in s.alpha[0]),
+                   wheel_load_n=tuple(float(f) for f in s.fz[0]))
