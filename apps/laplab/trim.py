@@ -5,7 +5,13 @@ Steering (per frame):
     kappa_des = kappa_path(s + v * tr_preview) - e_y / lam^2 - 2 zeta e_psi / lam - tr_ki * integral(e_y)
     delta     = atan(L kappa_des) + k_us * v^2 kappa_des + tr_kr * (v kappa_des - yaw_rate)
   With the car following kappa_des, the lateral error obeys e'' + 2 zeta (v/lam) e' + (v/lam)^2 e = 0: it decays
-  over a distance of about lam metres whatever the speed. The integral removes the steady offset of running wide.
+  over a distance of about lam metres whatever the speed. The integral removes the steady offset of running wide;
+  the error is clipped to +-`IE_BAND` before it is integrated and the integral is held for `IE_HOLD_S` after each
+  change of corner direction (no wind-up from the transients after the entry and the crossover, which in game ran
+  0.6-0.7 m wide and then overshot into the inner cones).
+  Untimed transition laps: the reference is shifted outward by tr_off0 (m) at the start of each ramp window of the
+  route (entry, crossover), fading to zero at its end, so the overshoot after a transition stays off the inner
+  cones.
   While the front axle is past its slip cap the yaw-rate term may not add steering (more steer past the tyre peak
   only scrubs).
 
@@ -34,6 +40,8 @@ class TrimDriver(PathDriver):
     IE_MAX = 6.0            # integral clamp (m s)
     PEDAL_RATE = 3.0        # max pedal change per second (0 -> 1 in a third of a second)
     PEDAL_FLOOR = 0.25      # pedals always get at least this much
+    IE_BAND = 0.25          # the lateral error is clipped to this before it is integrated (m)
+    IE_HOLD_S = 1.5         # no integration this long after a change of corner direction (s)
 
     def reset(self) -> None:
         super().reset()
@@ -44,6 +52,7 @@ class TrimDriver(PathDriver):
         self.brk = 0.0
         self.last_t = None
         self.last_kappa_sign = 0.0
+        self.t_turn = -1e9
         self.log: dict[str, float] = {}
 
     def _front_slip(self, o: Obs) -> float | None:
@@ -53,6 +62,18 @@ class TrimDriver(PathDriver):
         if w and (w[0] + w[1]) > 1.0:
             return (abs(a[0]) * w[0] + abs(a[1]) * w[1]) / (w[0] + w[1])
         return 0.5 * (abs(a[0]) + abs(a[1]))
+
+    def _ref_offset(self, s: float) -> float:
+        """Lateral reference (m, + left): tr_off0 outward at the start of each ramp window, fading out."""
+        off0 = self.params.get("tr_off0", 0.0)
+        if off0 <= 0.0:
+            return 0.0
+        trk = self.track
+        for _name, s0, s1, _after in getattr(trk, "ramp_windows", ()):
+            if s0 <= s < s1:
+                k = trk.interp(trk.curvature, s)
+                return -math.copysign(off0 * (1.0 - (s - s0) / (s1 - s0)), k) if abs(k) > 1e-3 else 0.0
+        return 0.0
 
     def act(self, o: Obs) -> Command:
         if not hasattr(self, "ie"):
@@ -72,15 +93,17 @@ class TrimDriver(PathDriver):
             self.alpha_r += (0.5 * (abs(a[2]) + abs(a[3])) - self.alpha_r) * min(1.0, dt / 0.05)
 
         # ---- steering
-        e_y = pr.d
+        e_y = pr.d - self._ref_offset(pr.s)
         e_psi = wrap_pi(o.yaw - pr.heading)
         kappa = trk.interp(trk.curvature, pr.s + v * p["tr_preview"])
         sgn = math.copysign(1.0, kappa) if abs(kappa) > 1e-3 else 0.0
         if sgn != self.last_kappa_sign:        # new corner direction (or a straight): restart the integral
             self.ie = 0.0
             self.last_kappa_sign = sgn
-        if v > 3.0 and not self.stop_mode:
-            self.ie = min(max(self.ie + e_y * dt, -self.IE_MAX), self.IE_MAX)
+            self.t_turn = o.t
+        if v > 3.0 and not self.stop_mode and o.t - self.t_turn > self.IE_HOLD_S:
+            e_i = max(-self.IE_BAND, min(self.IE_BAND, e_y))
+            self.ie = min(max(self.ie + e_i * dt, -self.IE_MAX), self.IE_MAX)
         lam = p["tr_lambda"]
         kappa_des = kappa - e_y / (lam * lam) - 2.0 * p["tr_zeta"] * e_psi / lam - p["tr_ki"] * self.ie
         r_err = v * kappa_des - o.yaw_rate

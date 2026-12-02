@@ -144,7 +144,8 @@ class SkidpadCourse:
                    "k_dv", "dv_band"]
     RAMP_END = 0.75   # ramps end this far into the first (untimed) lap of each circle
 
-    TRIM_PARAMS = ["line", "a_lat", "alpha_cap", "k_alpha", "tr_lambda", "tr_ki", "k_us"]
+    TRIM_PARAMS = ["line", "a_lat", "alpha_cap", "k_alpha", "tr_lambda", "tr_zeta", "tr_ki", "tr_preview", "k_us",
+                   "tr_off0", "dip0"]
 
     def __init__(self, geo: SkidpadGeometry, vehicle: VehicleInfo, clearance_m: float = 0.10,
                  cone_radius_m: float = 0.12, run_out_m: float = 25.0, driver: str = "path"):
