@@ -154,7 +154,8 @@ def run_once(env, course, vehicle, params, table, ep_cfg, retries: int = 3):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--env", choices=["ros", "kin"], default="kin")
+    ap.add_argument("--env", choices=["ros", "kin", "dyn"], default="kin")
+    ap.add_argument("--dyn-model", default="", help="--env dyn: model JSON written by dynfit.py")
     ap.add_argument("--track", default="", help="kin: track id (default FSK-2026-Skidpad); ros: from the game")
     ap.add_argument("--params", required=True, help="JSON with 'params' (e.g. a best.json of a trim session)")
     ap.add_argument("--set", default="", help="overrides, e.g. 'k_us=0.004'")
@@ -194,6 +195,13 @@ def main(argv=None) -> int:
         if not track_id:
             print(f"game track '{info['track_id']}' has no tracks/<id>.json", file=sys.stderr)
             return EXIT_NOT_READY
+    elif args.env == "dyn":
+        from dynenv import DynEnv
+        if not args.dyn_model:
+            print("--env dyn needs --dyn-model <json>", file=sys.stderr)
+            return 2
+        env = DynEnv(args.dyn_model)
+        track_id = args.track or "FSK-2026-Skidpad"
     else:
         env = KinematicEnv()
         track_id = args.track or "FSK-2026-Skidpad"
