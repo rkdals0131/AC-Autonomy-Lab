@@ -212,7 +212,7 @@ bool parse_plan(const nlohmann::json& j, Plan& out, std::vector<std::string>* wa
         out.raw = j;
         if (!j.is_object()) return fail("plan must be a JSON object");
         warn_unknown_keys(j,
-                          {"name", "description", "track_id", "car_id", "safe_area_validated_in_game", "safe_area",
+                          {"name", "description", "track_id", "car_id", "safe_area",
                            "start_poses", "routes", "limits", "reset", "controller", "maneuvers", "plan_repeats",
                            "max_attempts_per_run", "shuffle", "seed"},
                           "plan", warnings);
@@ -220,7 +220,6 @@ bool parse_plan(const nlohmann::json& j, Plan& out, std::vector<std::string>* wa
         out.description = j.value("description", std::string());
         out.track_id = j.value("track_id", std::string());
         out.car_id = j.value("car_id", std::string());
-        out.safe_area_validated_in_game = j.value("safe_area_validated_in_game", false);
         out.plan_repeats = j.value("plan_repeats", 1);
         out.max_attempts_per_run = std::max(1, j.value("max_attempts_per_run", 2));
         out.shuffle = j.value("shuffle", false);

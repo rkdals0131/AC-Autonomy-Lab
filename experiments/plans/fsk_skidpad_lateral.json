@@ -3,15 +3,13 @@
     "Default unattended lateral-dynamics plan for FSK-2026-Skidpad (m17c).",
     "Coordinates are the ROS world frame (ENU, metres) of tracks/FSK-2026-Skidpad.json; base_link = rear-axle ground point.",
     "Circle centres/radii were fitted to the GT centreline/cones (inner cones r~7.5 m, outer cones r~10.55 m, lane centre r~9.0 m).",
-    "THE SAFE AREA IS NOT VALIDATED IN-GAME. Drive the car slowly along its boundary in AC (Foxglove: /ac/ground_truth/ego/pose)",
-    "and check there are no walls/objects inside it before setting safe_area_validated_in_game to true.",
-    "The runner refuses to start a plan with safe_area_validated_in_game=false unless --allow-unvalidated-safe-area is given."
+    "safe_area = experiment area, computed from the GT cones/centreline. Leaving it aborts the run and the car is",
+    "teleported back to a start pose (simulator only, no in-game validation required)."
   ],
   "name": "fsk_skidpad_lateral",
   "description": "Steady-state circle speed ramps, step steers, chirp, multisine and PRBS steering on both skidpad circles.",
   "track_id": "FSK-2026-Skidpad",
   "car_id": "m17c",
-  "safe_area_validated_in_game": false,
   "plan_repeats": 20,
   "max_attempts_per_run": 2,
   "shuffle": false,

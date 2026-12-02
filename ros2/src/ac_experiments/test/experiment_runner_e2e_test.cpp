@@ -125,8 +125,7 @@ struct Stack {
             return false;
         }
         return runner.start("\"" + runner_exe.string() + "\" --ros-args -p plan:=\"" + plan.string() +
-                                "\" -p session:=" + session + " -p output_root:=\"" + out_dir.string() +
-                                "\" -p allow_unvalidated_safe_area:=true",
+                                "\" -p session:=" + session + " -p output_root:=\"" + out_dir.string() + "\"",
                             kRoot.string());
     }
 };

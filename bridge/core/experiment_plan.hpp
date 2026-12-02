@@ -214,7 +214,6 @@ struct Plan {
     std::string description;
     std::string track_id;
     std::string car_id;
-    bool safe_area_validated_in_game = false;
     SafeArea safe_area;
     Limits limits;
     ResetConfig reset;

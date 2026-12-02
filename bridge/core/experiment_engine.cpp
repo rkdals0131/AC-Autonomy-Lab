@@ -448,7 +448,7 @@ void ExperimentEngine::tick(const EngineTickInput& in) {
     switch (phase_) {
         case Phase::Init:
             emit("session_start", "", "",
-                 {{"plan", plan_.name}, {"safe_area_validated_in_game", plan_.safe_area_validated_in_game}});
+                 {{"plan", plan_.name}});
             begin_next_run();
             break;
         case Phase::WaitState: tick_wait_state(); break;
@@ -1327,7 +1327,6 @@ nlohmann::json ExperimentEngine::status() const {
     }
     j["finished_in_pass"] = finished_this_pass;
     j["last_event"] = last_event_;
-    j["safe_area_validated_in_game"] = plan_.safe_area_validated_in_game;
     if (run_.active) {
         j["run"] = {{"run_id", run_.run_id},
                     {"maneuver", run_.spec.maneuver},

@@ -67,7 +67,7 @@ if(BUILD_TESTING)
   find_package(ament_cmake_test REQUIRED)
   ament_add_test(supervisor_mock_smoke_test
     COMMAND python ${REPO_ROOT}/apps/supervisor/supervisor.py --mock --smoke-test
-            --plan ${CMAKE_CURRENT_SOURCE_DIR}/test/e2e_tiny_plan.json --allow-unvalidated-safe-area
+            --plan ${CMAKE_CURRENT_SOURCE_DIR}/test/e2e_tiny_plan.json
             --output-root ${CMAKE_CURRENT_BINARY_DIR}/supervisor_smoke
     TIMEOUT 300
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO

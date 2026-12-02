@@ -30,7 +30,7 @@ spec.loader.exec_module(sup_mod)
 
 def make_sup(tmp: Path, *extra: str, env: dict | None = None):
     args = sup_mod.parse_args(["--plan", str(TINY_PLAN), "--output-root", str(tmp), "--session", "t",
-                               "--allow-unvalidated-safe-area", "--no-popup", *extra])
+                               "--no-popup", *extra])
     base = {k: v for k, v in os.environ.items() if k not in ("AC_AUTONOMY_SHM_NAMESPACE", "ROS_DOMAIN_ID")}
     base.update(env or {})
     with mock.patch.dict(os.environ, base, clear=True):
@@ -109,7 +109,6 @@ class SupervisorTests(unittest.TestCase):
     def test_runner_argv(self):
         s = self.sup()
         argv = s.runner_argv()
-        self.assertIn("allow_unvalidated_safe_area:=true", argv)
         self.assertIn("session:=t", argv)
         self.assertNotIn("start_paused:=true", argv)
         s.incident = {"kind": "dead"}
@@ -218,7 +217,6 @@ class SupervisorTests(unittest.TestCase):
         self.assertIn("reset_to_track x1, teleport x2", text)
         self.assertIn("takeover:USER_BRAKE", text)
         self.assertIn("runs.jsonl", text)
-        self.assertIn("Safe area not validated in-game", text)
 
 
 if __name__ == "__main__":

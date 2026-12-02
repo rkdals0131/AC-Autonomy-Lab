@@ -405,8 +405,6 @@ class Supervisor:
         argv = [str(INSTALL_LIB / "ac_experiments" / "experiment_runner.exe"), "--ros-args",
                 "-p", f"plan:={self.plan_path}", "-p", f"session:={self.session}",
                 "-p", f"output_root:={self.output_root}"]
-        if self.args.allow_unvalidated_safe_area:
-            argv += ["-p", "allow_unvalidated_safe_area:=true"]
         if self.runner_should_start_paused():
             argv += ["-p", "start_paused:=true"]
         return argv
@@ -462,9 +460,6 @@ class Supervisor:
             raise SystemExit("missing executables (run `pixi run build`): " + ", ".join(map(str, missing)))
         if not RELAY_CONFIG.exists():
             raise SystemExit(f"missing {RELAY_CONFIG} (run `pixi run configure`)")
-        if not self.plan.get("safe_area_validated_in_game", False) and not self.args.allow_unvalidated_safe_area:
-            raise SystemExit(f"plan {self.plan_path.name}: safe_area_validated_in_game is false. Validate the safe area "
-                             "in-game first (docs/02_unattended_experiments.md) or pass --allow-unvalidated-safe-area.")
         if not self.mock and not self.args.reuse_relay and image_running("ac_relay.exe"):
             raise SystemExit("an ac_relay.exe is already running (launcher?). Close it, or pass --reuse-relay.")
         if not self.mock and image_running("baseline_driver_node.exe"):
@@ -633,8 +628,6 @@ class Supervisor:
         self.log(f"session {self.session} -> {self.session_dir}")
         self.log(f"plan {self.plan_path} | mock={self.mock} | ROS_DOMAIN_ID={self.child_env.get('ROS_DOMAIN_ID')}"
                  f" | state mapping {self.state_name}")
-        if not self.plan.get("safe_area_validated_in_game", False):
-            self.log("the plan's safe area is NOT validated in-game (--allow-unvalidated-safe-area)", alert=self.mock is False)
         try:
             order = ["mock_ac", "ac_relay", "recorder", "foxglove", "runner"]
             for name in order:
@@ -751,8 +744,6 @@ def build_report(sup: Supervisor) -> str:
     add(f"- End: {sup.end_reason}")
     add(f"- Runner: phase {st.get('phase', '?')}, pass {st.get('pass', '?')}"
         + (f", paused ({st.get('pause_reason')})" if st.get("paused") else ""))
-    if not sup.plan.get("safe_area_validated_in_game", False):
-        add("- **Safe area not validated in-game** (run with --allow-unvalidated-safe-area)")
     add("")
 
     statuses = ["ok", "aborted", "interrupted", "takeover", "reset_failed", "invalid"]
@@ -866,7 +857,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--mock", action="store_true", help="use mock_ac (isolated ROS domain + shared-memory namespace)")
     ap.add_argument("--mock-args", default="", help="extra mock_ac arguments, e.g. \"--freeze-after-s 60\"")
     ap.add_argument("--smoke-test", action="store_true", help="mock run of a short plan + result checks (exit code)")
-    ap.add_argument("--allow-unvalidated-safe-area", action="store_true")
     ap.add_argument("--max-hours", type=float, default=10.0, help="stop the plan after this long (0 = no limit)")
     ap.add_argument("--foxglove", action=argparse.BooleanOptionalAction, default=None,
                     help="start foxglove_bridge (default: on for real runs, off for mock)")

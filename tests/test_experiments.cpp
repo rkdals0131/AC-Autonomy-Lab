@@ -69,7 +69,6 @@ void test_plans_and_geometry() {
         const auto errs = ac_exp::validate_plan_maneuvers(plan);
         for (const auto& e : errs) std::cerr << name << " maneuver: " << e << "\n";
         CHECK(errs.empty());
-        CHECK(!plan.safe_area_validated_in_game);  // shipped plans must be validated in-game by the user
         CHECK(!ac_exp::expand_runs(plan).empty());
     }
     const auto tiny = load_plan(kRoot / "ros2" / "src" / "ac_experiments" / "test" / "e2e_tiny_plan.json");

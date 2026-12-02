@@ -39,7 +39,7 @@ test-python = { cmd = "python -m unittest discover -s tests/python -v" }
 test = { cmd = "colcon test --merge-install --executor sequential --packages-select ac_relay ac_autonomy ac_experiments && colcon test-result --verbose", cwd = "ros2", depends-on = ["build", "test-portable", "test-python"] }
 # Unattended experiments (docs/02_unattended_experiments.md)
 night = { cmd = "python apps/supervisor/supervisor.py" }
-night-mock = { cmd = "python apps/supervisor/supervisor.py --mock --plan ros2/src/ac_experiments/test/e2e_tiny_plan.json --allow-unvalidated-safe-area" }
+night-mock = { cmd = "python apps/supervisor/supervisor.py --mock --plan ros2/src/ac_experiments/test/e2e_tiny_plan.json" }
 exp-pause = { cmd = "ros2 service call /ac/experiment/pause std_srvs/srv/Trigger" }
 exp-resume = { cmd = "ros2 service call /ac/experiment/resume std_srvs/srv/Trigger" }
 exp-stop = { cmd = "ros2 service call /ac/experiment/stop std_srvs/srv/Trigger" }

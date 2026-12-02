@@ -3,14 +3,13 @@
     "Longitudinal plan for the three straights of FSK-2026-Endurance (43-53 m long, found from the GT centerline).",
     "The straights are short: excitations are cut early by the route-end guard (stopping distance + route_end_margin_m)",
     "and such runs are recorded with \"truncated\": true. Coast-downs therefore only cover the upper speed band.",
-    "THE SAFE AREA IS NOT VALIDATED IN-GAME: each polygon is the straight +/-4 m wide, 8 m beyond both ends.",
-    "Check in AC that nothing solid is inside before setting safe_area_validated_in_game to true."
+    "safe_area = experiment area: each polygon is the straight +/-4 m wide, 8 m beyond both ends.",
+    "Leaving it aborts the run and the car is teleported back (simulator only, no in-game validation required)."
   ],
   "name": "fsk_endurance_longitudinal",
   "description": "Full-throttle launches, brake steps and short coast-downs on the endurance straights.",
   "track_id": "FSK-2026-Endurance",
   "car_id": "m17c",
-  "safe_area_validated_in_game": false,
   "plan_repeats": 10,
   "max_attempts_per_run": 2,
 

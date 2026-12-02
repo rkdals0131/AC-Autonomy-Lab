@@ -9,9 +9,9 @@
 | Sim-command 채널 (`Local\AC_Autonomy_SimCmd`) | ROS에서 차량을 순간이동/트랙 복귀/세션 재시작시킵니다. Lua 쪽은 모든 호출을 `pcall`로 감싸고, 시작 시 사용 가능한 CSP API를 탐지(capability probe)해 알려 줍니다. |
 | `experiment_runner` (`ros2/src/ac_experiments`) | JSON 계획을 읽어 런마다 RESET → ARM → PREP → EXCITE → RECOVER → DISARM을 수행하고, 결과를 `runs.jsonl`에 남깁니다. |
 | `apps/supervisor/supervisor.py` | relay·runner·MCAP 녹화기(·foxglove_bridge)를 띄우고 감시·재시작합니다. 게임 생존/멈춤을 감시하고 Windows 절전을 막으며, 아침 보고서 `REPORT.md`를 씁니다. |
-| `experiments/plans/*.json` | 실험 계획 (안전 영역, 시작 자세, 경로, 기동 목록, 한계값) |
+| `experiments/plans/*.json` | 실험 계획 (실험 영역, 시작 자세, 경로, 기동 목록, 한계값) |
 
-> **안전 원칙:**
+> **사람 개입 원칙:**
 > - 기존 이양/패닉 의미는 그대로입니다. 브레이크·조향 개입과 F11 패닉은 epoch 단위로 래치되고, 사람이 개입하면 **계획 전체가 일시정지**합니다. 이때 복구 명령도, 리셋도 보내지 않습니다.
 > - 자동으로 다시 시작하지 않습니다. 사람이 `pixi run exp-resume`를 실행해야 이어집니다.
 
@@ -22,7 +22,7 @@
 ```powershell
 pixi run build
 pixi run night-mock                     # 작은 계획(2기동)을 mock_ac로 실행
-pixi run night -- --mock --plan experiments/plans/fsk_skidpad_lateral.json --allow-unvalidated-safe-area --max-hours 0.5
+pixi run night -- --mock --plan experiments/plans/fsk_skidpad_lateral.json --max-hours 0.5
 ```
 
 - mock 모드는 **별도 공유메모리 이름**(`AC_AUTONOMY_SHM_NAMESPACE=supervisor_mock`)과 **별도 ROS 도메인**(43이면 44로 바꿈)을 씁니다.
@@ -35,9 +35,8 @@ pixi run night -- --mock --plan experiments/plans/fsk_skidpad_lateral.json --all
 2. AC를 실행하고, 계획의 트랙(`track_id`)과 차량(`car_id`)으로 Practice 세션에 들어갑니다.
    - CSP Lua 앱 `AC Autonomy Bridge`가 켜져 있어야 합니다.
    - 앱 창의 `SimCmd:` 줄에서 sim-command 채널이 살아 있는지 확인합니다. 실제 게임에서 쓸 수 있는 리셋은 teleport뿐입니다 (5장 참고).
-3. 계획의 안전 영역을 게임 안에서 검증하고 `"safe_area_validated_in_game": true`로 바꿉니다 (4장).
-4. 다른 relay(런처 포함)와 `baseline_driver`를 종료합니다. 수퍼바이저는 이들이 켜져 있으면 시작을 거부합니다.
-5. 실행합니다.
+3. 다른 relay(런처 포함)와 `baseline_driver`를 종료합니다. 수퍼바이저는 이들이 켜져 있으면 시작을 거부합니다.
+4. 실행합니다.
 
    ```powershell
    pixi run night -- --plan experiments/plans/fsk_skidpad_lateral.json --max-hours 8
@@ -45,7 +44,7 @@ pixi run night -- --mock --plan experiments/plans/fsk_skidpad_lateral.json --all
    pixi run night -- --plan ... --ac-restart-cmd "C:\path\to\start_ac_skidpad.bat"
    ```
 
-6. 아침에 `bridge/recordings/experiments/<세션>/REPORT.md`를 엽니다.
+5. 아침에 `bridge/recordings/experiments/<세션>/REPORT.md`를 엽니다.
 
 ### 실행 중 제어
 
@@ -128,7 +127,7 @@ WAIT_STATE → [RESET] → ARM → PREP → EXCITE → RECOVER → DISARM → �
 
 ### 중단 조건 (status = `aborted`, 시도 횟수에 포함)
 
-- 안전 영역 이탈 (`safe_area_margin_m` 고려)
+- 실험 영역 이탈 (`safe_area_margin_m` 고려)
 - 스핀: 요레이트 또는 횡슬립이 `spin_hold_s` 동안 한계를 넘을 때
 - 과속
 - 경로 방향 오차
@@ -176,25 +175,19 @@ WAIT_STATE → [RESET] → ARM → PREP → EXCITE → RECOVER → DISARM → �
 - 수퍼바이저 자체가 죽으면 Job object가 자식 프로세스를 모두 종료합니다.
   - 그러면 Lua 쪽 200 ms 리스 워치독이 차량을 disarm합니다.
 
-## 4. 안전 영역 검증 (게임 안에서, 사람이 1회)
+## 4. 실험 영역 (`safe_area`)
 
-기본 계획의 안전 영역은 GT 콘·중심선에서 계산한 값이고, **게임 안에서 아직 확인하지 않았습니다**. 그래서 두 계획 모두 `"safe_area_validated_in_game": false`입니다. runner와 수퍼바이저는 `--allow-unvalidated-safe-area` 없이는 실행을 거부합니다.
+이 프로젝트는 시뮬레이터 전용이라, 실험 영역은 안전장치가 아니라 **실험 범위**입니다.
 
-1. 게임을 띄우고 relay와 Foxglove를 켭니다 (`pixi run launcher`).
-2. 계획의 안전 영역 원·다각형 안을 **직접 저속으로 운전**합니다. 다음을 확인합니다.
-   - 벽·방호벽·연석·잔디·구조물이 없는지 봅니다.
-   - 경계 근처에서 차가 걸리는 곳이 없는지 봅니다.
-   - Foxglove에서 `/ac/ground_truth/ego/pose`를 보며 경계 좌표를 비교합니다.
-3. 각 `start_poses`로 teleport가 실제로 되는지, 내려앉은 자세가 맞는지 확인합니다.
-   - 차를 세운 상태에서 `/ac/sim/command` 서비스로 확인합니다.
-4. 사람이 운전석에 앉아 브레이크를 잡을 준비를 합니다. 그 상태로 `pixi run night -- --plan ... --allow-unvalidated-safe-area --max-hours 0.3` 같은 짧은 실행을 지켜봅니다.
-5. 문제가 없으면 계획 파일에서 `"safe_area_validated_in_game": true`로 바꾸고, 확인한 날짜·사람을 `_comment`에 남깁니다.
+- 계획의 `safe_area`(원·다각형의 합집합)는 GT 콘과 중심선에서 계산한 값입니다.
+- 차가 영역을 벗어나면 런을 중단하고(`left_safe_area`), teleport로 시작 자세에 되돌린 뒤 다음 런으로 넘어갑니다.
+- 게임 안에서 사람이 미리 확인할 필요는 없습니다. 영역 밖으로 자주 나가면 결과의 `aborted` 비율로 드러나니, 그때 영역이나 기동 속도를 조정합니다.
 
 ## 5. Mock에서 검증된 것과 게임에서 확인해야 하는 것
 
 ### Mock·단위 테스트로 검증됨
 
-- 상태 기계 전체: 리셋 폴백, TRANSFER, 사람 개입 일시정지·재개, 게임 일시정지, 안전 영역 중단과 포기, 리셋 실패 일시정지, 이력 재개 (`tests/test_experiments.cpp`, 결정론적 시뮬레이션).
+- 상태 기계 전체: 리셋 폴백, TRANSFER, 사람 개입 일시정지·재개, 게임 일시정지, 실험 영역 이탈 중단과 포기, 리셋 실패 일시정지, 이력 재개 (`tests/test_experiments.cpp`, 결정론적 시뮬레이션).
 - 신호 생성기: chirp 위상, multisine 주파수 격자와 피크, 최대 길이 PRBS.
 - 계획 파싱과 기하 검사.
 - Sim-command 공유메모리 ABI의 C++/Lua 일치 (`tests/python/test_ipc_lua_parity.py`).
@@ -219,7 +212,7 @@ WAIT_STATE → [RESET] → ARM → PREP → EXCITE → RECOVER → DISARM → �
 - **정지 상태의 클러치·시동 꺼짐:**
   - 정지 출발(`full_throttle`, `start_speed_mps: 0`)이 실제 차량에서 되는지 봅니다.
   - `coast_down`의 `driveline` (clutch / neutral / in_gear)이 의도대로 동작하는지 봅니다.
-- **안전 영역과 벽:** 4장 참고.
+- **실험 영역 경계:** 벽·연석·잔디에 걸린 차가 teleport로 매번 복구되는지 봅니다.
 - **실제 타이어 슬립:**
   - 스핀 판정 한계(`max_yaw_rate_radps`, `max_sideslip_deg`)가 실제 차에서 너무 민감하거나 둔하지 않은지 봅니다.
   - `steady_state_circle`의 `stop_at_sideslip_deg`도 같은 관점에서 확인합니다.
@@ -240,7 +233,6 @@ WAIT_STATE → [RESET] → ARM → PREP → EXCITE → RECOVER → DISARM → �
 {
   "name": "fsk_skidpad_lateral",
   "track_id": "FSK-2026-Skidpad", "car_id": "m17c",
-  "safe_area_validated_in_game": false,
   "plan_repeats": 20,               // 전체 기동 목록을 몇 번 반복할지 (pass)
   "max_attempts_per_run": 3,        // ok/aborted 시도 한도
   "shuffle": false, "seed": 1,      // pass 안에서 런 순서 섞기

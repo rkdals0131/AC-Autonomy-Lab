@@ -3,7 +3,6 @@
   "name": "e2e_tiny",
   "track_id": "FSK-2026-Skidpad",
   "car_id": "m17c",
-  "safe_area_validated_in_game": false,
   "plan_repeats": 1,
   "max_attempts_per_run": 2,
 

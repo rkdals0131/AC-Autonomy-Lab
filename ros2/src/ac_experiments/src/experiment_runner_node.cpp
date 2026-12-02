@@ -10,7 +10,7 @@
 //
 // Usage: experiment_runner --ros-args -p plan:=experiments/plans/fsk_skidpad_lateral.json
 //          [-p session:=<name>] [-p output_root:=bridge/recordings/experiments]
-//          [-p allow_unvalidated_safe_area:=false] [-p start_paused:=false] [-p exit_when_done:=true]
+//          [-p start_paused:=false] [-p exit_when_done:=true]
 
 #include "ac_ipc_layout.hpp"
 #include "experiment_engine.hpp"
@@ -83,7 +83,6 @@ public:
         const std::string plan_path = declare_parameter<std::string>("plan", "");
         std::string session = declare_parameter<std::string>("session", "");
         const std::string output_root = declare_parameter<std::string>("output_root", "bridge/recordings/experiments");
-        const bool allow_unvalidated = declare_parameter<bool>("allow_unvalidated_safe_area", false);
         const bool start_paused = declare_parameter<bool>("start_paused", false);
         exit_when_done_ = declare_parameter<bool>("exit_when_done", true);
         owner_ = declare_parameter<std::string>("owner", "experiment_runner");
@@ -100,14 +99,6 @@ public:
         const auto merr = ac_exp::validate_plan_maneuvers(plan);
         for (const auto& e : merr) RCLCPP_ERROR(get_logger(), "plan: %s", e.c_str());
         if (!merr.empty()) throw std::runtime_error("plan has invalid maneuvers (see above)");
-        if (!plan.safe_area_validated_in_game) {
-            if (!allow_unvalidated) {
-                throw std::runtime_error(
-                    "plan '" + plan.name + "' has safe_area_validated_in_game=false. Check the safe area in-game "
-                    "(docs/02_unattended_experiments.md) and set it to true, or pass -p allow_unvalidated_safe_area:=true");
-            }
-            RCLCPP_WARN(get_logger(), "RUNNING WITH AN UNVALIDATED SAFE AREA (allow_unvalidated_safe_area:=true)");
-        }
         plan_track_ = plan.track_id;
         plan_car_ = plan.car_id;
         vehicle_from_relay_ = plan.controller.vehicle_from_relay;
@@ -136,7 +127,6 @@ public:
             meta["plan_path"] = std::filesystem::absolute(plan_path).string();
             meta["track_id"] = plan.track_id;
             meta["car_id"] = plan.car_id;
-            meta["safe_area_validated_in_game"] = plan.safe_area_validated_in_game;
             if (!meta.contains("starts")) meta["starts"] = nlohmann::json::array();
             meta["starts"].push_back({{"wall_time", ac_exp::utc_iso8601_now()}, {"previous_runs", history.size()}});
             std::ofstream out(dir / "session.json", std::ios::trunc);
