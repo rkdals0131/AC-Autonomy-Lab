@@ -30,6 +30,7 @@ from courses import EVENTS, make_course  # noqa: E402
 from driver import default_params  # noqa: E402
 from dynenv import DynEnv, load_params  # noqa: E402
 from episode import EpisodeConfig, result_line, run_episode  # noqa: E402
+from lowprio import below_normal, low_priority_pool  # noqa: E402
 
 TYRE_MU = ("mu_y", "mu_x", "mu_x_drive")
 DEG = math.radians(1.0)
@@ -110,7 +111,7 @@ def check(params: dict, model: dict, course_kw: dict, names: list[str] | None = 
     if pool is not None:
         rows = list(pool.map(run_scenario, jobs))
     elif workers > 1:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
+        with low_priority_pool(workers) as ex:
             rows = list(ex.map(run_scenario, jobs))
     else:
         rows = [run_scenario(j) for j in jobs]
@@ -145,7 +146,8 @@ def main(argv: list[str] | None = None) -> int:
         over[k.strip()] = float(v)
     names = CHECK_SET if args.scenarios == "check" else TUNE_SET
     out = {}
-    with ProcessPoolExecutor(max_workers=max(1, args.workers)) as pool:
+    below_normal()
+    with low_priority_pool(args.workers) as pool:
         for f in args.params:
             params = {**default_params(), **json.loads(Path(f).read_text(encoding="utf-8"))["params"], **over}
             print(f"{f}{' ' + args.set if args.set else ''}", flush=True)

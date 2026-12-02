@@ -40,7 +40,7 @@ import math
 import sys
 import time
 import zlib
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -59,6 +59,7 @@ from episode import EpisodeConfig, run_episode  # noqa: E402
 from noise import LocalizationNoise, NoisyEnv, loc_noise  # noqa: E402
 import perception as P  # noqa: E402
 import robust  # noqa: E402
+from lowprio import below_normal, low_priority_pool  # noqa: E402
 
 MAX_WORKERS = 6
 DNF_NO_COURSE = 2000.0       # cost when no course could be fitted (nothing driven)
@@ -403,7 +404,7 @@ def run_bench(candidates: list[Candidate], events: list[dict], envs: list[dict],
             if verbose:
                 _progress(i + 1, len(jobs), rows[-1], t0)
     else:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
+        with low_priority_pool(workers) as ex:    # below-normal priority: the game may share the CPU
             futs = [ex.submit(run_job, j) for j in jobs]
             for i, f in enumerate(as_completed(futs)):
                 rows.append(f.result())
@@ -627,6 +628,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--title", default="")
     ap.add_argument("--list", action="store_true", help="print the suites and conditions and exit")
     args = ap.parse_args(argv)
+    below_normal()
 
     if args.list:
         for s, cs in SUITES.items():

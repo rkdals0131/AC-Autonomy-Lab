@@ -218,6 +218,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     reverse = None if args.reverse == "auto" else args.reverse == "yes"
+    if args.env != "ros":           # offline: keep out of the way of a game running on the same PC
+        from lowprio import below_normal
+        below_normal()
 
     # ---- environment and course
     car_id = ""
@@ -277,8 +280,8 @@ def main(argv: list[str] | None = None) -> int:
                  "transitions": args.transitions}
     pool = None
     if args.robust:
-        from concurrent.futures import ProcessPoolExecutor
-        pool = ProcessPoolExecutor(max_workers=max(1, min(6, args.robust_workers)))
+        from lowprio import low_priority_pool
+        pool = low_priority_pool(min(6, args.robust_workers))     # below-normal priority: the game may share the CPU
     est_model = None
     if args.estimator:
         from estimator import estimator_config
