@@ -18,6 +18,8 @@ tracks/<id>.json ─▶ 코리도(경계 콘) ─▶ 주행선(가운데 / 최�
 
 환경(`envs.py`, `ros_env.py`)은 `reset(x, y, yaw)` / `step(cmd)` / `release()` 인터페이스입니다. privileged learning의 정책도 같은 인터페이스로 붙일 수 있습니다.
 
+같은 조건·섭동·센서 노이즈(위치추정, 콘 인지)에서 주행기와 정책을 비교하는 공통 벤치마크는 [04_benchmark_and_noise.md](04_benchmark_and_noise.md)에 있습니다.
+
 ## 1. 실행
 
 ```powershell

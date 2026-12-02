@@ -42,6 +42,8 @@ night = { cmd = "python apps/supervisor/supervisor.py" }
 # Automatic lap-time tuning (docs/03_lap_time_tuning.md): in the game (relay running) / offline stand-in
 tune = { cmd = "python apps/laplab/tune.py" }
 tune-dry = { cmd = "python apps/laplab/tune.py --env kinematic" }
+# Common benchmark with GT noise (docs/04_benchmark_and_noise.md); offline only
+bench = { cmd = "python apps/laplab/bench.py" }
 night-mock = { cmd = "python apps/supervisor/supervisor.py --mock --plan ros2/src/ac_experiments/test/e2e_tiny_plan.json" }
 exp-pause = { cmd = "ros2 service call /ac/experiment/pause std_srvs/srv/Trigger" }
 exp-resume = { cmd = "ros2 service call /ac/experiment/resume std_srvs/srv/Trigger" }
