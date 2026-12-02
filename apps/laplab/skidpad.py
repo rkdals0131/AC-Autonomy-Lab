@@ -1,9 +1,20 @@
-"""FS skidpad: geometry from the cones, figure-8 route, timing and penalties (FS-style rules).
+"""Skidpad: geometry from the cones, figure-8 route, timing and penalties.
 
 Run: start -> through the crossing -> right circle 2 laps (clockwise) -> crossover -> left circle 2 laps
-(counter-clockwise) -> exit. The timing gate is the line through both circle centres at the crossing; the 2nd
-(right) and 4th (left) laps are timed and the result is their mean. Cone down/out (estimated: cone inside the
-car footprint) +0.2 s each; the whole car outside the lanes is a DNF.
+(counter-clockwise) -> exit. The timing line goes through both circle centres at the crossing. The whole car
+outside the lanes is a DNF; a cone inside the car footprint counts as down/out.
+
+Scoring (`scoring`):
+- "fs" (FS rules): standing start at the route marker M1; the 2nd (right) and 4th (left) laps are timed and the
+  result is their mean; +0.2 s per cone.
+- "ksae" (2026 KSAE autonomous formula rules, art. 40, as we read them): the front of the car stands 15 m before
+  the start line, the time runs from the start line to the finish line, +0.125 s per cone. Here start and finish
+  line are both the timing line, so the time is all four laps (first crossing to fifth).
+- "ksae_gates": as "ksae", but the start line is the entry gate (marker M1) and the finish line the exit gate
+  (marker M5): entry straight + four laps + exit straight.
+The rules' layout figure is not in the documents we have, so which of the two KSAE readings is right is open.
+Lines are crossed by base_link (rear axle), not the car's front; with similar speeds at both lines the offset
+cancels.
 
 Driving line: concentric circles of radius r_p in both lanes, joined by the internal common tangent through
 the crossing (needs r_p < half the centre distance), entered and left by tangent lines.
@@ -146,13 +157,37 @@ class SkidpadCourse:
 
     TRIM_PARAMS = ["line", "a_lat", "alpha_cap", "k_alpha", "tr_lambda", "tr_zeta", "tr_ki", "tr_preview", "k_us",
                    "tr_off0", "dip0"]
+    # whole run timed: the entry and transition laps count, so the entry speed and the ramps are tuned too
+    KSAE_TRIM_PARAMS = ["line", "a_lat", "alpha_cap", "k_alpha", "tr_lambda", "tr_preview", "k_us", "tr_off0",
+                        "ramp0", "dip0", "a_acc"]
+    SCORINGS = ("fs", "ksae", "ksae_gates")
+    STAGE_M = 15.0    # ksae: front of the car this far before the start line
 
     def __init__(self, geo: SkidpadGeometry, vehicle: VehicleInfo, clearance_m: float = 0.10,
-                 cone_radius_m: float = 0.12, run_out_m: float = 25.0, driver: str = "path"):
+                 cone_radius_m: float = 0.12, run_out_m: float = 25.0, driver: str = "path", scoring: str = "fs"):
+        if scoring not in self.SCORINGS:
+            raise ValueError(f"scoring must be one of {self.SCORINGS}")
         self.geo, self.vehicle = geo, vehicle
         self.driver = driver
+        self.scoring = scoring
+        X, fwd = geo.crossing, geo.forward
+        if scoring == "fs":
+            self.start_line = self.finish_line = None
+            self.start_pt = geo.start
+            self.cone_penalty = 0.2
+        else:
+            # start/finish lines as distances along the driving direction from the crossing
+            if scoring == "ksae":
+                self.start_line, self.finish_line = 0.0, 0.0
+            else:
+                self.start_line = float((geo.start - X) @ fwd)
+                self.finish_line = float((geo.finish - X) @ fwd)
+            self.start_pt = X + (self.start_line - self.STAGE_M - vehicle.front_m) * fwd
+            self.cone_penalty = 0.125
         if driver == "trim":
-            self.param_names = list(self.TRIM_PARAMS)
+            self.param_names = list(self.KSAE_TRIM_PARAMS if scoring != "fs" else self.TRIM_PARAMS)
+        elif scoring != "fs":
+            self.param_names = list(self.param_names) + ["a_acc"]
         self.track_id = geo.track_id
         margin = vehicle.half_width_m + cone_radius_m + clearance_m
         self.r_min = geo.r_inner + margin
@@ -175,7 +210,7 @@ class SkidpadCourse:
             return self._cache[r]
         g = self.geo
         cR, cL, X, F = g.c_right, g.c_left, g.crossing, g.finish
-        t_in = _tangent_point(cR, r, g.start, ccw=False, arriving=True)
+        t_in = _tangent_point(cR, r, self.start_pt, ccw=False, arriving=True)
         q1 = _tangent_point(cR, r, X, ccw=False, arriving=False)
         q2 = _tangent_point(cL, r, X, ccw=True, arriving=True)
         t_out = _tangent_point(cL, r, F, ccw=True, arriving=False)
@@ -184,7 +219,7 @@ class SkidpadCourse:
             join and leave points both lie near the line, on either side of it or both before it."""
             return a + (2 * math.pi if a > math.pi else 4 * math.pi)
 
-        b = RouteBuilder(*g.start, step=0.25)
+        b = RouteBuilder(*self.start_pt, step=0.25)
         b.line_to(*t_in)
         s_right = b.length
         b.arc(cR[0], cR[1], -two_laps((_ang(cR, t_in) - _ang(cR, q1)) % (2 * math.pi)))
@@ -220,7 +255,8 @@ class SkidpadCourse:
 
     def meta(self) -> dict:
         g = self.geo
-        return {"event": "skidpad", "driver": self.driver, "c_right": g.c_right.round(3).tolist(), "c_left": g.c_left.round(3).tolist(),
+        return {"event": "skidpad", "driver": self.driver, "scoring": self.scoring, "start_line_m": self.start_line,
+                "finish_line_m": self.finish_line, "cone_penalty_s": self.cone_penalty, "c_right": g.c_right.round(3).tolist(), "c_left": g.c_left.round(3).tolist(),
                 "r_inner": round(g.r_inner, 3), "r_outer": round(g.r_outer, 3), "half_d": round(g.half_d, 3),
                 "r_path_range": [round(self.r_min, 3), round(self.r_max, 3)]}
 
@@ -234,7 +270,7 @@ class SkidpadCourse:
                 return True
         X, fwd, u = g.crossing, g.forward, g.u_gate
         sigma, tau = float((p - X) @ fwd), float((p - X) @ u)
-        for a, b_ in ((g.start, X), (X, g.finish + self.run_out_m * fwd)):
+        for a, b_ in ((self.start_pt, X), (X, g.finish + self.run_out_m * fwd)):
             ab = b_ - a
             t = float(np.clip((p - a) @ ab / (ab @ ab), 0.0, 1.0))
             if np.linalg.norm(p - (a + t * ab)) <= g.entry_half_width + slack:
@@ -243,8 +279,6 @@ class SkidpadCourse:
 
 
 class SkidpadTimer:
-    CONE_PENALTY_S = 0.2
-
     def __init__(self, course: SkidpadCourse, path: Route, gate_half_m: float = 4.0, max_time_s: float = 60.0,
                  stuck_s: float = 6.0):
         self.c, self.path = course, path
@@ -266,6 +300,9 @@ class SkidpadTimer:
         self.v_max = 0.0
         self.lat_acc_max = 0.0
         self.circle_ay: list[float] = []
+        self.t_start: float | None = None     # ksae: start / finish line crossings
+        self.t_finish: float | None = None
+        self.laps_ok = False
 
     @property
     def done(self) -> bool:
@@ -305,11 +342,23 @@ class SkidpadTimer:
                 if abs(ta0 + f * (tau - ta0)) <= self.gate_half:
                     self.crossings.append(t0 + f * (o.t - t0))
                     self.angle_at_cross.append((self.angle["R"], self.angle["L"]))
+            if self.c.scoring != "fs":
+                # start line: crossed going forward on the entry (before the first lap), finish line on the exit
+                for line, attr, before in ((self.c.start_line, "t_start", len(self.crossings) <= 1),
+                                           (self.c.finish_line, "t_finish", len(self.crossings) >= 5)):
+                    if getattr(self, attr) is None and before and s0 < line <= sigma:
+                        f = (line - s0) / max(sigma - s0, 1e-9)
+                        if abs(ta0 + f * (tau - ta0)) <= self.gate_half:
+                            setattr(self, attr, t0 + f * (o.t - t0))
         self.prev = (o.t, sigma, tau)
         self._cones(o)
 
-        if len(self.crossings) >= 5:
+        if len(self.crossings) >= 5 and not self.laps_ok:
             self._finish()
+            if self.status != "running":
+                return
+        if self.laps_ok and (self.c.scoring == "fs" or self.t_finish is not None):
+            self.status, self.reason = "ok", "finished"
             return
         if not self.c.inside_lanes(o.x, o.y, slack=self.veh.half_width_m):
             self._dnf("off_course")
@@ -327,7 +376,7 @@ class SkidpadTimer:
         if not (-2.4 * math.pi < right < -1.6 * math.pi and 1.6 * math.pi < left < 2.4 * math.pi):
             self._dnf(f"wrong_laps (right {math.degrees(right):.0f} deg, left {math.degrees(left):.0f} deg)")
             return
-        self.status, self.reason = "ok", "finished"
+        self.laps_ok = True
 
     def _dnf(self, reason: str) -> None:
         self.status, self.reason = "dnf", reason
@@ -350,9 +399,12 @@ class SkidpadTimer:
     def result(self) -> dict:
         cr = self.crossings
         laps = [cr[2] - cr[1], cr[4] - cr[3]] if len(cr) >= 5 else []
-        pen = self.CONE_PENALTY_S * len(self.hit)
-        if self.status == "ok":
+        pen = self.c.cone_penalty * len(self.hit)
+        total = (self.t_finish - self.t_start) if (self.t_start is not None and self.t_finish is not None) else None
+        if self.status == "ok" and self.c.scoring == "fs":
             cost = 0.5 * (laps[0] + laps[1]) + pen
+        elif self.status == "ok":
+            cost = total + pen
         else:
             frac = min(1.0, self.best_s / max(self.path.length - self.c.run_out_m, 1.0))
             cost = 1000.0 + 1000.0 * (1.0 - frac)
@@ -360,6 +412,8 @@ class SkidpadTimer:
         return {"status": self.status, "reason": self.reason,
                 "lap_times": [round(t, 4) for t in laps], "lap_penalties": [round(pen, 3)] if laps else [],
                 "crossings": [round(t - self.t0, 3) for t in cr] if self.t0 is not None else [],
+                "laps4": [round(b - a, 4) for a, b in zip(cr[:4], cr[1:5])],
+                "total_time": round(total, 4) if total is not None else None, "scoring": self.c.scoring,
                 "cones_hit": self.hit, "off_course": int(self.reason == "off_course"),
                 "progress_m": round(self.best_s, 2), "elapsed_s": round((self.prev[0] - self.t0) if self.prev else 0, 3),
                 "v_max": round(self.v_max, 3), "lat_acc_max": round(self.lat_acc_max, 3),

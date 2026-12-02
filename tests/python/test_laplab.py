@@ -240,6 +240,26 @@ class SkidpadTests(unittest.TestCase):
         self.assertLess(sum(b["lap_times"]), sum(a["lap_times"]))  # cones may cost it back: the tuner's trade-off
         self.assertAlmostEqual(b["cost"], sum(b["lap_times"]) / 2 + 0.2 * len(b["cones_hit"]), places=3)
 
+    def test_ksae_scoring_times_the_whole_run(self):
+        from skidpad import SkidpadCourse, SkidpadGeometry
+        geo = SkidpadGeometry.standard()
+        for scoring in ("ksae", "ksae_gates"):
+            c = SkidpadCourse(geo, self.env.vehicle, scoring=scoring)
+            path = c.path(default_params())
+            x, y, _ = c.start_pose(path)
+            # front of the car 15 m before the start line
+            front = (np.array([x, y]) - geo.crossing) @ geo.forward + self.env.vehicle.front_m
+            self.assertAlmostEqual(float(front), c.start_line - 15.0, places=6)
+            res = run_episode(self.env, PathDriver(path, self.env.vehicle, default_params()), c.make_timer(path),
+                              c.start_pose(path), EpisodeConfig(traj_hz=0))
+            self.assertEqual(res["status"], "ok", res)
+            self.assertEqual(len(res["laps4"]), 4)
+            if scoring == "ksae":   # start and finish on the timing line: the four laps
+                self.assertAlmostEqual(res["total_time"], sum(res["laps4"]), places=2)
+            else:                   # plus the entry and exit straights
+                self.assertGreater(res["total_time"], sum(res["laps4"]) + 1.0)
+            self.assertAlmostEqual(res["cost"], res["total_time"] + 0.125 * len(res["cones_hit"]), places=3)
+
     def test_tuner_runs_on_the_skidpad(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = ["--env", "kinematic", "--track", "skidpad_std", "--output-root", tmp, "--session", "s",

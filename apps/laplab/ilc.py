@@ -171,6 +171,7 @@ def main(argv=None) -> int:
     ap.add_argument("--probe", type=float, default=0.0, help="speed raise per run where the line is held and the "
                                                             "front is below its peak (m/s)")
     ap.add_argument("--dv-max", type=float, default=1.5, help="max |dv| (m/s)")
+    ap.add_argument("--scoring", choices=["fs", "ksae", "ksae_gates"], default="fs")
     ap.add_argument("--session", default="")
     ap.add_argument("--output-root", default=str(REPO / "bridge" / "recordings" / "laptune"))
     args = ap.parse_args(argv)
@@ -197,7 +198,7 @@ def main(argv=None) -> int:
         track_id = args.track or "FSK-2026-Skidpad"
     vehicle = env.vehicle
     course = make_course(track_id, vehicle, laps=1, objective="sum", start_offset_m=6.0, slalom="alternate",
-                         reverse=None, event="auto", driver="trim")
+                         reverse=None, event="auto", driver="trim", scoring=args.scoring)
     path = course.path(params)
     table = table_from_json(json.loads(Path(args.table).read_text(encoding="utf-8"))) if args.table \
         else empty_table(path)

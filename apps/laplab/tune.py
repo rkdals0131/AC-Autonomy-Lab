@@ -168,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--accel-length", type=float, default=0.0, help="accel/launch: timed length (m)")
     ap.add_argument("--driver", choices=["path", "trim"], default="path",
                     help="skidpad: 'path' (pure pursuit + speed profile) or 'trim' (limit cornering, trim.py)")
+    ap.add_argument("--scoring", choices=["fs", "ksae", "ksae_gates"], default="fs",
+                    help="skidpad: 'fs' (mean of the 2nd laps) or the KSAE whole-run time (skidpad.py)")
     ap.add_argument("--session", default="")
     ap.add_argument("--output-root", default=str(REPO / "bridge" / "recordings" / "laptune"))
     ap.add_argument("--params", default="auto", help="'auto' (the course's own list), 'all', or a comma-separated "
@@ -221,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         vehicle = env.vehicle
     course = make_course(track_id, vehicle, laps=args.laps, objective=args.objective,
                          start_offset_m=args.start_offset, slalom=args.slalom, reverse=reverse, event=args.event,
-                         accel_length_m=args.accel_length or None, driver=args.driver)
+                         accel_length_m=args.accel_length or None, driver=args.driver, scoring=args.scoring)
     if args.params == "auto":
         names = list(getattr(course, "param_names", PARAM_BY_NAME))
     elif args.params == "all":
