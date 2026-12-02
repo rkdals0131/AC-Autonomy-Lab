@@ -67,6 +67,10 @@ local appliedBrake = 0.0
 local appliedSteerNorm = 0.0
 local showSensorMounts3D = true
 local uiManualPanic = false
+-- Takeover/panic disarms latch against the epoch they happened in: the host keeps streaming that
+-- epoch, so only a new arm request (a different epoch) may engage again. nil = no latch.
+local latchedEpoch = nil
+local latchedReason = ipc.DISARM_NONE
 
 -- Dynamic GPU camera slots (demand-driven from ac_relay)
 local sceneRoot = nil
@@ -363,11 +367,27 @@ render.onSceneReady(function()
   end
 end)
 
+local function latchDisarm(reason, epoch)
+  releaseControls(reason)
+  latchedEpoch = epoch
+  latchedReason = reason
+end
+
+-- Epoch the host is streaming right now (or the last processed one), so a panic also blocks an arm
+-- that has not been processed yet (e.g. requested while paused). One aligned 64-bit field: a plain read is enough.
+local function currentHostEpoch()
+  if controlMm.magic == ipc.MAGIC_CONTROL and controlMm.abi_version == ipc.ABI_VERSION then
+    local e = tonumber(controlMm.epoch) or 0
+    if e ~= 0 then return e end
+  end
+  return activeEpoch
+end
+
 local function processDriveCommands(dt)
   local nowLocal = os.preciseClock()
   if uiManualPanic or ac.isKeyDown(ac.KeyIndex.F11) then
     uiManualPanic = false
-    if armed then releaseControls(ipc.DISARM_PANIC_F11) else disarmReason = ipc.DISARM_PANIC_F11 end
+    latchDisarm(ipc.DISARM_PANIC_F11, currentHostEpoch())
     return
   end
   if sim.isPaused then
@@ -426,6 +446,16 @@ local function processDriveCommands(dt)
     lastCmdRecvTime = nowLocal
   end
 
+  if latchedEpoch ~= nil then
+    if epoch == latchedEpoch then
+      -- Still latched: stay in passthrough and keep reporting why.
+      releaseControls(latchedReason)
+      userSteerHoldTime = 0.0
+      return
+    end
+    latchedEpoch = nil -- a new arm request (different epoch) clears the latch
+  end
+
   -- Watchdog check (both QPC age when available and local arrival delta)
   local ageMs = (nowLocal - lastCmdRecvTime) * 1000.0
   if qpcScaleToNs > 0.0 and sentQpc > 0 then
@@ -441,13 +471,13 @@ local function processDriveCommands(dt)
   local rawInput = physics.getCarInputControls()
   if rawInput then
     if rawInput.brake > 0.08 then
-      releaseControls(ipc.DISARM_USER_BRAKE)
+      latchDisarm(ipc.DISARM_USER_BRAKE, epoch)
       return
     end
     if math.abs(rawInput.steer) > 0.25 then
       userSteerHoldTime = userSteerHoldTime + dt
       if userSteerHoldTime > 0.30 then
-        releaseControls(ipc.DISARM_USER_STEER)
+        latchDisarm(ipc.DISARM_USER_STEER, epoch)
         return
       end
     else
@@ -524,7 +554,7 @@ local function publishState()
   if sim.isReplayActive then flags = bit.bor(flags, ipc.FLAG_REPLAY) end
   if car.physicsAvailable then flags = bit.bor(flags, ipc.FLAG_PHYSICS_AVAILABLE) end
   if armed then flags = bit.bor(flags, ipc.FLAG_ARMED) end
-  if ctrl and ctrl:isActive() then flags = bit.bor(flags, ipc.FLAG_OVERRIDE_ACTIVE) end
+  if ctrl and ctrl:active() then flags = bit.bor(flags, ipc.FLAG_OVERRIDE_ACTIVE) end
 
   stateSeq = stateSeq + 1
   stateMm.seq_begin = stateSeq
@@ -739,9 +769,9 @@ function windowMain(dt)
   end
 end
 
-function script.onUnload()
+ac.onRelease(function()
   releaseControls(ipc.DISARM_HOST)
   for i = 1, ipc.MAX_CAMERAS do
     disposeCameraSlot(camSlots[i])
   end
-end
+end)
