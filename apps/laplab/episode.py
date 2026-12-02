@@ -1,6 +1,7 @@
 """One episode: standing start, scored run, stop, release. The course supplies the path, the start pose and a timer."""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
@@ -50,11 +51,19 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
 
     # Stop (keep steering along the path), then give control back. The score is already decided:
     # an interruption here is reported with the result instead of discarding it.
+    # stop_m / stop_s: distance and time from the end of the scored part to a standstill (rules: stop inside a
+    # zone after the finish line); stop_d_max: largest lateral offset from the path while braking.
     try:
         driver.stop_mode = True
-        t_stop = obs.t
+        t_stop, x0, y0 = obs.t, obs.x, obs.y
+        d_max = abs(timer.lateral(obs))
         while obs.speed > 0.3 and obs.t - t_stop < cfg.stop_timeout_s:
             obs = env.step(driver.act(obs))
+            d_max = max(d_max, abs(timer.lateral(obs)))
+        out["stop_m"] = round(math.hypot(obs.x - x0, obs.y - y0), 2)
+        out["stop_s"] = round(obs.t - t_stop, 2)
+        out["stop_d_max"] = round(d_max, 2)
+        out["stopped"] = obs.speed <= 0.3
         hold_until = obs.t + 0.3
         while obs.t < hold_until:
             obs = env.step(Command(steer=0.0, throttle=0.0, brake=1.0))
