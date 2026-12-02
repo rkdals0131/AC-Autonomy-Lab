@@ -23,6 +23,9 @@ Conditions (`CONDITIONS`, one dict; `SUITES` lists them): model perturbation (ro
   localization noise (noise.LOC_LEVELS spec), privileged on/off (+ slip estimate), perception level
   (perception.PERC_LEVELS) and protocol. Stochastic conditions run `seeds` times; the seeds are shared between
   candidates (common random numbers: the same noise for everyone).
+Estimator (estimator.py): a candidate may put a state estimator between the observation and its driver
+  (`est=st+filt`, see estimator.estimator_config). It uses the NOMINAL model JSON of the environment (it does not
+  know the perturbation) and the measurement stamps (as a ROS stack would use header stamps).
 Output: results.json (every run) and REPORT.md (per condition and aggregate: mean, worst, DNF rate, CVaR 20 %).
 """
 from __future__ import annotations
@@ -37,7 +40,7 @@ import sys
 import time
 import zlib
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -48,6 +51,7 @@ if str(HERE) not in sys.path:
 import numpy as np  # noqa: E402
 
 from courses import make_course  # noqa: E402
+from estimator import EstimatedDriver, StateEstimator, estimator_config  # noqa: E402
 from driver import Command, PathDriver, default_params  # noqa: E402
 from envs import KinematicConfig, KinematicEnv  # noqa: E402
 from episode import EpisodeConfig, run_episode  # noqa: E402
@@ -83,6 +87,18 @@ CONDITIONS["real mid + grip x0.95"] = {"group": "real", "model": "grip x0.95", "
                                        "privileged": False, "slip_est": True, "protocol": "online"}
 CONDITIONS["real mid + delay +1 frame"] = {"group": "real", "model": "delay +1 frame", "loc": "mid", "perc": "mid",
                                            "privileged": False, "slip_est": True, "protocol": "online"}
+# sensor latency alone, in whole frames at 60 Hz (the delivered state is the newest at least this old; the
+# latency_s is set half a frame below N frames so the frame count is exact)
+LATENCY_FRAMES = (1, 2, 3, 4, 5, 6, 7, 8)
+for _f in LATENCY_FRAMES:
+    CONDITIONS[f"latency {_f}f"] = {"group": "latency", "loc": {"latency_s": round((_f - 0.5) / 60.0, 5)}}
+# the same without wheel signals: the slip angles must come from an estimate (noise.py's slip_est or estimator)
+for _f in (3, 5, 8):
+    CONDITIONS[f"latency {_f}f, no wheel signals + slip est"] = {
+        "group": "latency", "loc": {"latency_s": round((_f - 0.5) / 60.0, 5)}, "privileged": False, "slip_est": True}
+# no lateral-velocity measurement either (vy = 0 in the observation)
+CONDITIONS["real mid, no vy"] = {"group": "real", "loc": "mid", "perc": "mid", "privileged": False, "slip_est": True,
+                                 "protocol": "online", "vy": False}
 
 SUITES: dict[str, list[str]] = {
     "smoke": ["nominal", "loc mid", "perc mid", "real mid"],
@@ -93,14 +109,23 @@ SUITES: dict[str, list[str]] = {
               ("pos", "yaw", "speed", "yaw_rate", "latency", "dropout")],
     "perception": ["nominal", "perc perfect", "perc low", "perc mid", "perc high", "perc mid survey",
                    "perc mid online", "perc high survey", "perc high online"],
+    "latency": ["nominal"] + [f"latency {f}f" for f in LATENCY_FRAMES],
+    # what the estimator is for: latency, the realistic mixes, no wheel signals
+    "estimator": (["nominal", "delay +1 frame", "grip x0.95", "loc mid", "loc high", "loc high:pos", "loc high:latency",
+                   "no wheel signals", "no wheel signals + slip est", "perc high", "real low", "real mid",
+                   "real high", "real mid + grip x0.95", "real mid + delay +1 frame", "real mid, no vy"]
+                  + [f"latency {f}f" for f in LATENCY_FRAMES]
+                  + [f"latency {f}f, no wheel signals + slip est" for f in (3, 5, 8)]),
 }
 SUITES["full"] = list(CONDITIONS)
 
-GROUP_ORDER = ["nominal", "model", "loc", "loc_part", "priv", "perc", "perc_proto", "real"]
+GROUP_ORDER = ["nominal", "model", "loc", "loc_part", "priv", "perc", "perc_proto", "real", "latency"]
 
 
 def is_stochastic(c: dict) -> bool:
-    return (not loc_noise(c.get("loc")).is_zero) or P.perc_noise(c.get("perc")) is not None
+    """Seeds matter: some random localization component (latency alone is deterministic) or perception noise."""
+    loc = loc_noise(c.get("loc"))
+    return (not replace(loc, latency_s=0.0).is_zero) or P.perc_noise(c.get("perc")) is not None
 
 
 # ----------------------------------------------------------------------------------------------- candidates
@@ -112,6 +137,7 @@ class Candidate:
     transitions: str = "tangent"         # skidpad planner option
     events: list | None = None           # event kinds it runs (None: by driver)
     source: str = ""
+    estimator: str | dict | None = None  # estimator.estimator_config spec (None: the driver sees the raw obs)
 
     def runs(self, kind: str) -> bool:
         if self.events is not None:
@@ -137,9 +163,13 @@ class Candidate:
         ev = d.get("events")
         if isinstance(ev, str):
             ev = [e for e in ev.replace("+", " ").split() if e]
+        est = d.get("estimator", d.get("est"))
+        if est is not None:
+            estimator_config(est)              # fail early on a bad spec
         return Candidate(name=d.get("name") or Path(src).parent.name or d.get("driver", "path"),
                          driver=d.get("driver", "path"), params={k: float(v) for k, v in params.items()},
-                         transitions=d.get("transitions", "tangent"), events=ev, source=src)
+                         transitions=d.get("transitions", "tangent"), events=ev, source=src,
+                         estimator=None if est in (None, "", "none") else est)
 
 
 def make_factory(name: str):
@@ -303,10 +333,15 @@ def run_job(job: dict) -> dict:
     if refit is not None:
         est, mapper, pose0, refit_s = refit
         drv = P.OnlineRefit(drv, est, mapper, params, pose0, refit_s)
-    noisy = (not lcfg.is_zero) or (not cond.get("privileged", True)) or mapping is not None
+    ecfg = estimator_config(cand.get("estimator"))
+    if ecfg is not None:
+        # the estimator knows the nominal model (not the perturbation); kinematic env: synthetic DynEnv defaults
+        drv = EstimatedDriver(drv, StateEstimator(veh, _model(envd["model"]) if envd["kind"] == "dyn" else None, ecfg))
+    noisy = ((not lcfg.is_zero) or (not cond.get("privileged", True)) or mapping is not None
+             or not cond.get("vy", True))
     if noisy:
         env = NoisyEnv(env, lcfg, privileged=cond.get("privileged", True), slip_est=cond.get("slip_est", False),
-                       seed=r_env, perception=mapping, loc_process=proc)
+                       seed=r_env, perception=mapping, loc_process=proc, vy=cond.get("vy", True))
     res = run_episode(env, drv, gt.make_timer(gt_path), start, EpisodeConfig(traj_hz=0.0))
     laps = res.get("laps4") or res.get("lap_times") or []
     row.update({"status": res["status"], "reason": res.get("reason", ""), "cost": res["cost"],
@@ -316,6 +351,8 @@ def run_job(job: dict) -> dict:
                 "laps": laps, "progress_m": res.get("progress_m"), "v_max": res.get("v_max")})
     if noisy:
         row["loc"] = env.summary()
+    if ecfg is not None:
+        row["est"] = drv.est.summary()
     if refit is not None:
         row["refits"] = drv.refits
         row["refit_failures"] = drv.failures
@@ -460,10 +497,12 @@ def report_md(result: dict, title: str = "Benchmark") -> str:
          "- Cost: the event's own score (time + cone penalties); DNF = 1000 + 1000 x (share not driven), "
          f"no course from the map = {DNF_NO_COURSE:g}. CVaR20 = mean of the worst 20 % of runs.", ""]
     L.append("## Candidates\n")
-    L.append("| name | driver | transitions | params |")
-    L.append("| --- | --- | --- | --- |")
+    L.append("| name | driver | transitions | estimator | params |")
+    L.append("| --- | --- | --- | --- | --- |")
     for c in meta["candidates"]:
-        L.append(f"| {c['name']} | {c['driver']} | {c['transitions']} | {c['source'] or '-'} |")
+        e = estimator_config(c.get("estimator"))
+        L.append(f"| {c['name']} | {c['driver']} | {c['transitions']} | {e.label if e else '-'} | "
+                 f"{c['source'] or '-'} |")
     L.append("")
     for ev, by_env in summ.items():
         for envn, by_c in by_env.items():

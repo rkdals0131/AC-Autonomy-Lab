@@ -28,7 +28,10 @@ optical sensor measures it) with the noise above. slip_est=True then fills the s
 single-track (bicycle) estimate from the noisy vx, vy, yaw rate and the last steering command:
     alpha_f = delta - atan((vy_ref + r (L - p_ref)) / vx),   alpha_r = -atan((vy_ref - r p_ref) / vx)
 (p_ref: where on the car vy is measured, from the rear axle; delta: command x max wheel angle, no delay model).
-Slip ratios have no such estimate (they need wheel speeds); they stay None.
+Slip ratios have no such estimate (they need wheel speeds); they stay None. (The formula lives in
+estimator.single_track_slip; estimator.py also predicts it forward over latency and actuator dead time.)
+vy=False: the stack has no lateral-velocity measurement; Obs.vy is 0 (the slip estimate then assumes vy = 0).
+Obs.stamp of the estimate is the time of the true frame it was made from (latency, dropouts).
 """
 from __future__ import annotations
 
@@ -39,6 +42,7 @@ from dataclasses import asdict, dataclass, fields, replace
 import numpy as np
 
 from driver import Command, Obs
+from estimator import single_track_slip
 
 
 @dataclass(frozen=True)
@@ -191,12 +195,14 @@ class NoisyEnv:
     with, so the run starts with the same pose bias the map has); seed may also be a numpy Generator."""
 
     def __init__(self, env, loc=None, privileged: bool = True, slip_est: bool = False, seed=0,
-                 vy_ref_m: float | None = None, perception=None, loc_process: "LocalizationNoise | None" = None):
+                 vy_ref_m: float | None = None, perception=None, loc_process: "LocalizationNoise | None" = None,
+                 vy: bool = True):
         self.env = env
         self.vehicle = env.vehicle
         self.cfg = loc_noise(loc)
         self.privileged = privileged
         self.slip_est = slip_est
+        self.vy_measured = vy
         self.rng = np.random.default_rng(seed)
         self.perception = perception
         if vy_ref_m is None:
@@ -272,7 +278,7 @@ class NoisyEnv:
         base = self.held if dropped else cand
         if not dropped:
             self.held = cand
-        seen = replace(base, t=o.t, gear=o.gear, rpm=o.rpm)
+        seen = replace(base, t=o.t, gear=o.gear, rpm=o.rpm, stamp=base.t)
         self._last_true, self._seen = o, seen
         s = self.stats
         s["frames"] += 1
@@ -286,20 +292,17 @@ class NoisyEnv:
         return self._finish(self.loc.estimate(o))
 
     def _finish(self, est: Obs) -> Obs:
+        if not self.vy_measured:
+            est = replace(est, vy=0.0)
         if self.privileged:
             return est          # wheel signals as delayed / held as the rest of the frame
         sa = self._slip_estimate(est) if self.slip_est else None
         return replace(est, slip_ratio=None, slip_angle_deg=sa, wheel_load_n=None)
 
     def _slip_estimate(self, o: Obs) -> tuple | None:
-        vx = o.vx
-        if vx < 2.0:
-            return (0.0, 0.0, 0.0, 0.0)
         veh = self.vehicle
-        L, p = veh.wheelbase_m, self.vy_ref_m
         delta = max(-1.0, min(1.0, self.last_cmd.steer)) * veh.max_wheel_steer_rad
-        a_f = math.degrees(delta - math.atan2(o.vy + o.yaw_rate * (L - p), vx))
-        a_r = math.degrees(-math.atan2(o.vy - o.yaw_rate * p, vx))
+        a_f, a_r = single_track_slip(o.vx, o.vy, o.yaw_rate, delta, veh.wheelbase_m, self.vy_ref_m)
         return (a_f, a_f, a_r, a_r)
 
     def summary(self) -> dict:

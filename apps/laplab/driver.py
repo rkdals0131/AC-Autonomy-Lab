@@ -123,6 +123,9 @@ class Obs:
     slip_ratio: tuple | None = None
     slip_angle_deg: tuple | None = None
     wheel_load_n: tuple | None = None
+    # time the state was measured (None: now, t). noise.NoisyEnv sets it for delayed / held estimates; the
+    # estimator (estimator.py) uses it to know how old the state is, as a ROS stack would use the header stamp
+    stamp: float | None = None
 
     @property
     def speed(self) -> float:
