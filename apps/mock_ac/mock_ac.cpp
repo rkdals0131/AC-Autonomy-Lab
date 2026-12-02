@@ -44,7 +44,27 @@ struct Options {
     double takeover_at_s = -1.0;  // inject a USER_BRAKE takeover while armed after this sim time
     double freeze_after_s = -1.0; // stop publishing frames (simulated hang) after this wall time
     bool no_simcmd = false;       // behave like an old bridge without the sim-command channel
+    bool force_shared = false;    // run even if another live producer owns the mappings
 };
+
+// PID of a live process currently publishing on the state mapping (0 = none / not alive / not ours).
+uint32_t live_state_producer(const std::wstring& name) {
+    HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
+    if (!h) return 0;
+    uint32_t pid = 0;
+    if (const void* view = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(ac_ipc::AcStateShm))) {
+        const auto* st = static_cast<const ac_ipc::AcStateShm*>(view);
+        if (st->magic == ac_ipc::kMagicState) pid = st->producer_pid;
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(h);
+    if (pid == 0 || pid == GetCurrentProcessId()) return 0;
+    HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return 0;
+    const bool alive = WaitForSingleObject(proc, 0) == WAIT_TIMEOUT;
+    CloseHandle(proc);
+    return alive ? pid : 0;
+}
 
 uint32_t parse_api_list(const std::string& list) {
     uint32_t mask = 0;
@@ -86,6 +106,7 @@ int main(int argc, char** argv) {
         else if (a == "--takeover-at-s" && i + 1 < argc) opt.takeover_at_s = std::stod(argv[++i]);
         else if (a == "--freeze-after-s" && i + 1 < argc) opt.freeze_after_s = std::stod(argv[++i]);
         else if (a == "--no-simcmd") opt.no_simcmd = true;
+        else if (a == "--force-shared") opt.force_shared = true;
     }
 
     ac_core::TrackMap track{};
@@ -107,15 +128,27 @@ int main(int argc, char** argv) {
     }
     const double start_x = x, start_y = y, start_z = z, start_yaw = yaw;
 
+    // Never fight a live producer (the game, or another mock) on the same mappings: a mock + relay pair
+    // on the game's names would let a test drive the user's in-game car.
+    if (const auto other = live_state_producer(ac_win::shm_name(ac_ipc::kShmNameState)); other != 0 && !opt.force_shared) {
+        std::cerr << "[mock_ac] Another producer (PID " << other << ") is publishing on these shared-memory names "
+                  << "(Assetto Corsa or another mock). Set AC_AUTONOMY_SHM_NAMESPACE for an isolated run, "
+                  << "or pass --force-shared.\n";
+        return 3;
+    }
+    if (ac_win::shm_name(ac_ipc::kShmNameState) != ac_ipc::kShmNameState) {
+        std::cout << "[mock_ac] Using isolated shared-memory namespace (AC_AUTONOMY_SHM_NAMESPACE)\n";
+    }
+
     ac_win::SharedMemory<ac_ipc::AcStateShm> state_shm;
     ac_win::SharedMemory<ac_ipc::AcControlShm> control_shm;
     ac_win::SharedMemory<ac_ipc::AcSimCmdShm> simcmd_shm;
-    if (!state_shm.open_or_create(ac_ipc::kShmNameState, &err) ||
-        !control_shm.open_or_create(ac_ipc::kShmNameControl, &err)) {
+    if (!state_shm.open_or_create(ac_win::shm_name(ac_ipc::kShmNameState).c_str(), &err) ||
+        !control_shm.open_or_create(ac_win::shm_name(ac_ipc::kShmNameControl).c_str(), &err)) {
         std::cerr << "[mock_ac] Shared memory error: " << err << "\n";
         return 1;
     }
-    if (!opt.no_simcmd && !simcmd_shm.open_or_create(ac_ipc::kShmNameSimCmd, &err)) {
+    if (!opt.no_simcmd && !simcmd_shm.open_or_create(ac_win::shm_name(ac_ipc::kShmNameSimCmd).c_str(), &err)) {
         std::cerr << "[mock_ac] Sim-command shared memory error: " << err << "\n";
         return 1;
     }

@@ -66,7 +66,7 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(ros_relay_e2e_test test/ros_relay_e2e_test.cpp
     TIMEOUT 60
-    ENV ROS_DOMAIN_ID=72 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST)
+    ENV ROS_DOMAIN_ID=72 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST AC_AUTONOMY_SHM_NAMESPACE=e2e72)
   target_compile_features(ros_relay_e2e_test PRIVATE cxx_std_20)
   target_include_directories(ros_relay_e2e_test PRIVATE ${BRIDGE}/common ${BRIDGE}/core ${BRIDGE}/windows)
   target_compile_definitions(ros_relay_e2e_test PRIVATE

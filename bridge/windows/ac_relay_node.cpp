@@ -160,13 +160,20 @@ public:
         load_config(config_path);
 
         std::string err;
-        if (!state_shm_.open_or_create(ac_ipc::kShmNameState, &err) ||
-            !control_shm_.open_or_create(ac_ipc::kShmNameControl, &err) ||
-            !overlay_shm_.open_or_create(ac_ipc::kShmNameOverlay, &err)) {
+        if (!state_shm_.open_or_create(ac_win::shm_name(ac_ipc::kShmNameState).c_str(), &err) ||
+            !control_shm_.open_or_create(ac_win::shm_name(ac_ipc::kShmNameControl).c_str(), &err) ||
+            !overlay_shm_.open_or_create(ac_win::shm_name(ac_ipc::kShmNameOverlay).c_str(), &err)) {
             throw std::runtime_error("Failed to open AC shared memory: " + err);
         }
+        {
+            const std::wstring state_name = ac_win::shm_name(ac_ipc::kShmNameState);
+            if (state_name != ac_ipc::kShmNameState) {
+                RCLCPP_WARN(get_logger(), "AC_AUTONOMY_SHM_NAMESPACE is set: using isolated mappings (%s), NOT the game's",
+                            std::string(state_name.begin(), state_name.end()).c_str());
+            }
+        }
         // Sim-command channel is optional: without it the relay still bridges sensors and driving.
-        if (!simcmd_shm_.open_or_create(ac_ipc::kShmNameSimCmd, &err)) {
+        if (!simcmd_shm_.open_or_create(ac_win::shm_name(ac_ipc::kShmNameSimCmd).c_str(), &err)) {
             RCLCPP_WARN(get_logger(), "Sim-command channel unavailable (%s); /ac/sim/command disabled", err.c_str());
         } else {
             seed_sim_command_ids();

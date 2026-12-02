@@ -27,6 +27,25 @@ inline uint64_t now_qpc_ns() {
     return static_cast<uint64_t>(static_cast<double>(cnt.QuadPart) * scale);
 }
 
+// Test isolation: when the environment variable AC_AUTONOMY_SHM_NAMESPACE is set (the e2e tests set
+// it), every mapping name gets a "_<namespace>" suffix. mock_ac + ac_relay then never touch the
+// mappings of a running game, whose CSP Lua app always uses the plain names.
+inline std::wstring shm_name(const wchar_t* base) {
+    std::wstring name = base;
+    wchar_t buf[64] = {};
+    const DWORD n = GetEnvironmentVariableW(L"AC_AUTONOMY_SHM_NAMESPACE", buf, 64);
+    if (n > 0 && n < 64) {
+        std::wstring ns;
+        for (DWORD i = 0; i < n; ++i) {
+            const wchar_t c = buf[i];
+            const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'_';
+            if (ok) ns.push_back(c);
+        }
+        if (!ns.empty()) name += L"_" + ns;
+    }
+    return name;
+}
+
 inline uint32_t fnv1a_hash(const std::string& s) {
     uint32_t h = 2166136261u;
     for (unsigned char c : s) {
