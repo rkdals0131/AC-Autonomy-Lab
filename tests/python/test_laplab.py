@@ -298,5 +298,50 @@ class AccelTests(unittest.TestCase):
         self.assertEqual(res["cones_hit"], [])
 
 
+class TrimIlcTests(unittest.TestCase):
+    def setUp(self):
+        from skidpad import SkidpadCourse, SkidpadGeometry
+        self.env = KinematicEnv()
+        self.course = SkidpadCourse(SkidpadGeometry.standard(), self.env.vehicle, driver="trim")
+
+    def test_trim_driver_holds_the_path_radius(self):
+        p = default_params()
+        path = self.course.path(p)
+        drv = self.course.make_driver(path, self.env.vehicle, p)
+        res = run_episode(self.env, drv, self.course.make_timer(path), self.course.start_pose(path),
+                          EpisodeConfig(traj_hz=20))
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(res["cones_hit"], [])
+        A = np.array(res["traj"])
+        t, d = A[:, 0], A[:, res["traj_fields"].index("d")]
+        c = res["crossings"]
+        timed = (t > c[1]) & (t < c[2])
+        self.assertLess(abs(float(d[timed].mean())), 0.05)
+        self.assertLess(float(d[timed].std()), 0.05)
+
+    def test_ilc_update_removes_a_steady_offset(self):
+        from ilc import ilc_update
+        s = np.arange(0.0, 100.0, 0.25)
+        tab = {"s": s, "dk": np.zeros(len(s))}
+        trace = [(x, 0.2, 10.0) for x in np.arange(0.0, 100.0, 0.17)]
+        new, stats = ilc_update(tab, trace, lam=6.0, gain=0.5, lead_s=0.3, q_m=1.0)
+        mid = (s > 10) & (s < 80)
+        self.assertTrue(np.allclose(new["dk"][mid], -0.5 * 0.2 / 36.0, atol=1e-6))  # left of the path: turn right
+        self.assertAlmostEqual(stats["e_rms"], 0.2, places=6)
+
+    def test_ilc_learns_a_wrong_understeer_feedforward(self):
+        import ilc
+        with tempfile.TemporaryDirectory() as tmp:
+            pj = Path(tmp) / "p.json"
+            pj.write_text(json.dumps({"params": {**default_params(), "k_us": 0.004, "a_lat": 11.0}}))
+            args = ["--env", "kin", "--track", "skidpad_std", "--params", str(pj), "--iters", "3",
+                    "--output-root", tmp, "--session", "i"]
+            self.assertEqual(ilc.main(args), 0)
+            rows = [json.loads(x) for x in (Path(tmp) / "i" / "trials.jsonl").read_text().splitlines()]
+            e = [r["trace_stats"]["e_rms"] for r in rows]
+            self.assertLess(e[-1], 0.6 * e[0])
+            self.assertTrue((Path(tmp) / "i" / "ilc_best.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

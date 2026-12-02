@@ -25,11 +25,16 @@ car on full throttle):
 - slew limit on throttle and brake (`PEDAL_RATE` per second);
 - rear guard: rear slip angle above `rear_cap` cuts the throttle (power oversteer).
 
+Learned feedforward (ilc.py): `ilc = {"s": [...], "dk": [...]}` adds dk(s) to the path curvature the steering
+reads. `trace` keeps (s, e_y, v) of every frame for the next ILC update.
+
 Needs Obs.slip_angle_deg (game, DynEnv); without wheel data the slip cap is inactive.
 """
 from __future__ import annotations
 
 import math
+
+import numpy as np
 
 from driver import Command, Obs, PathDriver
 from track import wrap_pi
@@ -42,6 +47,7 @@ class TrimDriver(PathDriver):
     PEDAL_FLOOR = 0.25      # pedals always get at least this much
     IE_BAND = 0.25          # the lateral error is clipped to this before it is integrated (m)
     IE_HOLD_S = 1.5         # no integration this long after a change of corner direction (s)
+    ilc: dict | None = None  # learned curvature correction {"s": array, "dk": array} (ilc.py)
 
     def reset(self) -> None:
         super().reset()
@@ -53,6 +59,7 @@ class TrimDriver(PathDriver):
         self.last_t = None
         self.last_kappa_sign = 0.0
         self.t_turn = -1e9
+        self.trace: list[tuple[float, float, float]] = []
         self.log: dict[str, float] = {}
 
     def _front_slip(self, o: Obs) -> float | None:
@@ -95,8 +102,13 @@ class TrimDriver(PathDriver):
         # ---- steering
         e_y = pr.d - self._ref_offset(pr.s)
         e_psi = wrap_pi(o.yaw - pr.heading)
-        kappa = trk.interp(trk.curvature, pr.s + v * p["tr_preview"])
+        s_k = pr.s + v * p["tr_preview"]
+        kappa = trk.interp(trk.curvature, s_k)
         sgn = math.copysign(1.0, kappa) if abs(kappa) > 1e-3 else 0.0
+        if self.ilc is not None:
+            kappa += float(np.interp(s_k, self.ilc["s"], self.ilc["dk"], left=0.0, right=0.0))
+        if not self.stop_mode:
+            self.trace.append((pr.s, e_y, v))
         if sgn != self.last_kappa_sign:        # new corner direction (or a straight): restart the integral
             self.ie = 0.0
             self.last_kappa_sign = sgn
