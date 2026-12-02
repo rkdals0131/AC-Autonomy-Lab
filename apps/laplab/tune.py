@@ -1,12 +1,14 @@
-"""Automatic lap-time tuning: CMA-ES over the centerline driver's parameters, one lap episode per candidate.
+"""Automatic lap-time tuning: CMA-ES over the driver's parameters, one episode per candidate.
 
-  # offline dry run (no game): kinematic stand-in on the real track or a synthetic oval
+  # offline dry run (no game): kinematic stand-in
+  pixi run tune-dry -- --track FSK-2026-Skidpad --generations 10
   pixi run tune-dry -- --track FSK-2026-Endurance --generations 10
-  # in the game (relay running, Practice on the track, no other driver armed)
+  # in the game (relay running, Practice on the track, no other driver armed); the track comes from the game
   pixi run tune -- --hours 8
   # drive the best parameters found so far, e.g. to watch them
   pixi run tune -- --replay bridge/recordings/laptune/<session>/best.json --repeats 3
 
+Courses: closed tracks (timed lap(s) from a standing start) and the FS skidpad (mean of the two timed laps).
 Output: bridge/recordings/laptune/<session>/ with trials.jsonl (every evaluation), traj/<trial>.json,
 cma_state.json (resume), best.json and REPORT.md. Rerunning with the same --session resumes.
 A human takeover stops the tuner (exit code 2); run the same command again to continue.
@@ -26,13 +28,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cmaes import CMAES  # noqa: E402
-from driver import (PARAM_BY_NAME, PARAM_SPACE, PathDriver, default_params, params_from_unit,  # noqa: E402
-                    unit_from_params)
+from courses import make_course  # noqa: E402
+from driver import (PARAM_BY_NAME, PARAM_SPACE, PathDriver, VehicleInfo, default_params,  # noqa: E402
+                    params_from_unit, unit_from_params)
 from envs import Interrupted, KinematicEnv  # noqa: E402
-from episode import EpisodeConfig, lap_line, run_lap_episode  # noqa: E402
-from line import Lines, path_track, plan_lines  # noqa: E402
-from timing import TimingConfig  # noqa: E402
-from track import REPO, TRACKS_DIR, Track, oval_track  # noqa: E402
+from episode import EpisodeConfig, result_line, run_episode  # noqa: E402
+from track import REPO, TRACKS_DIR  # noqa: E402
 
 EXIT_HUMAN = 2
 EXIT_NOT_READY = 3
@@ -70,7 +71,7 @@ class Session:
 
     def find(self, gen: int, idx: int) -> dict | None:
         for r in self.trials:
-            if r.get("gen") == gen and r.get("idx") == idx and r.get("counted", True):
+            if r.get("gen") == gen and r.get("idx") == idx and r.get("kind") == "candidate":
                 return r
         return None
 
@@ -80,33 +81,14 @@ class Session:
         tmp.replace(self.root / name)
 
 
-class Course:
-    """Timing reference (centerline + cone corridor) and the planned lines the driver can follow."""
-
-    def __init__(self, track: Track, vehicle, slalom: str = "alternate"):
-        self.centerline = track
-        self.lines: Lines = plan_lines(track, vehicle.half_width_m, front_m=vehicle.front_m, rear_m=vehicle.rear_m,
-                                       slalom=slalom)
-        self.timing = track.with_widths(self.lines.cone_left, -self.lines.cone_right)
-        self._paths: dict[float, Track] = {}
-
-    def path(self, blend: float) -> Track:
-        key = round(float(blend), 4)
-        if key not in self._paths:
-            if len(self._paths) > 64:
-                self._paths.clear()
-            self._paths[key] = path_track(self.centerline, self.lines.offsets(key))
-        return self._paths[key]
-
-
-def evaluate(env, course: Course, vehicle, params, timing, ep_cfg, retries: int = 3) -> dict:
+def evaluate(env, course, vehicle, params, ep_cfg, retries: int = 3) -> dict:
     """One scored episode. Retries non-human interruptions; re-raises a human takeover."""
     last = ""
-    track = course.timing
     for attempt in range(retries):
-        drv = PathDriver(course.path(params["line"]), vehicle, params)
+        path = course.path(params)
+        drv = PathDriver(path, vehicle, params)
         try:
-            res = run_lap_episode(env, track, drv, timing, ep_cfg)
+            res = run_episode(env, drv, course.make_timer(path), course.start_pose(path), ep_cfg)
             res["attempts"] = attempt + 1
             return res
         except Interrupted as e:
@@ -118,7 +100,7 @@ def evaluate(env, course: Course, vehicle, params, timing, ep_cfg, retries: int 
                 env.release()
             except Exception:  # noqa: BLE001
                 pass
-            if e.reason == "game_paused" and hasattr(env, "spin_for"):
+            if hasattr(env, "spin_for"):
                 env.spin_for(2.0)
     raise Interrupted(f"gave_up: {last}")
 
@@ -128,22 +110,23 @@ def write_report(sess: Session, meta: dict, names: list[str]) -> None:
     if not trials:
         return
     base = next((t for t in trials if t.get("kind") == "baseline"), None)
-    best = min(trials, key=lambda t: t["cost"])
+    scored = [t for t in trials if t.get("kind") in ("baseline", "candidate")]
+    best = min(scored or trials, key=lambda t: t["cost"])
     ok = [t for t in trials if t.get("status") == "ok"]
     lines = [f"# Lap-time tuning: {meta['session']}", "",
-             f"- Track: {meta['track_id']} ({meta['track_length_m']:.1f} m), car: {meta.get('car_id', '?')}, "
-             f"env: {meta['env']}",
+             f"- Course: {meta['track_id']} ({meta.get('event', '?')}, path {meta['length_m']:.1f} m), "
+             f"car: {meta.get('car_id') or '?'}, env: {meta['env']}",
              f"- Started {meta['started']}, report {now_iso()}",
-             f"- Episodes: {len(trials)} ({len(ok)} finished, {len(trials) - len(ok)} DNF), laps per episode: "
-             f"{meta['laps']}, objective: {meta['objective']}",
+             f"- Episodes: {len(trials)} ({len(ok)} finished, {len(trials) - len(ok)} DNF)",
              f"- Tuned parameters: {', '.join(names)}", ""]
     if base:
-        lines.append(f"- Baseline (defaults): {lap_line(base)}")
-    lines.append(f"- Best: trial {best['trial']} (gen {best.get('gen')}): {lap_line(best)}")
+        lines.append(f"- Baseline (defaults): {result_line(base)}")
+    lines.append(f"- Best: trial {best['trial']} (gen {best.get('gen')}): {result_line(best)}")
     if base and base.get("status") == "ok" and best.get("status") == "ok":
         lines.append(f"- Improvement: {base['cost'] - best['cost']:.3f} s "
                      f"({100 * (base['cost'] - best['cost']) / base['cost']:.1f} %)")
-    lines += ["", "## Best cost per generation", "", "| gen | best | gen median | finished |", "|---:|---:|---:|---:|"]
+    lines += ["", "## Best cost per generation", "", "| gen | best so far | gen best | gen median | finished |",
+              "|---:|---:|---:|---:|---:|"]
     gens = sorted({t["gen"] for t in trials if isinstance(t.get("gen"), int) and t["gen"] >= 0})
     run_best = math.inf
     for g in gens:
@@ -152,45 +135,50 @@ def write_report(sess: Session, meta: dict, names: list[str]) -> None:
             continue
         run_best = min(run_best, min(cs))
         fin = sum(1 for t in trials if t.get("gen") == g and t.get("status") == "ok" and t.get("kind") == "candidate")
-        lines.append(f"| {g} | {run_best:.3f} | {float(np.median(cs)):.3f} | {fin}/{len(cs)} |")
+        lines.append(f"| {g} | {run_best:.3f} | {min(cs):.3f} | {float(np.median(cs)):.3f} | {fin}/{len(cs)} |")
     lines += ["", "## Best parameters", "", "| parameter | default | best | range | meaning |", "|---|---:|---:|---|---|"]
     d = default_params()
     for p in PARAM_SPACE:
         mark = "" if p.name in names else " (fixed)"
-        lines.append(f"| {p.name}{mark} | {d[p.name]:.3f} | {best['params'][p.name]:.3f} | {p.lo:g}..{p.hi:g} | {p.doc} |")
+        lines.append(f"| {p.name}{mark} | {d[p.name]:.4g} | {best['params'].get(p.name, d[p.name]):.4g} | "
+                     f"{p.lo:g}..{p.hi:g} | {p.doc} |")
     rev = [t for t in trials if t.get("kind") == "reeval"]
     if rev:
         lines += ["", "## Re-evaluations of the best candidate", ""]
-        lines += [f"- trial {t['trial']} (of {t.get('of_trial')}): {lap_line(t)}" for t in rev]
+        lines += [f"- trial {t['trial']} (of {t.get('of_trial')}): {result_line(t)}" for t in rev]
+    rep = [t for t in trials if t.get("kind") == "replay"]
+    if rep:
+        lines += ["", "## Replays", ""] + [f"- trial {t['trial']}: {result_line(t)}" for t in rep]
     lines += ["", "Penalties are estimated from ground truth (cone inside the car footprint, whole car outside the "
-              "corridor); the game itself does not report them.", ""]
+              "lanes); the game itself does not report them.", ""]
     (sess.root / "REPORT.md").write_text("\n".join(lines), encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--env", choices=["ros", "kinematic"], default="ros")
-    ap.add_argument("--track", default="", help="track id (tracks/<id>.json) or 'oval' (kinematic only); "
-                                                "ros: defaults to the game's track")
+    ap.add_argument("--track", default="", help="track id (tracks/<id>.json), 'oval' or 'skidpad_std' "
+                                                "(synthetic, kinematic only); ros: defaults to the game's track")
     ap.add_argument("--session", default="")
     ap.add_argument("--output-root", default=str(REPO / "bridge" / "recordings" / "laptune"))
     ap.add_argument("--params", default="all", help="comma-separated subset of: " + ", ".join(PARAM_BY_NAME))
     ap.add_argument("--init", default="", help="JSON file with starting parameters (e.g. a previous best.json)")
+    ap.add_argument("--set", default="", help="fixed overrides, e.g. 'v_max=20,k_cte=1.2'")
     ap.add_argument("--popsize", type=int, default=0)
     ap.add_argument("--sigma", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--generations", type=int, default=0, help="stop after this many generations (0 = no limit)")
     ap.add_argument("--hours", type=float, default=0.0, help="stop starting new episodes after this (0 = no limit)")
-    ap.add_argument("--laps", type=int, default=1)
+    ap.add_argument("--laps", type=int, default=1, help="circuits: timed laps per episode")
     ap.add_argument("--objective", choices=["sum", "best"], default="sum")
     ap.add_argument("--start-offset", type=float, default=6.0)
     ap.add_argument("--reeval-every", type=int, default=5, help="re-drive the best candidate every N generations")
     ap.add_argument("--replay", default="", help="drive the parameters of this JSON file (best.json) instead")
     ap.add_argument("--repeats", type=int, default=1)
     ap.add_argument("--reverse", choices=["auto", "yes", "no"], default="auto",
-                    help="driving direction vs. the centerline point order (auto: meta.start.reverse)")
+                    help="circuits: driving direction vs. the centerline point order (auto: meta.start.reverse)")
     ap.add_argument("--slalom", choices=["alternate", "ignore"], default="alternate",
-                    help="'center' cones: pass consecutive ones on alternating sides, or ignore them")
+                    help="circuits: 'center' cones passed on alternating sides, or ignored")
     ap.add_argument("--no-traj", action="store_true")
     args = ap.parse_args(argv)
 
@@ -200,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"unknown parameters: {bad}")
     reverse = None if args.reverse == "auto" else args.reverse == "yes"
 
-    # ---- environment and track
+    # ---- environment and course
     car_id = ""
     if args.env == "ros":
         from ros_env import AcRosEnv
@@ -224,30 +212,34 @@ def main(argv: list[str] | None = None) -> int:
         env = KinematicEnv()
         track_id = args.track or "oval"
         vehicle = env.vehicle
-    track = oval_track() if track_id == "oval" else Track.load(track_id, reverse=reverse)
-    course = Course(track, vehicle, args.slalom)
-    for w in course.lines.warnings:
-        print(f"line planning: {w}", flush=True)
-    timing = TimingConfig(laps=args.laps)
+    course = make_course(track_id, vehicle, laps=args.laps, objective=args.objective,
+                         start_offset_m=args.start_offset, slalom=args.slalom, reverse=reverse)
+    for w in course.warnings:
+        print(f"course: {w}", flush=True)
     ep_cfg = EpisodeConfig(start_offset_m=args.start_offset, traj_hz=0.0 if args.no_traj else 10.0)
 
     session = args.session or (dt.datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{track_id}_{args.env}")
     sess = Session(Path(args.output_root) / session)
     meta_path = sess.root / "meta.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {
-        "session": session, "started": now_iso(), "env": args.env, "track_id": track_id,
-        "track_length_m": track.length, "car_id": car_id, "laps": args.laps, "objective": args.objective,
-        "params": names, "direction": "ccw" if track.signed_area() > 0 else "cw", "slalom": args.slalom,
-        "obstacles": [{"s": round(o.s0, 1), "side": "left" if o.side > 0 else "right", "cones": len(o.cones)}
-                      for o in course.lines.obstacles]}
-    sess.write_json("meta.json", meta)
-    print(f"session {sess.root}\ntrack {track_id}: {track.length:.1f} m, {meta['direction']}, "
-          f"{len(track.cones_xy)} cones | env {args.env} | car {car_id or '-'}", flush=True)
-
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    else:
+        meta = {"session": session, "started": now_iso(), "env": args.env, "track_id": track_id,
+                "length_m": course.length, "car_id": car_id, "params": names, **course.meta()}
     base_params = default_params()
     if args.init:
         base_params.update({k: float(v) for k, v in json.loads(Path(args.init).read_text(encoding="utf-8"))
                             .get("params", {}).items() if k in PARAM_BY_NAME})
+    for kv in filter(None, (s.strip() for s in args.set.split(","))):
+        k, v = kv.split("=")
+        if k.strip() not in PARAM_BY_NAME:
+            ap.error(f"--set: unknown parameter {k}")
+        base_params[k.strip()] = float(v)
+    meta.setdefault("base_params", base_params)
+    base_params = {**default_params(), **meta["base_params"]}
+    sess.write_json("meta.json", meta)
+    print(f"session {sess.root}\ncourse {track_id} ({meta.get('event')}): path {course.length:.1f} m | env {args.env}"
+          f" | car {car_id or '-'}", flush=True)
     t_end = time.time() + args.hours * 3600.0 if args.hours > 0 else math.inf
     trial_no = len(sess.trials)
 
@@ -255,12 +247,12 @@ def main(argv: list[str] | None = None) -> int:
         nonlocal trial_no
         trial_no += 1
         tid = f"t{trial_no:05d}"
-        res = evaluate(env, course, vehicle, params, timing, ep_cfg)
+        res = evaluate(env, course, vehicle, params, ep_cfg)
         traj = {k: res.pop(k) for k in ("traj_fields", "traj") if k in res}
         rec = {"trial": tid, "kind": kind, "gen": gen, "idx": idx, "time": now_iso(), "params": params, **extra, **res}
         sess.add(rec, traj or None)
         print(f"  {tid} {kind:9s} gen {gen if gen is not None else '-':>3} #{idx if idx is not None else '-'}: "
-              f"{lap_line(res)}  ({res['wall_s']:.0f} s)", flush=True)
+              f"{result_line(res)}  ({res['wall_s']:.0f} s)", flush=True)
         if res.get("post_human"):
             raise Interrupted(f"after {tid}: {res.get('post_issue')}", human=True)
         return rec

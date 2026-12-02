@@ -562,8 +562,14 @@ local function processDriveCommands(dt)
   prevAppliedBrake = lastAppliedBrake
 
   if bit.band(axesMask, ipc.AXIS_GEAR) ~= 0 then
-    if reqGear >= -1 then
-      ctrl.requestedGearIndex = reqGear
+    if reqGear >= 1 then
+      -- CSP's requestedGearIndex counts AC's internal gears (0 = R, 1 = N, 2 = 1st): measured in game
+      -- (CSP 0.2.11), sending 1 left the car in neutral and 2 engaged 1st.
+      ctrl.requestedGearIndex = reqGear + 1
+    elseif reqGear == 0 then
+      ctrl.requestedGearIndex = 1
+    elseif reqGear == -1 then
+      ctrl.requestedGearIndex = -1 -- documented as "engage reverse"; not yet checked in game
     else
       ctrl.requestedGearIndex = 0
     end

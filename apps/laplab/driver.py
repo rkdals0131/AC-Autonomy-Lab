@@ -35,7 +35,8 @@ class ParamSpec:
 
 
 PARAM_SPACE: list[ParamSpec] = [
-    ParamSpec("line", 0.0, 1.0, 0.0, doc="driving line: 0 = centred in the free corridor, 1 = minimum curvature"),
+    ParamSpec("line", 0.0, 1.0, 0.0, doc="driving line (course specific): circuit 0 = centred .. 1 = minimum "
+                                         "curvature; skidpad 0 = lane centre .. 1 = tightest radius"),
     ParamSpec("a_lat", 4.0, 22.0, 8.0, doc="speed profile: lateral acceleration limit (m/s^2)"),
     ParamSpec("a_acc", 2.0, 14.0, 5.0, doc="speed profile: acceleration limit (m/s^2)"),
     ParamSpec("a_brake", 3.0, 20.0, 8.0, doc="speed profile: braking limit (m/s^2)"),
@@ -45,6 +46,7 @@ PARAM_SPACE: list[ParamSpec] = [
     ParamSpec("la_gain", 0.05, 0.6, 0.22, doc="pure pursuit: lookahead per speed (s)"),
     ParamSpec("k_cte", 0.0, 3.0, 1.0, doc="cross-track damping gain"),
     ParamSpec("kp_speed", 0.1, 1.5, 0.4, log=True, doc="speed PI proportional gain (1/(m/s))"),
+    ParamSpec("k_us", 0.0, 0.006, 0.0, doc="understeer feedforward: extra steer per lateral accel (rad/(m/s^2))"),
 ]
 PARAM_BY_NAME = {p.name: p for p in PARAM_SPACE}
 
@@ -114,19 +116,23 @@ class DriverState:
     v_target: float = 0.0
 
 
-def speed_profile(track: Track, a_lat: float, a_acc: float, a_brake: float, v_max: float,
+def speed_profile(track, a_lat: float, a_acc: float, a_brake: float, v_max: float,
                   v_min: float = 3.0) -> np.ndarray:
-    """Closed-loop speed profile: grip limit sqrt(a_lat/|k|), then braking (backward) and acceleration (forward) passes."""
+    """Speed profile: grip limit sqrt(a_lat/|k|), then braking (backward) and acceleration (forward) passes.
+    Closed tracks wrap around; open routes start from v_min and end free."""
     k = np.abs(track.curvature)
     v = np.minimum(v_max, np.sqrt(a_lat / np.maximum(k, 1e-6)))
     v = np.maximum(v, v_min)
     n, ds = track.n, track.seg_len
-    for _ in range(2):  # twice around so the wrap-around is consistent
-        for i in range(n - 1, -1, -1):
+    closed = getattr(track, "closed", True)
+    for _ in range(2 if closed else 1):  # twice around so the wrap-around is consistent
+        for i in range(n - 1 if closed else n - 2, -1, -1):
             j = (i + 1) % n
             v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2.0 * a_brake * ds[i]))
-    for _ in range(2):
-        for i in range(n):
+    if not closed:
+        v[0] = min(v[0], v_min)
+    for _ in range(2 if closed else 1):
+        for i in (range(n) if closed else range(1, n)):
             j = (i - 1) % n
             v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2.0 * a_acc * ds[j]))
     return v
@@ -153,7 +159,7 @@ class PathDriver:
         self.state = DriverState()
         self.stop_mode = False
 
-    def predicted_lap_time(self) -> float:
+    def predicted_time(self) -> float:
         v = np.maximum(self.profile, 0.5)
         return float((self.track.seg_len / v).sum())
 
@@ -170,6 +176,8 @@ class PathDriver:
         dist = max(0.5, math.hypot(tx - o.x, ty - o.y))
         delta = math.atan2(2.0 * veh.wheelbase_m * math.sin(alpha), dist)
         delta += self.CTE_BLEND * math.atan2(-p["k_cte"] * pr.d, v + 1.5)
+        if p["k_us"] > 0.0:  # understeer compensation: more steer for the lateral acceleration asked here
+            delta += p["k_us"] * v * v * trk.interp(trk.curvature, pr.s + 0.5 * ld)
         steer = max(-1.0, min(1.0, delta / veh.max_wheel_steer_rad))
 
         # speed: profile value a little ahead (actuator/latency preview), PI to throttle/brake

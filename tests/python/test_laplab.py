@@ -16,7 +16,8 @@ sys.path.insert(0, str(REPO / "apps" / "laplab"))
 from cmaes import CMAES  # noqa: E402
 from driver import Obs, PathDriver, VehicleInfo, default_params  # noqa: E402
 from envs import KinematicEnv  # noqa: E402
-from episode import EpisodeConfig, run_lap_episode  # noqa: E402
+from courses import CircuitCourse, make_course  # noqa: E402
+from episode import EpisodeConfig, run_episode  # noqa: E402
 from line import box_qp, path_track, plan_lines  # noqa: E402
 from timing import LapTimer, TimingConfig, episode_cost  # noqa: E402
 from track import Track, oval_track  # noqa: E402
@@ -138,12 +139,11 @@ class OptimizerTests(unittest.TestCase):
 
 class EpisodeTests(unittest.TestCase):
     def test_default_driver_finishes_the_oval(self):
-        trk = oval_track()
         env = KinematicEnv()
-        L = plan_lines(trk, env.vehicle.half_width_m)
-        drv = PathDriver(path_track(trk, L.n_center), env.vehicle, default_params())
-        timing_track = trk.with_widths(L.cone_left, -L.cone_right)
-        res = run_lap_episode(env, timing_track, drv, TimingConfig(laps=2), EpisodeConfig(traj_hz=0))
+        course = CircuitCourse(oval_track(), env.vehicle, laps=2)
+        path = course.path(default_params())
+        drv = PathDriver(path, env.vehicle, default_params())
+        res = run_episode(env, drv, course.make_timer(path), course.start_pose(path), EpisodeConfig(traj_hz=0))
         self.assertEqual(res["status"], "ok", res)
         self.assertEqual(len(res["lap_times"]), 2)
         self.assertEqual(res["cones_hit"], [])
@@ -166,6 +166,69 @@ class EpisodeTests(unittest.TestCase):
             self.assertEqual(json.loads((root / "cma_state.json").read_text())["gen"], 4)
             n = len((root / "trials.jsonl").read_text().splitlines())
             self.assertEqual(n, 1 + 4 * 6)  # one baseline, no repeated candidates
+
+
+class SkidpadTests(unittest.TestCase):
+    def setUp(self):
+        from skidpad import SkidpadCourse, SkidpadGeometry
+        self.env = KinematicEnv()
+        self.course = SkidpadCourse(SkidpadGeometry.standard(), self.env.vehicle)
+
+    def drive(self, params):
+        path = self.course.path(params)
+        drv = PathDriver(path, self.env.vehicle, params)
+        return run_episode(self.env, drv, self.course.make_timer(path), self.course.start_pose(path),
+                           EpisodeConfig(traj_hz=0))
+
+    def test_route_is_a_figure_eight_inside_the_lanes(self):
+        from route import Route
+        c = self.course
+        self.assertLess(c.r_min, c.r_max)
+        for line in (0.0, 1.0):
+            p = c.path({"line": line})
+            self.assertIsInstance(p, Route)
+            r = c.radius(line)
+            # curvature: clockwise right circle then counter-clockwise left circle, both 1/r
+            self.assertAlmostEqual(float(p.curvature.min()), -1.0 / r, places=6)
+            self.assertAlmostEqual(float(p.curvature.max()), 1.0 / r, places=6)
+            turn = float(np.sum(p.curvature * p.seg_len))
+            self.assertLess(abs(turn), 0.5)  # 2 cw + 2 cw-ccw laps cancel (entry/exit add < 1 rad)
+            self.assertTrue(all(c.inside_lanes(x, y, slack=0.0) for x, y in p.xy[::4]))
+
+    def test_default_driver_scores_two_timed_laps(self):
+        res = self.drive(default_params())
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(len(res["lap_times"]), 2)
+        self.assertEqual(len(res["crossings"]), 5)
+        self.assertEqual(res["cones_hit"], [])
+        r = self.course.radius(0.0)
+        v = math.sqrt(default_params()["a_lat"] * r)
+        for lap in res["lap_times"]:  # steady state at the profile speed: 2 pi r / v
+            self.assertAlmostEqual(lap, 2 * math.pi * r / v, delta=0.35)
+        self.assertAlmostEqual(res["cost"], sum(res["lap_times"]) / 2, places=3)
+
+    def test_too_fast_is_a_dnf(self):
+        p = {**default_params(), "a_lat": 22.0}  # beyond the kinematic model's grip (13 m/s^2)
+        res = self.drive(p)
+        self.assertEqual(res["status"], "dnf", res)
+        self.assertGreater(res["cost"], 1000.0)
+
+    def test_tighter_line_is_faster_at_the_same_grip(self):
+        a = self.drive({**default_params(), "line": 0.0})
+        b = self.drive({**default_params(), "line": 1.0})
+        self.assertEqual((a["status"], b["status"]), ("ok", "ok"))
+        self.assertLess(sum(b["lap_times"]), sum(a["lap_times"]))  # cones may cost it back: the tuner's trade-off
+        self.assertAlmostEqual(b["cost"], sum(b["lap_times"]) / 2 + 0.2 * len(b["cones_hit"]), places=3)
+
+    def test_tuner_runs_on_the_skidpad(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["--env", "kinematic", "--track", "skidpad_std", "--output-root", tmp, "--session", "s",
+                    "--popsize", "6", "--no-traj", "--generations", "2", "--params", "line,a_lat,k_us"]
+            self.assertEqual(tune.main(args), 0)
+            best = json.loads((Path(tmp) / "s" / "best.json").read_text())
+            meta = json.loads((Path(tmp) / "s" / "meta.json").read_text())
+            self.assertEqual(meta["event"], "skidpad")
+            self.assertLess(best["cost"], 100.0)
 
 
 if __name__ == "__main__":
