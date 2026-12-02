@@ -147,3 +147,32 @@ class DynEnvTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RobustTests(unittest.TestCase):
+    def test_perturbations_change_only_their_part(self):
+        import robust
+        base = default_params()
+        m, off = robust.perturbed(base, "front grip x0.95")
+        self.assertAlmostEqual(m["tyre_front"]["mu_y"], 0.95 * base["tyre_front"]["mu_y"])
+        self.assertAlmostEqual(m["tyre_rear"]["mu_y"], base["tyre_rear"]["mu_y"])
+        self.assertEqual(off, (0.0, 0.0, 0.0))
+        m, _ = robust.perturbed(base, "delay +1 frame")
+        self.assertEqual(m["steering"]["delay_frames"], base["steering"]["delay_frames"] + 1)
+        self.assertEqual(base["steering"]["delay_frames"], default_params()["steering"]["delay_frames"])  # copy
+        x, y, yaw = robust.shifted((1.0, 2.0, math.pi / 2), (0.1, 0.0, 0.0))
+        self.assertAlmostEqual(x, 0.9)   # 0.1 m to the left of a car heading +y
+        self.assertAlmostEqual(y, 2.0)
+        self.assertEqual(set(robust.TUNE_SET) <= set(robust.SCENARIOS), True)
+
+    def test_less_grip_is_slower_on_the_skidpad(self):
+        import robust
+        from driver import default_params as driver_params
+        kw = {"track_id": "skidpad_std", "event": "skidpad", "driver": "path"}
+        r = robust.check({**driver_params(), "a_lat": 6.0}, default_params(), kw, ["nominal", "grip x0.95"],
+                         verbose=False)
+        nominal, low = r["rows"]
+        self.assertEqual(nominal["status"], "ok", nominal)
+        self.assertEqual(r["summary"]["scenarios"], 2)
+        if low["status"] == "ok":
+            self.assertGreaterEqual(low["cost"], nominal["cost"] - 0.05)

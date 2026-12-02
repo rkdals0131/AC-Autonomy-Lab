@@ -163,6 +163,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--env", choices=["ros", "kinematic", "dyn"], default="ros",
                     help="dyn: the fitted dynamics model (dynenv.py, needs --dyn-model); like kinematic, no game")
     ap.add_argument("--dyn-model", default="", help="--env dyn: model JSON written by dynfit.py")
+    ap.add_argument("--robust", action="store_true",
+                    help="--env dyn: cost = mean over perturbed models (grip, balance, delay; robust.py TUNE_SET)")
+    ap.add_argument("--robust-workers", type=int, default=4, help="--robust: parallel processes")
     ap.add_argument("--track", default="", help="track id (tracks/<id>.json), or synthetic 'oval', 'skidpad_std', "
                                                 "'accel_std' (kinematic only); ros: defaults to the game's track")
     ap.add_argument("--event", choices=EVENTS, default="auto",
@@ -250,6 +253,16 @@ def main(argv: list[str] | None = None) -> int:
     for w in course.warnings:
         print(f"course: {w}", flush=True)
     ep_cfg = EpisodeConfig(start_offset_m=args.start_offset, traj_hz=0.0 if args.no_traj else 10.0)
+    if args.robust and args.env != "dyn":
+        ap.error("--robust needs --env dyn")
+    course_kw = {"track_id": track_id, "laps": args.laps, "objective": args.objective,
+                 "start_offset_m": args.start_offset, "slalom": args.slalom, "reverse": reverse, "event": args.event,
+                 "accel_length_m": args.accel_length or None, "driver": args.driver, "scoring": args.scoring,
+                 "transitions": args.transitions}
+    pool = None
+    if args.robust:
+        from concurrent.futures import ProcessPoolExecutor
+        pool = ProcessPoolExecutor(max_workers=max(1, args.robust_workers))
 
     session = args.session or (dt.datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{track_id}_{args.env}")
     sess = Session(Path(args.output_root) / session)
@@ -262,6 +275,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         meta = {"session": session, "started": now_iso(), "env": args.env, "track_id": track_id,
                 "length_m": course.length, "car_id": car_id, "params": names, **course.meta()}
+        if args.robust:
+            import robust
+            meta["robust"] = {"scenarios": robust.TUNE_SET, "cost": "mean", "dyn_model": args.dyn_model}
     base_params = default_params()
     if args.init:
         base_params.update({k: float(v) for k, v in json.loads(Path(args.init).read_text(encoding="utf-8"))
@@ -283,12 +299,27 @@ def main(argv: list[str] | None = None) -> int:
         nonlocal trial_no
         trial_no += 1
         tid = f"t{trial_no:05d}"
-        res = evaluate(env, course, vehicle, params, ep_cfg)
+        if pool is not None:
+            import robust
+            w0 = time.time()
+            r = robust.check(params, env.params, course_kw, robust.TUNE_SET, pool=pool, traj_hz=ep_cfg.traj_hz,
+                             verbose=False)
+            res = dict(r["rows"][0])               # the nominal run, with its trajectory
+            res.pop("scenario", None)
+            res["nominal_cost"] = res["cost"]
+            res["cost"] = r["summary"]["mean_cost"]
+            res["robust"] = {**r["summary"], "runs": {x["scenario"]: [x["status"], x["cost"], len(x.get("cones_hit", []))]
+                                                      for x in r["rows"]}}
+            res["wall_s"] = round(time.time() - w0, 2)
+        else:
+            res = evaluate(env, course, vehicle, params, ep_cfg)
         traj = {k: res.pop(k) for k in ("traj_fields", "traj") if k in res}
         rec = {"trial": tid, "kind": kind, "gen": gen, "idx": idx, "time": now_iso(), "params": params, **extra, **res}
         sess.add(rec, traj or None)
+        rob = (f" | robust: DNF {res['robust']['dnf']}, cones {res['robust']['cones']}, nominal "
+               f"{res['nominal_cost']:.3f}" if "robust" in res else "")
         print(f"  {tid} {kind:9s} gen {gen if gen is not None else '-':>3} #{idx if idx is not None else '-'}: "
-              f"{result_line(res)}  ({res['wall_s']:.0f} s)", flush=True)
+              f"{result_line(res)}{rob}  ({res['wall_s']:.0f} s)", flush=True)
         if res.get("post_human"):
             raise Interrupted(f"after {tid}: {res.get('post_issue')}", human=True)
         return rec
@@ -351,6 +382,8 @@ def main(argv: list[str] | None = None) -> int:
         write_report(sess, meta, names)
         return 130
     finally:
+        if pool is not None:
+            pool.shutdown()
         try:
             env.close()
         except Exception:  # noqa: BLE001
