@@ -514,11 +514,22 @@ private:
             publish_sensors_config_json();
         }
 
-        if (!track_id.empty() && track_id != active_track_id_) {
-            active_track_id_ = track_id;
+        // Track id as ac.getTrackFullID('-'): "<track>-<layout>" for tracks with layouts. The GT JSON is looked
+        // up under that id first, then under the bare track id (single-layout tracks, older JSON names).
+        const std::string layout = read_cstr(st.track_layout, sizeof(st.track_layout));
+        const std::string full_id = layout.empty() ? track_id : track_id + "-" + layout;
+        if (!track_id.empty() && full_id != requested_track_id_) {
+            requested_track_id_ = full_id;
+            active_track_id_ = full_id;
             std::string err;
             ac_core::TrackMap loaded{};
-            if (ac_core::find_and_load_track_map(tracks_dir_, track_id, loaded, &err)) {
+            bool found = ac_core::find_and_load_track_map(tracks_dir_, full_id, loaded, &err);
+            if (!found && full_id != track_id) {
+                std::string err2;
+                found = ac_core::find_and_load_track_map(tracks_dir_, track_id, loaded, &err2);
+                if (found) active_track_id_ = track_id;
+            }
+            if (found) {
                 track_ = std::move(loaded);
                 has_track_ = true;
                 if (track_.has_projection) {
@@ -530,7 +541,7 @@ private:
                             track_.name.c_str(), track_.cones.size(), track_.centerline.size());
             } else {
                 has_track_ = false;
-                RCLCPP_WARN(get_logger(), "No track GT JSON for '%s' (%s)", track_id.c_str(), err.c_str());
+                RCLCPP_WARN(get_logger(), "No track GT JSON for '%s' (%s)", full_id.c_str(), err.c_str());
             }
         }
     }
@@ -1288,6 +1299,7 @@ private:
     bool has_track_ = false;
     std::string active_car_id_;
     std::string active_track_id_;
+    std::string requested_track_id_;   // "<track>-<layout>" the game reported last
     uint64_t active_session_id_ = 0;
     uint64_t last_frame_index_ = 0;
     uint64_t last_sim_us_ = 0;
