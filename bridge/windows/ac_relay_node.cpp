@@ -37,6 +37,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -1041,7 +1042,11 @@ private:
 
     std::mutex cmd_mtx_;
     bool armed_requested_ = false;
-    uint64_t armed_epoch_ = 0;
+    // Seeded from wall-clock ms so epochs never repeat across relay restarts while AC keeps running:
+    // the in-game bridge keys its command sequence and takeover latch on the epoch.
+    uint64_t armed_epoch_ = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
     uint8_t armed_axes_ = 0;
     std::string armed_owner_;
     uint64_t dropped_commands_ = 0;
