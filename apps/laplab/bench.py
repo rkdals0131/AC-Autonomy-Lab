@@ -96,10 +96,10 @@ for _f in LATENCY_FRAMES:
     CONDITIONS[f"latency {_f}f"] = {"group": "latency", "loc": {"latency_s": round((_f - 0.5) / 60.0, 5)}}
 # the same without wheel signals: the slip angles must come from an estimate (noise.py's slip_est or estimator)
 for _f in (3, 5, 8):
-    CONDITIONS[f"latency {_f}f, no wheel signals + slip est"] = {
+    CONDITIONS[f"latency {_f}f + no wheel signals + slip est"] = {
         "group": "latency", "loc": {"latency_s": round((_f - 0.5) / 60.0, 5)}, "privileged": False, "slip_est": True}
 # no lateral-velocity measurement either (vy = 0 in the observation)
-CONDITIONS["real mid, no vy"] = {"group": "real", "loc": "mid", "perc": "mid", "privileged": False, "slip_est": True,
+CONDITIONS["real mid + no vy"] = {"group": "real", "loc": "mid", "perc": "mid", "privileged": False, "slip_est": True,
                                  "protocol": "online", "vy": False}
 
 SUITES: dict[str, list[str]] = {
@@ -115,9 +115,9 @@ SUITES: dict[str, list[str]] = {
     # what the estimator is for: latency, the realistic mixes, no wheel signals
     "estimator": (["nominal", "delay +1 frame", "grip x0.95", "loc mid", "loc high", "loc high:pos", "loc high:latency",
                    "no wheel signals", "no wheel signals + slip est", "perc high", "real low", "real mid",
-                   "real high", "real mid + grip x0.95", "real mid + delay +1 frame", "real mid, no vy"]
+                   "real high", "real mid + grip x0.95", "real mid + delay +1 frame", "real mid + no vy"]
                   + [f"latency {f}f" for f in LATENCY_FRAMES]
-                  + [f"latency {f}f, no wheel signals + slip est" for f in (3, 5, 8)]),
+                  + [f"latency {f}f + no wheel signals + slip est" for f in (3, 5, 8)]),
 }
 SUITES["full"] = list(CONDITIONS)
 

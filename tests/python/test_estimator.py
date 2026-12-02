@@ -235,6 +235,7 @@ class ClosedLoopTests(unittest.TestCase):
 
 class RobustSetTests(unittest.TestCase):
     def test_scenario_sets_and_cost(self):
+        self.assertFalse([n for n in bench.CONDITIONS if "," in n])    # --only / --robust-set split on commas
         self.assertEqual(bench.scenario_names("model"), bench.ROBUST_SETS["model"])
         self.assertEqual(bench.scenario_names("nominal, loc mid"), ["nominal", "loc mid"])
         for names in bench.ROBUST_SETS.values():

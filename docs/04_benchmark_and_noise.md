@@ -15,6 +15,8 @@ GT 상태 ─▶ NoisyEnv ─▶ 추정 상태 ───────────
 
 신경망의 몫이 커질수록 정책이 견뎌야 할 노이즈도 커집니다. 그래서 노이즈 모델은 모두 설정 가능하고, seed로 재현됩니다.
 
+추정 상태와 주행기 사이에 들어가는 상태 추정기(지연 보상, 슬립각 추정)는 [07_state_estimation.md](07_state_estimation.md)에 있습니다. 후보에 `est=st`를 붙이면 됩니다.
+
 ## 1. 실행
 
 ```powershell
@@ -34,14 +36,15 @@ pixi run bench -- --suite full --seeds 8 --workers 6 `
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `--cand` | - | 후보: `name=..,driver=..,params=<json>,transitions=..,events=skidpad+accel` (여러 번) |
+| `--cand` | - | 후보: `name=..,driver=..,params=<json>,transitions=..,events=skidpad+accel,est=st` (여러 번; `est`는 07 문서) |
 | `--candidates` | - | 후보 dict 목록 JSON 파일 |
 | `--event` | `skidpad:skidpad_std:ksae` | `skidpad:<트랙>:<fs\|ksae\|ksae_gates>`, `accel:<트랙>`, `circuit:<트랙>` (여러 번) |
 | `--env` | `dyn` | `dyn:<모델 JSON>`(모델 없으면 합성 기본값), `kinematic` (여러 번) |
 | `--suite` / `--only` | `smoke` | 조건 묶음, 또는 쉼표로 나열한 조건 이름 |
 | `--conditions` | - | 추가 조건 JSON `{이름: {...}}` (suite에 더함) |
 | `--seeds` | 5 | 확률 조건마다 반복 수 |
-| `--workers` | 4 | 프로세스 수 (최대 6: 같은 PC에서 게임이 돌 수 있음) |
+| `--seed0` | 0 | 첫 seed 번호 (seed 0..k−1로 튜닝한 후보를 처음 보는 노이즈로 확인할 때) |
+| `--workers` | 4 | 프로세스 수 (최대 6). 작업 프로세스는 낮은 우선순위(below normal)로 돕니다. 같은 PC에서 게임이 돌 때는 3 이하를 씁니다(6이면 게임 프레임이 빠졌음) |
 | `--out` | `bridge/recordings/bench/<시각>` | `results.json`(모든 주행), `REPORT.md` |
 
 Python에서는 `bench.run_bench(candidates, events, envs, conditions, seeds, workers)`가 `{"meta", "rows", "summary"}`를 돌려주고, `bench.report_md(result)`가 보고서를 만듭니다.
@@ -158,9 +161,11 @@ GT 콘 ─▶ ConeDetector.detect(참 자세) ─▶ 차 좌표계 검출 ─▶
 | `priv` | `no wheel signals`, `no wheel signals + slip est` |
 | `perc` | `perc perfect` / `low` / `mid` / `high` (static) |
 | `perc_proto` | `perc mid/high` × `survey` / `online` |
-| `real` | `real low/mid/high`: 같은 수준의 위치추정 + 인지(online) + 바퀴 신호 없음 + 슬립각 추정. `real mid`에 그립 ×0.95, 지연 +1 프레임을 더한 것 |
+| `real` | `real low/mid/high`: 같은 수준의 위치추정 + 인지(online) + 바퀴 신호 없음 + 슬립각 추정. `real mid`에 그립 ×0.95, 지연 +1 프레임을 더한 것, vy 측정이 없는 것(`real mid + no vy`) |
+| `latency` | `latency 1f` … `latency 8f`: 센서 지연만, 60 Hz 프레임 수가 정확하게. `latency 3/5/8f + no wheel signals + slip est` |
 
-- suite: `smoke`(4개), `standard`(24개), `noise`(위치추정만 10개), `perception`(인지만 9개), `full`(전부 36개).
+- suite: `smoke`(4개), `standard`(24개), `noise`(위치추정만 10개), `perception`(인지만 9개), `latency`(9개), `estimator`(추정기 비교용 27개), `full`(전부 48개).
+- 지연만 있는 조건은 확률 요소가 없어 seed와 상관없이 한 번만 달립니다.
 - **seed:** 확률 조건만 `--seeds`번 달립니다. seed는 조건·종목·번호로 정하고 후보와는 무관합니다. 모든 후보가 같은 노이즈를 받습니다(common random numbers). 비교의 분산이 줄어듭니다.
 - **점수:** 각 종목 자체의 비용(시간 + 콘 페널티, DNF는 1000 + 1000 × 못 간 비율)입니다. 추정 맵에서 코스를 못 만들면 2000입니다.
 - **집계:** 조건별(seed 평균, 최악, DNF, 콘 수), 묶음별, 전체(평균, 최악, DNF 비율, CVaR20 = 가장 나쁜 20 % 주행의 평균, 완주만의 평균). 지도 오차(Skidpad 중심·경로 반경, Accel heading·결승선 횡오차)와 위치추정 오차도 함께 남깁니다.
@@ -221,6 +226,8 @@ GT 콘 ─▶ ConeDetector.detect(참 자세) ─▶ 차 좌표계 검출 ─▶
 | 0.06 | 4 | 22.920 c11 | 22.118 c10 | DNF 4/4 |
 | 0.07, 0.08 | 5 | DNF 4/4 | 24.523 c25 | DNF 4/4 |
 
+추정기(`est=st`)를 붙이면 이 절벽이 없어집니다. 24프레임(400 ms)까지 세 후보 모두 DNF가 없습니다. `real mid`의 DNF도 0이 됩니다(07 문서 4절).
+
 같은 위치추정에서 지연만 0으로 하면: `loc high` → `path_n2` 22.461 c7.2, `trim_cl1` 1/4 DNF, `trim_rob1` 22.450 c15(DNF 없음). 위치 바이어스 0.5 m(τ 10 s)만 넣으면 DNF 없이 콘 16–20개(+2–2.5초)입니다.
 
 ### 5.2 Acceleration (ACL Proving Ground `all`, 75 m)
@@ -241,7 +248,7 @@ GT 콘 ─▶ ConeDetector.detect(참 자세) ─▶ 차 좌표계 검출 ─▶
 ### 5.3 무엇이 먼저 무너지나
 
 1. **trim 주행기는 슬립각 없이 달리지 못합니다.** `no wheel signals`에서 `trim_cl1`, `trim_rob1` 모두 차선 이탈(DNF)입니다. 앞 슬립각이 늘 0이라 `alpha_cap`을 넘지 못하고, 속도를 낮추지도, 조향 추가를 막지도 못해 바깥으로 밀려납니다. 단일 트랙 슬립각 추정(`slip est`)을 넣으면 nominal과 같습니다(20.109 vs 20.111). `path`는 바퀴 신호를 쓰지 않아 영향이 없습니다. 실제 차에서는 vy 측정(INS)과 이 추정이 trim의 전제 조건입니다.
-2. **위치추정에서는 지연이 가장 먼저 무너뜨립니다.** 모델 자체의 조향 지연 2프레임에 지연이 3프레임(0.05 s)까지는 거의 영향이 없고, 4프레임(0.067 s)부터 콘을 10개 넘게 치거나 DNF입니다. `loc high`의 DNF는 거의 전부 지연(0.08 s) 때문입니다. 지금 주행기는 지연 보상(추정 상태를 지연만큼 앞으로 예측)이 없습니다.
+2. **위치추정에서는 지연이 가장 먼저 무너뜨립니다.** 모델 자체의 조향 지연 2프레임에 지연이 3프레임(0.05 s)까지는 거의 영향이 없고, 4프레임(0.067 s)부터 콘을 10개 넘게 치거나 DNF입니다. `loc high`의 DNF는 거의 전부 지연(0.08 s) 때문입니다. 이 표의 주행기는 지연 보상이 없습니다. 지연 보상 추정기를 붙인 결과는 07 문서에 있습니다(DNF 비율 27–41 % → 1–2 %).
 3. **위치 바이어스는 DNF가 아니라 콘을 만듭니다.** 0.25 m에서 주행당 6–14개, 0.5 m에서 16–20개입니다. yaw 바이어스(1.5°), 속도 배율(2 %), yaw rate 바이어스, 끊김(2 %)은 거의 영향이 없습니다.
 4. **Skidpad 인지 오차는 생각보다 덜 해롭습니다.** `perc high` static(중심 오차 0.35 m)에서도 DNF는 없고 콘이 2–3개 늘었습니다. 중심 오차 0.07 m 이하(`perfect`–`mid`)는 콘을 늘리지 않습니다. 맵 오차가 차선을 좁게 보이게 해 경로가 바깥으로 가는 방향이라 안쪽 콘에서는 멀어집니다. `survey`나 `online`은 `high`의 콘을 거의 없앱니다.
 5. **Acceleration은 인지의 heading 오차가 지배합니다.** 출발 자세에서 20 m·90°만 보이면 75 m 끝에서 0.6 m 어긋나 콘 2개(+4초)입니다. 주행 중 다시 맞추면(`online`) 사라집니다. 발진 튜닝(`launch_n1`)은 이 모델에서 기본값과 차이가 없습니다(4.323 vs 4.322초).
@@ -259,4 +266,4 @@ GT 콘 ─▶ ConeDetector.detect(참 자세) ─▶ 차 좌표계 검출 ─▶
 - 닫힌 트랙(circuit)은 추정 맵을 지원하지 않습니다. 위치추정 노이즈와 모델 섭동만 적용됩니다.
 - 출발 자세는 GT입니다. 맵은 1초 정지 관찰(static)로 시작합니다.
 - 베이스라인은 DynEnv에서만 돌렸습니다. `kinematic` 환경은 지원하고 테스트하지만 베이스라인에는 넣지 않았습니다. 게임에서는 아직 돌리지 않았습니다.
-- 주행기에 지연 보상이 없습니다. 5.3절의 지연 절벽은 주행기 쪽에서 먼저 손볼 곳입니다.
+- 5장의 결과는 추정기 없이 달린 것입니다. 지연 보상 추정기(`estimator.py`)로 지연 절벽은 없어졌습니다(07 문서). 위치 바이어스가 만드는 콘은 추정기로도 남습니다.

@@ -43,6 +43,8 @@ AC 설치 폴더는 Steam 라이브러리에서 자동으로 찾고, 못 찾으�
 | [docs/01_architecture_and_sensors.md](docs/01_architecture_and_sensors.md) | 아키텍처, 좌표계, ROS 2 토픽 계약, 센서 배치 수정 가이드 |
 | [docs/02_unattended_experiments.md](docs/02_unattended_experiments.md) | 무인 야간 실험: 실행 방법, PC 점검, 실험 영역, 계획 형식, 게임 내 미검증 항목 |
 | [docs/03_lap_time_tuning.md](docs/03_lap_time_tuning.md) | 자동 랩타임 튜닝: 실행, 에피소드·비용, 트랙 해석(방향·코리도·슬라럼), 파라미터, 한계 |
+| [docs/04_benchmark_and_noise.md](docs/04_benchmark_and_noise.md) | 공통 벤치마크와 GT 노이즈: 위치추정·콘 인지 노이즈, 조건·점수, 베이스라인 결과 |
+| [docs/07_state_estimation.md](docs/07_state_estimation.md) | 상태 추정과 지연 보상: 예측 모델, 예측 오차, 추정기 유무 벤치마크, 노이즈 강건 튜닝 |
 | [docs/05_vehicles_and_tracks.md](docs/05_vehicles_and_tracks.md) | 설치된 FSK 차량 10종 제원 및 트랙 요약 |
 | [docs/06_vehicle_plant_parameters.md](docs/06_vehicle_plant_parameters.md) | MPC·제어용 차량 플랜트 파라미터 상세(질량·관성모멘트·조향·기어비·타이어·브레이크·공력) |
 | [research/README.md](research/README.md) | 플랜트 파라미터 추출 도구([extract_plant_params.py](research/extract_plant_params.py)), 전체 플랜트 JSON([plant_summary.json](research/vehicles/plant_summary.json)), 데이터 정책 |
