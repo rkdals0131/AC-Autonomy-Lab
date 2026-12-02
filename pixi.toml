@@ -39,6 +39,9 @@ test-python = { cmd = "python -m unittest discover -s tests/python -v" }
 test = { cmd = "colcon test --merge-install --executor sequential --packages-select ac_relay ac_autonomy ac_experiments && colcon test-result --verbose", cwd = "ros2", depends-on = ["build", "test-portable", "test-python"] }
 # Unattended experiments (docs/02_unattended_experiments.md)
 night = { cmd = "python apps/supervisor/supervisor.py" }
+# Automatic lap-time tuning (docs/03_lap_time_tuning.md): in the game (relay running) / offline stand-in
+tune = { cmd = "python apps/laplab/tune.py" }
+tune-dry = { cmd = "python apps/laplab/tune.py --env kinematic" }
 night-mock = { cmd = "python apps/supervisor/supervisor.py --mock --plan ros2/src/ac_experiments/test/e2e_tiny_plan.json" }
 exp-pause = { cmd = "ros2 service call /ac/experiment/pause std_srvs/srv/Trigger" }
 exp-resume = { cmd = "ros2 service call /ac/experiment/resume std_srvs/srv/Trigger" }

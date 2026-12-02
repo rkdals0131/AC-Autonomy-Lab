@@ -1,0 +1,210 @@
+"""Parametric centerline driver: speed profile from grip/accel limits + pure pursuit with cross-track damping.
+
+The tunable parameters are listed in PARAM_SPACE; the optimizer works in a normalized [0, 1] box.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from track import Track, wrap_pi
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    name: str
+    lo: float
+    hi: float
+    default: float
+    log: bool = False
+    doc: str = ""
+
+    def to_unit(self, v: float) -> float:
+        v = min(max(v, self.lo), self.hi)
+        if self.log:
+            return (math.log(v) - math.log(self.lo)) / (math.log(self.hi) - math.log(self.lo))
+        return (v - self.lo) / (self.hi - self.lo)
+
+    def from_unit(self, u: float) -> float:
+        u = min(max(u, 0.0), 1.0)
+        if self.log:
+            return math.exp(math.log(self.lo) + u * (math.log(self.hi) - math.log(self.lo)))
+        return self.lo + u * (self.hi - self.lo)
+
+
+PARAM_SPACE: list[ParamSpec] = [
+    ParamSpec("line", 0.0, 1.0, 0.0, doc="driving line: 0 = centred in the free corridor, 1 = minimum curvature"),
+    ParamSpec("a_lat", 4.0, 22.0, 8.0, doc="speed profile: lateral acceleration limit (m/s^2)"),
+    ParamSpec("a_acc", 2.0, 14.0, 5.0, doc="speed profile: acceleration limit (m/s^2)"),
+    ParamSpec("a_brake", 3.0, 20.0, 8.0, doc="speed profile: braking limit (m/s^2)"),
+    ParamSpec("v_max", 8.0, 35.0, 18.0, doc="speed profile: top speed cap (m/s)"),
+    ParamSpec("t_preview", 0.0, 1.0, 0.3, doc="speed target taken this far ahead in time (s)"),
+    ParamSpec("la_min", 1.5, 6.0, 2.5, doc="pure pursuit: minimum lookahead (m)"),
+    ParamSpec("la_gain", 0.05, 0.6, 0.22, doc="pure pursuit: lookahead per speed (s)"),
+    ParamSpec("k_cte", 0.0, 3.0, 1.0, doc="cross-track damping gain"),
+    ParamSpec("kp_speed", 0.1, 1.5, 0.4, log=True, doc="speed PI proportional gain (1/(m/s))"),
+]
+PARAM_BY_NAME = {p.name: p for p in PARAM_SPACE}
+
+
+def default_params() -> dict[str, float]:
+    return {p.name: p.default for p in PARAM_SPACE}
+
+
+@dataclass
+class VehicleInfo:
+    wheelbase_m: float = 1.55
+    max_wheel_steer_rad: float = math.radians(22.34)
+    gear_count: int = 1
+    auto_shift: bool = False
+    shift_up_rpm: float = 11500.0
+    shift_down_rpm: float = 6000.0
+    # footprint around base_link (rear-axle ground point) for cone-hit checks
+    front_m: float = 2.1
+    rear_m: float = 0.45
+    half_width_m: float = 0.70
+
+    @staticmethod
+    def from_config(v: dict) -> "VehicleInfo":
+        vi = VehicleInfo()
+        vi.wheelbase_m = float(v.get("wheelbase_m", vi.wheelbase_m))
+        if "max_wheel_steer_deg" in v:
+            vi.max_wheel_steer_rad = math.radians(float(v["max_wheel_steer_deg"]))
+        vi.gear_count = int(v.get("gear_count", vi.gear_count))
+        vi.auto_shift = bool(v.get("auto_shift", vi.auto_shift))
+        vi.shift_up_rpm = float(v.get("shift_up_rpm", vi.shift_up_rpm))
+        vi.shift_down_rpm = float(v.get("shift_down_rpm", vi.shift_down_rpm))
+        vi.front_m = vi.wheelbase_m + 0.55
+        return vi
+
+
+@dataclass
+class Obs:
+    t: float            # sim seconds (AC paused-sim clock in the game)
+    x: float
+    y: float
+    yaw: float
+    vx: float
+    vy: float = 0.0
+    yaw_rate: float = 0.0
+    gear: int = 1
+    rpm: float = 0.0
+
+    @property
+    def speed(self) -> float:
+        return math.hypot(self.vx, self.vy)
+
+
+@dataclass
+class Command:
+    steer: float = 0.0     # [-1, 1], + left
+    throttle: float = 0.0
+    brake: float = 0.0
+    gear: int = -2         # -2 keep, 0 neutral, 1..N
+
+
+@dataclass
+class DriverState:
+    hint: int | None = None
+    integ: float = 0.0
+    last_t: float | None = None
+    proj: object = None
+    v_target: float = 0.0
+
+
+def speed_profile(track: Track, a_lat: float, a_acc: float, a_brake: float, v_max: float,
+                  v_min: float = 3.0) -> np.ndarray:
+    """Closed-loop speed profile: grip limit sqrt(a_lat/|k|), then braking (backward) and acceleration (forward) passes."""
+    k = np.abs(track.curvature)
+    v = np.minimum(v_max, np.sqrt(a_lat / np.maximum(k, 1e-6)))
+    v = np.maximum(v, v_min)
+    n, ds = track.n, track.seg_len
+    for _ in range(2):  # twice around so the wrap-around is consistent
+        for i in range(n - 1, -1, -1):
+            j = (i + 1) % n
+            v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2.0 * a_brake * ds[i]))
+    for _ in range(2):
+        for i in range(n):
+            j = (i - 1) % n
+            v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2.0 * a_acc * ds[j]))
+    return v
+
+
+class PathDriver:
+    """Follows a reference path (line.path_track) at the profile speed: pure pursuit + cross-track damping and a
+    speed PI, the same structure as bridge/core/path_follower.hpp."""
+
+    LOOKAHEAD_MAX_M = 14.0
+    KI_SPEED = 0.06
+    CTE_BLEND = 0.55
+
+    def __init__(self, track: Track, vehicle: VehicleInfo, params: dict[str, float] | None = None):
+        self.track = track
+        self.vehicle = vehicle
+        self.params = {**default_params(), **(params or {})}
+        p = self.params
+        self.profile = speed_profile(track, p["a_lat"], p["a_acc"], p["a_brake"], p["v_max"])
+        self.state = DriverState()
+        self.stop_mode = False
+
+    def reset(self) -> None:
+        self.state = DriverState()
+        self.stop_mode = False
+
+    def predicted_lap_time(self) -> float:
+        v = np.maximum(self.profile, 0.5)
+        return float((self.track.seg_len / v).sum())
+
+    def act(self, o: Obs) -> Command:
+        p, st, trk, veh = self.params, self.state, self.track, self.vehicle
+        pr = trk.project(o.x, o.y, st.hint)
+        st.hint, st.proj = pr.index, pr
+        v = max(o.vx, 0.0)
+
+        # steering: pure pursuit from the rear axle + cross-track damping
+        ld = min(max(p["la_min"] + p["la_gain"] * v, p["la_min"]), self.LOOKAHEAD_MAX_M)
+        tx, ty = trk.point_at(pr.s + ld)
+        alpha = wrap_pi(math.atan2(ty - o.y, tx - o.x) - o.yaw)
+        dist = max(0.5, math.hypot(tx - o.x, ty - o.y))
+        delta = math.atan2(2.0 * veh.wheelbase_m * math.sin(alpha), dist)
+        delta += self.CTE_BLEND * math.atan2(-p["k_cte"] * pr.d, v + 1.5)
+        steer = max(-1.0, min(1.0, delta / veh.max_wheel_steer_rad))
+
+        # speed: profile value a little ahead (actuator/latency preview), PI to throttle/brake
+        v_t = 0.0 if self.stop_mode else trk.interp(self.profile, pr.s + v * p["t_preview"])
+        st.v_target = v_t
+        dt = 0.0 if st.last_t is None else o.t - st.last_t
+        st.last_t = o.t
+        err = v_t - v
+        if 0.0 < dt < 0.2:
+            st.integ = min(max(st.integ + err * dt, -4.0), 4.0)
+        u = p["kp_speed"] * err + self.KI_SPEED * st.integ
+        if self.stop_mode:
+            u = min(u, -0.6)
+        throttle, brake = (min(u, 1.0), 0.0) if u >= 0.0 else (0.0, min(-u, 1.0))
+
+        gear = -2
+        want_motion = v_t > 0.2
+        if veh.auto_shift and veh.gear_count > 1:
+            if o.gear <= 0 and want_motion:
+                gear = 1
+            elif 1 <= o.gear < veh.gear_count and o.rpm >= veh.shift_up_rpm:
+                gear = o.gear + 1
+            elif o.gear > 1 and 100.0 < o.rpm <= veh.shift_down_rpm:
+                gear = o.gear - 1
+        elif o.gear <= 0 and want_motion:
+            gear = 1
+        return Command(steer=steer, throttle=throttle, brake=brake, gear=gear)
+
+
+def params_from_unit(u: np.ndarray, names: list[str], base: dict[str, float] | None = None) -> dict[str, float]:
+    out = dict(base or default_params())
+    for ui, n in zip(u, names):
+        out[n] = PARAM_BY_NAME[n].from_unit(float(ui))
+    return out
+
+
+def unit_from_params(params: dict[str, float], names: list[str]) -> np.ndarray:
+    return np.array([PARAM_BY_NAME[n].to_unit(params[n]) for n in names], dtype=float)

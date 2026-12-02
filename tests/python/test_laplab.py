@@ -1,0 +1,172 @@
+"""apps/laplab: track geometry, lap timing/penalties, line planning, CMA-ES and the offline tuning loop."""
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "apps" / "laplab"))
+
+from cmaes import CMAES  # noqa: E402
+from driver import Obs, PathDriver, VehicleInfo, default_params  # noqa: E402
+from envs import KinematicEnv  # noqa: E402
+from episode import EpisodeConfig, run_lap_episode  # noqa: E402
+from line import box_qp, path_track, plan_lines  # noqa: E402
+from timing import LapTimer, TimingConfig, episode_cost  # noqa: E402
+from track import Track, oval_track  # noqa: E402
+import tune  # noqa: E402
+
+ENDURANCE = REPO / "tracks" / "FSK-2026-Endurance.json"
+
+
+class TrackTests(unittest.TestCase):
+    def test_oval_geometry(self):
+        t = oval_track()
+        self.assertAlmostEqual(t.length, 2 * 60 + 2 * math.pi * 15, delta=1.5)
+        self.assertGreater(t.signed_area(), 0)  # counter-clockwise
+        pr = t.project(10.0, -15.4)
+        self.assertAlmostEqual(pr.s, 10.0, delta=0.6)
+        self.assertAlmostEqual(pr.d, -0.4, delta=0.05)
+        self.assertAlmostEqual(abs(t.curvature[30 + 23]), 1 / 15, delta=0.01)  # middle of the first arc
+
+    def test_reverse_keeps_start_and_swaps_sides(self):
+        j = {"centerline": {"closed": True, "points": [
+            {"x": 10 * math.cos(a), "y": 10 * math.sin(a), "widthL": 3.0, "widthR": 2.0}
+            for a in np.linspace(0, 2 * math.pi, 64, endpoint=False)]},
+            "projection": {"lat0": 0, "lng0": 0, "mlat": 1, "mlng": 1},
+            "cones": [{"lat": 0.0, "lng": 13.0, "side": "left"}],
+            "meta": {"start": {"lat": 0.0, "lng": 10.0, "reverse": True}}}
+        t = Track.from_json_dict(j)
+        self.assertAlmostEqual(t.xy[0, 0], 10.0)
+        self.assertLess(t.signed_area(), 0)  # driven clockwise
+        self.assertEqual(t.cone_sides, ["right"])
+        self.assertAlmostEqual(t.width_l[0], 2.0)
+        self.assertAlmostEqual(t.width_r[0], 3.0)
+
+    @unittest.skipUnless(ENDURANCE.exists(), "track data not installed")
+    def test_endurance_lines(self):
+        t = Track.load("FSK-2026-Endurance")
+        self.assertAlmostEqual(t.length, 870.1, delta=2.0)
+        self.assertLess(t.signed_area(), 0)  # meta: run clockwise
+        L = plan_lines(t, half_width_m=0.7)
+        self.assertEqual(L.warnings, [])
+        self.assertGreaterEqual(len(L.obstacles), 8)
+        for o in L.obstacles[1:]:
+            prev = L.obstacles[L.obstacles.index(o) - 1]
+            if o.group == prev.group:
+                self.assertEqual(o.side, -prev.side)
+        for n in (L.n_center, L.n_mincurv):
+            self.assertLessEqual(float((L.lo - n).max()), 1e-6)
+            self.assertLessEqual(float((n - L.hi).max()), 1e-6)
+
+
+class TimingTests(unittest.TestCase):
+    def setUp(self):
+        self.t = oval_track()
+        self.veh = VehicleInfo()
+
+    def _drive(self, timer, xs, y, t0=0.0, dt=0.1, yaw=0.0):
+        hint = None
+        for k, x in enumerate(xs):
+            pr = self.t.project(x, y, hint)
+            hint = pr.index
+            timer.update(Obs(t=t0 + k * dt, x=x, y=y, yaw=yaw, vx=5.0), pr)
+
+    def test_line_crossing_is_interpolated(self):
+        timer = LapTimer(self.t, self.veh, TimingConfig(laps=1))
+        self._drive(timer, [-1.25, -0.75, -0.25, 0.25, 0.75], -15.0)
+        self.assertEqual(len(timer.crossings), 1)
+        self.assertAlmostEqual(timer.crossings[0], 0.25, delta=0.02)  # x = 0 between t = 0.2 and 0.3
+
+    def test_cone_hit_counted_once(self):
+        trk = Track(self.t.xy, self.t.width_l, self.t.width_r, np.array([[3.0, -14.5]]), cone_sides=["center"])
+        timer = LapTimer(trk, self.veh, TimingConfig(laps=1))
+        self._drive(timer, np.arange(-1.0, 8.0, 0.2), -15.0, dt=0.05)
+        self.assertEqual(timer.res.cones_hit, [0])
+
+    def test_off_course_counted_per_excursion(self):
+        timer = LapTimer(self.t, self.veh, TimingConfig(laps=1))
+        self._drive(timer, [-0.5, 0.5, 1.0, 1.5, 2.0, 2.5], -15.0)
+        self._drive(timer, [3.0, 3.5, 4.0], -15.0 - 3.4, t0=1.0)  # whole car beyond the 2.5 m edge
+        self._drive(timer, [4.5, 5.0], -15.0, t0=2.0)
+        self._drive(timer, [5.5, 6.0], -15.0 - 3.4, t0=3.0)
+        self.assertEqual(timer.res.off_course, 2)
+
+    def test_dnf_cost_ranks_below_finish(self):
+        from timing import LapResult
+        fin = LapResult(status="ok", lap_times=[200.0], lap_penalties=[40.0])
+        dnf_far = LapResult(status="dnf", progress_m=200.0)
+        dnf_near = LapResult(status="dnf", progress_m=20.0)
+        c = [episode_cost(r, 214.0, 1) for r in (fin, dnf_far, dnf_near)]
+        self.assertLess(c[0], c[1])
+        self.assertLess(c[1], c[2])
+
+
+class OptimizerTests(unittest.TestCase):
+    def test_box_qp_matches_unconstrained_and_clips(self):
+        rng = np.random.default_rng(0)
+        A = rng.standard_normal((8, 8))
+        H = A @ A.T + 8 * np.eye(8)
+        f = rng.standard_normal(8)
+        free = box_qp(H, f, -np.full(8, 1e3), np.full(8, 1e3), np.zeros(8))
+        np.testing.assert_allclose(free, np.linalg.solve(H, f), atol=1e-8)
+        x = box_qp(H, f * 50, -np.full(8, 0.1), np.full(8, 0.1), np.zeros(8))
+        self.assertTrue(np.all(np.abs(x) <= 0.1 + 1e-12))
+        g = H @ x - f * 50  # KKT: at a bound the gradient points outwards, inside it vanishes
+        for xi, gi in zip(x, g):
+            if abs(xi) < 0.1 - 1e-9:
+                self.assertAlmostEqual(gi, 0.0, places=6)
+            else:
+                self.assertLessEqual(np.sign(xi) * gi, 1e-9)  # upper bound: g <= 0, lower: g >= 0
+
+    def test_cmaes_sphere_and_resume(self):
+        target = np.array([0.2, 0.7, 0.4, 0.9])
+        es = CMAES(np.full(4, 0.5), 0.3, seed=3)
+        for _ in range(60):
+            xs = es.ask()
+            es.tell(xs, [float(((x - target) ** 2).sum()) for x in xs])
+        self.assertLess(float(np.abs(es.mean - target).max()), 0.02)
+        es2 = CMAES.from_dict(json.loads(json.dumps(es.to_dict())))
+        np.testing.assert_allclose(np.array(es.ask()), np.array(es2.ask()))
+
+
+class EpisodeTests(unittest.TestCase):
+    def test_default_driver_finishes_the_oval(self):
+        trk = oval_track()
+        env = KinematicEnv()
+        L = plan_lines(trk, env.vehicle.half_width_m)
+        drv = PathDriver(path_track(trk, L.n_center), env.vehicle, default_params())
+        timing_track = trk.with_widths(L.cone_left, -L.cone_right)
+        res = run_lap_episode(env, timing_track, drv, TimingConfig(laps=2), EpisodeConfig(traj_hz=0))
+        self.assertEqual(res["status"], "ok", res)
+        self.assertEqual(len(res["lap_times"]), 2)
+        self.assertEqual(res["cones_hit"], [])
+        self.assertTrue(10.0 < res["lap_times"][1] < 30.0, res["lap_times"])
+        self.assertLess(res["lap_times"][1], res["lap_times"][0] + 0.5)  # flying lap not slower than the first
+
+    def test_tuning_loop_improves_and_resumes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["--env", "kinematic", "--track", "oval", "--output-root", tmp, "--session", "s",
+                    "--popsize", "6", "--no-traj"]
+            self.assertEqual(tune.main(args + ["--generations", "3"]), 0)
+            root = Path(tmp) / "s"
+            trials = [json.loads(line) for line in (root / "trials.jsonl").read_text().splitlines()]
+            base = next(t for t in trials if t["kind"] == "baseline")
+            best = json.loads((root / "best.json").read_text())
+            self.assertLess(best["cost"], base["cost"])
+            self.assertEqual(json.loads((root / "cma_state.json").read_text())["gen"], 3)
+            self.assertTrue((root / "REPORT.md").exists())
+            self.assertEqual(tune.main(args + ["--generations", "1"]), 0)  # resume: one more generation
+            self.assertEqual(json.loads((root / "cma_state.json").read_text())["gen"], 4)
+            n = len((root / "trials.jsonl").read_text().splitlines())
+            self.assertEqual(n, 1 + 4 * 6)  # one baseline, no repeated candidates
+
+
+if __name__ == "__main__":
+    unittest.main()

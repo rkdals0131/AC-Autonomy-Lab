@@ -39,8 +39,10 @@ AC 설치 폴더는 Steam 라이브러리에서 자동으로 찾고, 못 찾으�
 | [tracks/](tracks/) | FSK 2026 코스 데이터(RTK 측량 콘 GT·중심선) 자리. 저장소에는 없고 트랙 설치 때 복사됩니다 ([tracks/README.md](tracks/README.md)) |
 | [ros2/src/ac_experiments/](ros2/src/ac_experiments/) & [experiments/plans/](experiments/plans/) | 무인 System ID 실험 러너(`experiment_runner`: 리셋 폴백·기동 라이브러리·안전 감시·`runs.jsonl`)와 실험 계획 |
 | [apps/supervisor/](apps/supervisor/) | 야간 수퍼바이저(`pixi run night` / `night-mock`): 프로세스 감시·재시작, 게임 생존 감시, MCAP 분할 녹화, 아침 보고서 |
+| [apps/laplab/](apps/laplab/) | 자동 랩타임 튜닝(`pixi run tune` / `tune-dry`): 콘 기반 주행선(슬라럼 회피·최소 곡률), 주행기, 랩 계측·페널티, CMA-ES, reset/step 환경 |
 | [docs/01_architecture_and_sensors.md](docs/01_architecture_and_sensors.md) | 아키텍처, 좌표계, ROS 2 토픽 계약, 센서 배치 수정 가이드 |
 | [docs/02_unattended_experiments.md](docs/02_unattended_experiments.md) | 무인 야간 실험: 실행 방법, PC 점검, 실험 영역, 계획 형식, 게임 내 미검증 항목 |
+| [docs/03_lap_time_tuning.md](docs/03_lap_time_tuning.md) | 자동 랩타임 튜닝: 실행, 에피소드·비용, 트랙 해석(방향·코리도·슬라럼), 파라미터, 한계 |
 | [docs/05_vehicles_and_tracks.md](docs/05_vehicles_and_tracks.md) | 설치된 FSK 차량 10종 제원 및 트랙 요약 |
 | [docs/06_vehicle_plant_parameters.md](docs/06_vehicle_plant_parameters.md) | MPC·제어용 차량 플랜트 파라미터 상세(질량·관성모멘트·조향·기어비·타이어·브레이크·공력) |
 | [research/README.md](research/README.md) | 플랜트 파라미터 추출 도구([extract_plant_params.py](research/extract_plant_params.py)), 전체 플랜트 JSON([plant_summary.json](research/vehicles/plant_summary.json)), 데이터 정책 |
