@@ -1095,6 +1095,7 @@ def main(argv=None) -> int:
                     help="hold out the last fraction of each episode kind in every other file")
     ap.add_argument("--closed-loop", default="", help="comma-separated laptune sessions to replay in DynEnv")
     ap.add_argument("--closed-loop-max", type=int, default=0, help="at most this many trials per session")
+    ap.add_argument("--workers", type=int, default=0, help="closed loop: worker processes (0: CPU count - 2, max 12)")
     ap.add_argument("--validate-only", default="", help="skip fitting; validate this model JSON")
     ap.add_argument("--car-id", default="", help="car id stored in the model meta")
     ap.add_argument("--wheelbase", type=float, default=1.55, help="car geometry (m), not fitted")
@@ -1185,7 +1186,7 @@ def main(argv=None) -> int:
     log(f"steady state a_max game {val['steady_state']['a_max_game_p99']} model {val['steady_state']['a_max_model']}")
     if args.closed_loop:
         sessions = [s.strip() for s in args.closed_loop.split(",") if s.strip()]
-        cl = closed_loop(params, sessions, args.closed_loop_max, log)
+        cl = closed_loop(params, sessions, args.closed_loop_max, log, workers=args.workers)
         val["closed_loop"] = {k: ({kk: vv for kk, vv in v_.items() if kk != "trials"} if isinstance(v_, dict) else v_)
                               for k, v_ in cl.items()}
         trials_path = out_path.with_name(out_path.stem + "_closed_loop.json")
