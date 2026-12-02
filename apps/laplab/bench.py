@@ -25,7 +25,8 @@ Conditions (`CONDITIONS`, one dict; `SUITES` lists them): model perturbation (ro
   candidates (common random numbers: the same noise for everyone).
 Estimator (estimator.py): a candidate may put a state estimator between the observation and its driver
   (`est=st+filt`, see estimator.estimator_config). It uses the NOMINAL model JSON of the environment (it does not
-  know the perturbation) and the measurement stamps (as a ROS stack would use header stamps).
+  know the perturbation) and the measurement stamps (as a ROS stack would use header stamps). Conditions with
+  slip_est then get the estimator's slip angles (from the predicted state) instead of noise.py's.
 Output: results.json (every run) and REPORT.md (per condition and aggregate: mean, worst, DNF rate, CVaR 20 %).
 """
 from __future__ import annotations
@@ -340,7 +341,10 @@ def run_job(job: dict) -> dict:
     noisy = ((not lcfg.is_zero) or (not cond.get("privileged", True)) or mapping is not None
              or not cond.get("vy", True))
     if noisy:
-        env = NoisyEnv(env, lcfg, privileged=cond.get("privileged", True), slip_est=cond.get("slip_est", False),
+        # with an estimator, the estimator makes the slip-angle estimate (from its predicted state) instead of
+        # noise.py's single-track estimate at the measurement time
+        slip_est = cond.get("slip_est", False) and (ecfg is None or ecfg.slip == "off")
+        env = NoisyEnv(env, lcfg, privileged=cond.get("privileged", True), slip_est=slip_est,
                        seed=r_env, perception=mapping, loc_process=proc, vy=cond.get("vy", True))
     res = run_episode(env, drv, gt.make_timer(gt_path), start, EpisodeConfig(traj_hz=0.0))
     laps = res.get("laps4") or res.get("lap_times") or []
@@ -364,7 +368,7 @@ def run_job(job: dict) -> dict:
 
 # ----------------------------------------------------------------------------------------------- harness
 def make_jobs(candidates: list[Candidate], events: list[dict], envs: list[dict], conditions: dict[str, dict],
-              seeds: int) -> list[dict]:
+              seeds: int, seed0: int = 0) -> list[dict]:
     jobs = []
     for ev in events:
         for envd in envs:
@@ -374,19 +378,20 @@ def make_jobs(candidates: list[Candidate], events: list[dict], envs: list[dict],
                 for cname, cond in conditions.items():
                     if cond.get("perc") and ev["kind"] not in ("skidpad", "accel"):
                         continue
-                    for s in range(seeds if is_stochastic(cond) else 1):
+                    for s in range(seed0, seed0 + (seeds if is_stochastic(cond) else 1)):
                         jobs.append({"candidate": asdict(cand), "event": ev, "env": envd, "cond_name": cname,
                                      "cond": cond, "seed": s})
     return jobs
 
 
 def run_bench(candidates: list[Candidate], events: list[dict], envs: list[dict], conditions: dict[str, dict],
-              seeds: int = 5, workers: int = 4, verbose: bool = True) -> dict:
-    """Python API: runs everything, returns {"meta", "rows", "summary"}."""
+              seeds: int = 5, workers: int = 4, verbose: bool = True, seed0: int = 0) -> dict:
+    """Python API: runs everything, returns {"meta", "rows", "summary"}. seed0: first seed number (e.g. to check
+    a candidate tuned on seeds 0..k-1 on noise it has not seen)."""
     candidates = [c if isinstance(c, Candidate) else Candidate.from_spec(c) for c in candidates]
     events = [parse_event(e) if isinstance(e, str) else e for e in events]
     envs = [parse_env(e) if isinstance(e, str) else e for e in envs]
-    jobs = make_jobs(candidates, events, envs, conditions, seeds)
+    jobs = make_jobs(candidates, events, envs, conditions, seeds, seed0)
     workers = max(1, min(int(workers), MAX_WORKERS))
     t0 = time.time()
     rows: list[dict] = []
@@ -408,10 +413,51 @@ def run_bench(candidates: list[Candidate], events: list[dict], envs: list[dict],
     key = {(j["candidate"]["name"], j["event"]["name"], j["env"]["name"], j["cond_name"], j["seed"]): order[id(j)]
            for j in jobs}
     rows.sort(key=lambda r: key.get((r["candidate"], r["event"], r["env"], r["condition"], r["seed"]), 0))
-    meta = {"created": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "seeds": seeds,
+    meta = {"created": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "seeds": seeds, "seed0": seed0,
             "wall_s": round(time.time() - t0, 1), "candidates": [asdict(c) for c in candidates], "events": events,
             "envs": envs, "conditions": conditions}
     return {"meta": meta, "rows": rows, "summary": summarize(rows, list(conditions))}
+
+
+# ----------------------------------------------------------------------------------------------- scenario cost
+# Scenario sets for noise-robust tuning (tune.py --env dyn --robust --robust-set <name or a,b,c>): model
+# perturbations mixed with sensing-noise conditions. The seeds are fixed per condition and event (common random
+# numbers), so every candidate of a tuning run sees the same noise.
+ROBUST_SETS: dict[str, list[str]] = {
+    "model": list(robust.TUNE_SET),
+    "mix": ["nominal", "grip x0.95", "front grip x0.95", "rear grip x0.95", "delay +1 frame", "loc mid",
+            "loc high", "loc high:pos", "real mid", "latency 5f"],
+    "noise": ["nominal", "loc mid", "loc high", "loc high:pos", "real mid", "real mid + grip x0.95", "latency 5f"],
+}
+
+
+def scenario_names(spec: str) -> list[str]:
+    names = ROBUST_SETS.get(spec) or [n.strip() for n in spec.split(",") if n.strip()]
+    bad = [n for n in names if n not in CONDITIONS]
+    if bad:
+        raise ValueError(f"unknown conditions {bad} (sets: {', '.join(ROBUST_SETS)})")
+    return names
+
+
+def scenario_jobs(cand: Candidate, event: dict, env: dict, names: list[str], seeds: int) -> list[dict]:
+    """The runs of one candidate over the named conditions (stochastic ones `seeds` times)."""
+    return make_jobs([cand], [event], [env], {n: CONDITIONS[n] for n in names}, seeds)
+
+
+def scenario_cost(rows: list[dict], objective: str = "mean") -> dict:
+    """Aggregate of one candidate's runs: cost (mean or cvar20 of the run costs), DNFs, cones, the nominal run."""
+    rows = [r for r in rows if r.get("status") != "n/a"]
+    costs = [r["cost"] for r in rows]
+    if objective == "mean":
+        cost = float(np.mean(costs))
+    elif objective.startswith("cvar"):
+        cost = cvar(costs, float(objective[4:] or 20) / 100.0)
+    else:
+        raise ValueError(f"objective must be mean or cvar<percent>: {objective}")
+    nom = next((r for r in rows if r["condition"] == "nominal"), rows[0])
+    return {"cost": round(cost, 4), "mean": round(float(np.mean(costs)), 4), "cvar20": round(cvar(costs), 4),
+            "dnf": sum(r["status"] != "ok" for r in rows), "cones": sum(r.get("cones", 0) for r in rows),
+            "runs": len(rows), "nominal": nom}
 
 
 def _progress(i: int, n: int, r: dict, t0: float) -> None:
@@ -575,6 +621,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--conditions", default="", help="JSON file with extra conditions {name: {...}} (added to "
                     "the suite)")
     ap.add_argument("--seeds", type=int, default=5)
+    ap.add_argument("--seed0", type=int, default=0, help="first seed (fresh noise for a candidate tuned on 0..k-1)")
     ap.add_argument("--workers", type=int, default=4, help=f"processes (at most {MAX_WORKERS})")
     ap.add_argument("--out", default="", help="output directory (default bridge/recordings/bench/<time>)")
     ap.add_argument("--title", default="")
@@ -609,7 +656,7 @@ def main(argv: list[str] | None = None) -> int:
     conditions = {n: allc[n] for n in names}
     events = [parse_event(e) for e in (args.event or ["skidpad:skidpad_std:ksae"])]
     envs = [parse_env(e) for e in (args.env or ["dyn"])]
-    result = run_bench(cands, events, envs, conditions, seeds=args.seeds, workers=args.workers)
+    result = run_bench(cands, events, envs, conditions, seeds=args.seeds, workers=args.workers, seed0=args.seed0)
     out = Path(args.out) if args.out else REPO / "bridge" / "recordings" / "bench" / dt.datetime.now().strftime(
         "%Y%m%d_%H%M%S")
     write_outputs(result, out, args.title or f"Benchmark: {args.suite if not args.only else 'custom'}")

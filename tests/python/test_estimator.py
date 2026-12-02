@@ -233,5 +233,51 @@ class ClosedLoopTests(unittest.TestCase):
         self.assertIs(d.trace, inner.trace)
 
 
+class RobustSetTests(unittest.TestCase):
+    def test_scenario_sets_and_cost(self):
+        self.assertEqual(bench.scenario_names("model"), bench.ROBUST_SETS["model"])
+        self.assertEqual(bench.scenario_names("nominal, loc mid"), ["nominal", "loc mid"])
+        for names in bench.ROBUST_SETS.values():
+            self.assertTrue(all(n in bench.CONDITIONS for n in names))
+        with self.assertRaises(ValueError):
+            bench.scenario_names("nominal,bogus")
+        rows = [{"condition": "nominal", "status": "ok", "cost": 20.0, "cones": 0},
+                {"condition": "loc mid", "status": "ok", "cost": 22.0, "cones": 2},
+                {"condition": "loc mid", "status": "dnf", "cost": 1500.0, "cones": 1},
+                {"condition": "x", "status": "n/a"}]
+        a = bench.scenario_cost(rows, "mean")
+        self.assertAlmostEqual(a["cost"], (20 + 22 + 1500) / 3, places=3)
+        self.assertEqual((a["dnf"], a["cones"], a["runs"]), (1, 3, 3))
+        self.assertEqual(bench.scenario_cost(rows, "cvar50")["cost"], (1500 + 22) / 2)
+        jobs = bench.scenario_jobs(bench.Candidate(name="c", driver="trim", estimator="st"),
+                                   bench.parse_event("skidpad:skidpad_std:ksae"), bench.parse_env("dyn"),
+                                   ["nominal", "loc mid", "latency 5f"], seeds=3)
+        self.assertEqual(len(jobs), 1 + 3 + 1)                  # latency alone is deterministic: one run
+
+    def test_tune_with_noise_scenarios(self):
+        import json
+        import tempfile
+
+        import tune
+        from dynenv import save_params
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "m.json"
+            save_params(dyn_defaults(), model)
+            rc = tune.main(["--env", "dyn", "--dyn-model", str(model), "--track", "skidpad_std", "--driver", "trim",
+                            "--scoring", "ksae", "--transitions", "clothoid", "--robust", "--robust-set",
+                            "nominal,latency 3f", "--estimator", "st", "--robust-workers", "2", "--generations", "1",
+                            "--popsize", "2", "--reeval-every", "0", "--output-root", tmp, "--session", "s"])
+            self.assertEqual(rc, 0)
+            meta = json.loads((Path(tmp) / "s" / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["robust"]["conditions"], ["nominal", "latency 3f"])
+            self.assertEqual(meta["estimator"], "st")
+            trials = [json.loads(x) for x in (Path(tmp) / "s" / "trials.jsonl").read_text(encoding="utf-8")
+                      .splitlines() if x.strip()]
+            self.assertEqual(len(trials), 3)
+            for t in trials:
+                self.assertEqual(set(t["robust"]["runs_detail"]), {"nominal#0", "latency 3f#0"})
+                self.assertAlmostEqual(t["cost"], t["robust"]["mean"], places=3)
+
+
 if __name__ == "__main__":
     unittest.main()

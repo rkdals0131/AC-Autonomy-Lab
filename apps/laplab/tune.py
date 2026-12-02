@@ -9,6 +9,11 @@
   pixi run tune -- --replay bridge/recordings/laptune/<session>/best.json --repeats 3
 
 Courses: closed tracks (timed lap(s) from a standing start) and the FS skidpad (mean of the two timed laps).
+Noise-robust tuning in the fitted model (--env dyn --robust --robust-set mix): the cost of a candidate is the mean
+(or CVaR) over bench.py conditions that mix model perturbations with sensing noise, the seeds fixed per condition
+so that every candidate sees the same noise; --estimator st puts estimator.py between the observation and the
+driver (in every mode).
+
 Output: bridge/recordings/laptune/<session>/ with trials.jsonl (every evaluation), traj/<trial>.json,
 cma_state.json (resume), best.json and REPORT.md. Rerunning with the same --session resumes.
 A human takeover stops the tuner (exit code 2); run the same command again to continue.
@@ -81,13 +86,17 @@ class Session:
         tmp.replace(self.root / name)
 
 
-def evaluate(env, course, vehicle, params, ep_cfg, retries: int = 3) -> dict:
-    """One scored episode. Retries non-human interruptions; re-raises a human takeover."""
+def evaluate(env, course, vehicle, params, ep_cfg, retries: int = 3, estimator=None, est_model=None) -> dict:
+    """One scored episode. Retries non-human interruptions; re-raises a human takeover.
+    estimator: estimator.py spec (None: the driver sees the raw observation); est_model: its model JSON dict."""
     last = ""
     for attempt in range(retries):
         path = course.path(params)
         drv = (course.make_driver(path, vehicle, params) if hasattr(course, "make_driver")
                else PathDriver(path, vehicle, params))
+        if estimator:
+            from estimator import with_estimator
+            drv = with_estimator(drv, vehicle, est_model, estimator)
         try:
             fs0 = getattr(env, "frames_skipped", 0)
             res = run_episode(env, drv, course.make_timer(path), course.start_pose(path), ep_cfg)
@@ -165,7 +174,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dyn-model", default="", help="--env dyn: model JSON written by dynfit.py")
     ap.add_argument("--robust", action="store_true",
                     help="--env dyn: cost = mean over perturbed models (grip, balance, delay; robust.py TUNE_SET)")
-    ap.add_argument("--robust-workers", type=int, default=4, help="--robust: parallel processes")
+    ap.add_argument("--robust-workers", type=int, default=4, help="--robust: parallel processes (at most 6)")
+    ap.add_argument("--robust-set", default="", help="--robust: bench.py conditions instead of robust.py's model "
+                    "perturbations, a bench.ROBUST_SETS name (model, mix, noise) or 'cond a,cond b,...'")
+    ap.add_argument("--robust-seeds", type=int, default=2, help="--robust-set: runs per stochastic condition")
+    ap.add_argument("--robust-objective", default="mean", help="--robust-set: 'mean' or 'cvar<percent>' (e.g. "
+                    "cvar20: mean of the worst 20 %% of the runs)")
+    ap.add_argument("--estimator", default="", help="estimator.py spec between the observation and the driver, "
+                    "e.g. 'st' or 'st+filt' (its model: --dyn-model; the game: synthetic defaults without it)")
     ap.add_argument("--track", default="", help="track id (tracks/<id>.json), or synthetic 'oval', 'skidpad_std', "
                                                 "'accel_std' (kinematic only); ros: defaults to the game's track")
     ap.add_argument("--event", choices=EVENTS, default="auto",
@@ -262,7 +278,25 @@ def main(argv: list[str] | None = None) -> int:
     pool = None
     if args.robust:
         from concurrent.futures import ProcessPoolExecutor
-        pool = ProcessPoolExecutor(max_workers=max(1, args.robust_workers))
+        pool = ProcessPoolExecutor(max_workers=max(1, min(6, args.robust_workers)))
+    est_model = None
+    if args.estimator:
+        from estimator import estimator_config
+        estimator_config(args.estimator)          # fail early on a bad spec
+        if args.dyn_model:
+            from dynenv import load_params
+            est_model = load_params(args.dyn_model)
+    bench_set = None                               # (bench module, event, env, condition names)
+    if args.robust and (args.robust_set or args.estimator):
+        import bench
+        try:
+            names_c = bench.scenario_names(args.robust_set or "model")
+        except ValueError as e:
+            ap.error(str(e))
+        kind = course.meta()["event"]
+        ev = {"name": f"{kind}/{track_id}" + (f"/{args.scoring}" if kind == "skidpad" else ""), "kind": kind,
+              "track": track_id, "scoring": args.scoring}
+        bench_set = (bench, ev, bench.parse_env(f"dyn:{args.dyn_model}"), names_c)
 
     session = args.session or (dt.datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{track_id}_{args.env}")
     sess = Session(Path(args.output_root) / session)
@@ -275,9 +309,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         meta = {"session": session, "started": now_iso(), "env": args.env, "track_id": track_id,
                 "length_m": course.length, "car_id": car_id, "params": names, **course.meta()}
-        if args.robust:
+        if bench_set is not None:
+            meta["robust"] = {"conditions": bench_set[3], "seeds": args.robust_seeds, "cost": args.robust_objective,
+                              "dyn_model": args.dyn_model, "via": "bench"}
+        elif args.robust:
             import robust
             meta["robust"] = {"scenarios": robust.TUNE_SET, "cost": "mean", "dyn_model": args.dyn_model}
+        if args.estimator:
+            meta["estimator"] = args.estimator
     base_params = default_params()
     if args.init:
         base_params.update({k: float(v) for k, v in json.loads(Path(args.init).read_text(encoding="utf-8"))
@@ -295,11 +334,32 @@ def main(argv: list[str] | None = None) -> int:
     t_end = time.time() + args.hours * 3600.0 if args.hours > 0 else math.inf
     trial_no = len(sess.trials)
 
-    def run_trial(kind: str, params: dict, gen: int | None = None, idx: int | None = None, **extra) -> dict:
+    def submit(params: dict) -> list:
+        """bench mode: the runs of one candidate, submitted to the pool (futures)."""
+        bm, ev, envd, names_c = bench_set
+        cand = bm.Candidate(name="tune", driver=args.driver, params=dict(params), transitions=args.transitions,
+                            estimator=args.estimator or None)
+        return [pool.submit(bm.run_job, j) for j in bm.scenario_jobs(cand, ev, envd, names_c, args.robust_seeds)]
+
+    def run_trial(kind: str, params: dict, gen: int | None = None, idx: int | None = None, futures=None,
+                  **extra) -> dict:
         nonlocal trial_no
         trial_no += 1
         tid = f"t{trial_no:05d}"
-        if pool is not None:
+        if bench_set is not None:
+            w0 = time.time()
+            rows = [f.result() for f in (futures if futures is not None else submit(params))]
+            agg = bench_set[0].scenario_cost(rows, args.robust_objective)
+            nom = agg["nominal"]
+            res = {"status": nom["status"], "reason": nom.get("reason", ""), "progress_m": nom.get("progress_m"),
+                   "lap_times": nom.get("laps") or [], "cones_hit": list(range(nom.get("cones", 0))),
+                   "v_max": nom.get("v_max") or 0.0, "nominal_cost": nom["cost"], "cost": agg["cost"],
+                   "robust": {k: agg[k] for k in ("mean", "cvar20", "dnf", "cones", "runs")}}
+            res["robust"]["runs_detail"] = {f"{r['condition']}#{r['seed']}": [r["status"], r["cost"],
+                                                                              r.get("cones", 0)]
+                                            for r in rows if r.get("status") != "n/a"}
+            res["wall_s"] = round(time.time() - w0, 2)
+        elif pool is not None:
             import robust
             w0 = time.time()
             r = robust.check(params, env.params, course_kw, robust.TUNE_SET, pool=pool, traj_hz=ep_cfg.traj_hz,
@@ -312,7 +372,8 @@ def main(argv: list[str] | None = None) -> int:
                                                       for x in r["rows"]}}
             res["wall_s"] = round(time.time() - w0, 2)
         else:
-            res = evaluate(env, course, vehicle, params, ep_cfg)
+            res = evaluate(env, course, vehicle, params, ep_cfg, estimator=args.estimator or None,
+                           est_model=est_model)
         traj = {k: res.pop(k) for k in ("traj_fields", "traj") if k in res}
         rec = {"trial": tid, "kind": kind, "gen": gen, "idx": idx, "time": now_iso(), "params": params, **extra, **res}
         sess.add(rec, traj or None)
@@ -348,13 +409,17 @@ def main(argv: list[str] | None = None) -> int:
             gen = es.gen
             xs = es.ask()
             costs = []
+            pre = {}
+            if bench_set is not None and time.time() < t_end:    # the whole generation at once (no idle workers)
+                pre = {i: submit(params_from_unit(x, names, base_params)) for i, x in enumerate(xs)
+                       if sess.find(gen, i) is None}
             for i, x in enumerate(xs):
                 done = sess.find(gen, i)
                 if done is None:
-                    if time.time() >= t_end:
+                    if time.time() >= t_end and i not in pre:
                         break
                     done = run_trial("candidate", params_from_unit(x, names, base_params), gen=gen, idx=i,
-                                     unit=[round(float(v), 5) for v in x])
+                                     futures=pre.get(i), unit=[round(float(v), 5) for v in x])
                 costs.append(done["cost"])
             if len(costs) < len(xs):
                 break
