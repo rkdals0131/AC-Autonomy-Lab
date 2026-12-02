@@ -697,7 +697,9 @@ class Supervisor:
         problems = []
         if not runs:
             problems.append("no runs in runs.jsonl")
-        if any(r.get("status") != "ok" for r in runs):
+        # "interrupted" runs (stale state, lease timeout) do not count as attempts and are re-run;
+        # anything else that is not ok is a failure.
+        if any(r.get("status") not in ("ok", "interrupted") for r in runs) or not any(r.get("status") == "ok" for r in runs):
             problems.append("not all runs ok: " + ", ".join(f"{r.get('maneuver')}={r.get('status')}" for r in runs))
         if not st.get("done"):
             problems.append("status.json does not report done")
@@ -708,7 +710,9 @@ class Supervisor:
         if problems:
             print("SMOKE TEST FAILED: " + "; ".join(problems), flush=True)
             return 1
-        print(f"SMOKE TEST OK: {len(runs)} runs ok, report + MCAP written in {self.session_dir}", flush=True)
+        n_int = sum(1 for r in runs if r.get("status") == "interrupted")
+        print(f"SMOKE TEST OK: {len(runs) - n_int} runs ok ({n_int} interrupted and re-run), "
+              f"report + MCAP written in {self.session_dir}", flush=True)
         return 0
 
 

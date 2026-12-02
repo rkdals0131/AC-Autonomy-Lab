@@ -3,7 +3,7 @@ std_msgs/Header header        # stamp = header stamp of the latest /ac/vehicle/s
 string session
 string plan
 string run_id                 # session-unique, e.g. "r00012"; empty for plan-level events
-uint32 pass                   # pass over the expanded plan
+uint32 plan_pass              # pass over the expanded plan (not "pass": a Python keyword breaks the generated module)
 int32 slot                    # index in the expanded run list of the pass; -1 for plan-level events
 string maneuver               # plan entry name
 string maneuver_type

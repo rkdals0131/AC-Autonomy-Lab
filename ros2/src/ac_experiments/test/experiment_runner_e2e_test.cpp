@@ -236,7 +236,8 @@ TEST_F(RunnerE2E, HumanTakeoverPausesPlanWithoutReset) {
         GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed (see tracks/README.md)";
     }
     Stack stack;
-    ASSERT_TRUE(stack.start("--takeover-at-s 6", "takeover"));
+    // Relative to the first arm (not absolute sim time), so it always lands in the first run.
+    ASSERT_TRUE(stack.start("--takeover-after-armed-s 3", "takeover"));
     Observer obs("e2e_runner_observer_takeover");
     obs.spin_until(90.0, [&] { return obs.count("paused") > 0; });
     ASSERT_GT(obs.count("paused"), 0) << "plan did not pause after the injected USER_BRAKE takeover";

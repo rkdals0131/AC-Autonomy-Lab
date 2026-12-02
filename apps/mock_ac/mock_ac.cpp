@@ -42,6 +42,7 @@ struct Options {
     bool reset_not_allowed = false;
     bool teleport_noop = false;   // calls "succeed" but the car does not move (-> NOT_VERIFIED)
     double takeover_at_s = -1.0;  // inject a USER_BRAKE takeover while armed after this sim time
+    double takeover_after_armed_s = -1.0;  // inject it once the car has been armed this long (first arm)
     double freeze_after_s = -1.0; // stop publishing frames (simulated hang) after this wall time
     bool no_simcmd = false;       // behave like an old bridge without the sim-command channel
     bool force_shared = false;    // run even if another live producer owns the mappings
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
         else if (a == "--reset-not-allowed") opt.reset_not_allowed = true;
         else if (a == "--teleport-noop") opt.teleport_noop = true;
         else if (a == "--takeover-at-s" && i + 1 < argc) opt.takeover_at_s = std::stod(argv[++i]);
+        else if (a == "--takeover-after-armed-s" && i + 1 < argc) opt.takeover_after_armed_s = std::stod(argv[++i]);
         else if (a == "--freeze-after-s" && i + 1 < argc) opt.freeze_after_s = std::stod(argv[++i]);
         else if (a == "--no-simcmd") opt.no_simcmd = true;
         else if (a == "--force-shared") opt.force_shared = true;
@@ -200,6 +202,7 @@ int main(int argc, char** argv) {
     std::optional<uint64_t> latched_epoch;
     uint32_t latched_reason = 0;
     bool takeover_injected = false;
+    double armed_since_s = -1.0;  // sim time of the current arm, -1 while disarmed
     double cmd_steer_norm = 0.0, cmd_throttle = 0.0, cmd_brake = 0.0;
 
     auto release = [&](uint32_t reason) {
@@ -433,7 +436,12 @@ int main(int argc, char** argv) {
         }
 
         // ---- Drive commands (mirrors the Lua bridge) ----
-        if (opt.takeover_at_s >= 0.0 && !takeover_injected && armed && sim_s >= opt.takeover_at_s) {
+        if (!armed) armed_since_s = -1.0;
+        else if (armed_since_s < 0.0) armed_since_s = sim_s;
+        const bool takeover_due =
+            (opt.takeover_at_s >= 0.0 && sim_s >= opt.takeover_at_s) ||
+            (opt.takeover_after_armed_s >= 0.0 && armed_since_s >= 0.0 && sim_s - armed_since_s >= opt.takeover_after_armed_s);
+        if (!takeover_injected && armed && takeover_due) {
             takeover_injected = true;
             latch(static_cast<uint32_t>(ac_ipc::DisarmReason::UserBrake), active_epoch);
             std::cout << "[mock_ac] injected USER_BRAKE takeover at t=" << sim_s << "s (epoch " << active_epoch << ")\n";

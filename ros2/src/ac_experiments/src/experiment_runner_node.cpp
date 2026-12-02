@@ -328,7 +328,7 @@ public:
         m.session = session_;
         m.plan = plan_name_;
         m.run_id = ev.run_id;
-        m.pass = static_cast<uint32_t>(std::max(0, ev.pass));
+        m.plan_pass = static_cast<uint32_t>(std::max(0, ev.pass));
         m.slot = static_cast<int32_t>(ev.slot);
         m.maneuver = ev.maneuver;
         m.maneuver_type = ev.maneuver_type;
@@ -383,6 +383,21 @@ private:
                 }
             });
             return;
+        }
+        // Right after startup the relay's /ac/drive/command subscription may not have matched our
+        // publisher yet (DDS discovery): arming then lets the bridge's lease expire before the first
+        // command arrives. Hold the arm request (well inside the plan's arm timeout) until it matches.
+        if (arm && pub_cmd_->get_subscription_count() == 0) {
+            const double now = steady_s();
+            if (arm_wait_token_ != token) {
+                arm_wait_token_ = token;
+                arm_wait_since_ = now;
+            }
+            if (now - arm_wait_since_ < kArmMatchWaitS) {
+                defer([this, token] { drive_control(token, true); });
+                return;
+            }
+            RCLCPP_WARN(get_logger(), "no subscriber on /ac/drive/command after %.1f s; arming anyway", kArmMatchWaitS);
         }
         auto req = std::make_shared<ac_msgs::srv::DriveControl::Request>();
         req->owner = owner_;
@@ -516,6 +531,9 @@ private:
     double drive_rx_ = 0.0;
     uint64_t cmd_seq_ = 0;
     std::vector<std::function<void()>> deferred_;
+    static constexpr double kArmMatchWaitS = 2.0;  // < default timeouts_s.arm (3 s)
+    uint64_t arm_wait_token_ = 0;
+    double arm_wait_since_ = 0.0;
     bool status_dirty_ = true;
     double last_status_ = 0.0;
     double last_overlay_ = 0.0;
