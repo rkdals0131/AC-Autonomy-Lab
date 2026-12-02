@@ -100,7 +100,7 @@ class AccelCourse:
         return AccelTimer(self)
 
     def meta(self) -> dict:
-        return {"event": self.event, "length_m": self.length_m, "lane_half_width_m": self.half_width_m,
+        return {"event": self.event, "timed_length_m": self.length_m, "lane_half_width_m": self.half_width_m,
                 "start_line": self.start_line.round(3).tolist(), "direction": self.dir.round(4).tolist()}
 
 

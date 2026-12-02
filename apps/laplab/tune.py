@@ -89,8 +89,11 @@ def evaluate(env, course, vehicle, params, ep_cfg, retries: int = 3) -> dict:
         drv = (course.make_driver(path, vehicle, params) if hasattr(course, "make_driver")
                else PathDriver(path, vehicle, params))
         try:
+            fs0 = getattr(env, "frames_skipped", 0)
             res = run_episode(env, drv, course.make_timer(path), course.start_pose(path), ep_cfg)
             res["attempts"] = attempt + 1
+            if hasattr(env, "frames_skipped"):
+                res["frames_skipped"] = env.frames_skipped - fs0
             return res
         except Interrupted as e:
             if e.human:
@@ -115,7 +118,7 @@ def write_report(sess: Session, meta: dict, names: list[str]) -> None:
     best = min(scored or trials, key=lambda t: t["cost"])
     ok = [t for t in trials if t.get("status") == "ok"]
     lines = [f"# Lap-time tuning: {meta['session']}", "",
-             f"- Course: {meta['track_id']} ({meta.get('event', '?')}, path {meta['length_m']:.1f} m), "
+             f"- Course: {meta['track_id']} ({meta.get('event', '?')}, path {meta.get('length_m', 0.0):.1f} m), "
              f"car: {meta.get('car_id') or '?'}, env: {meta['env']}",
              f"- Started {meta['started']}, report {now_iso()}",
              f"- Episodes: {len(trials)} ({len(ok)} finished, {len(trials) - len(ok)} DNF)",

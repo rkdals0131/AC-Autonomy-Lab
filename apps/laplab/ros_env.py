@@ -59,9 +59,9 @@ class AcRosEnv:
         self.config: dict | None = None
         self.sim_results: dict[int, SimCommandResult] = {}
         n.create_subscription(Odometry, "/ac/ground_truth/ego/odom", self._on_odom, rel)
-        n.create_subscription(VehicleState, "/ac/vehicle/state", lambda m: setattr(self, "vs", m), rel)
-        n.create_subscription(DriveState, "/ac/drive/state", lambda m: setattr(self, "ds", m), rel)
-        n.create_subscription(WheelState, "/ac/wheels/state", lambda m: setattr(self, "wheels", m), rel)
+        n.create_subscription(VehicleState, "/ac/vehicle/state", lambda m: self._store("vs", m), rel)
+        n.create_subscription(DriveState, "/ac/drive/state", lambda m: self._store("ds", m), rel)
+        n.create_subscription(WheelState, "/ac/wheels/state", lambda m: self._store("wheels", m), rel)
         n.create_subscription(SimCommandResult, "/ac/sim/command_result",
                               lambda m: self.sim_results.__setitem__(m.command_id, m),
                               QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE))
@@ -71,12 +71,28 @@ class AcRosEnv:
         self.armed = False
         self.vehicle = VehicleInfo()
         self.last_odom_wall = 0.0
+        self.cb_count = 0
+        self.frames_skipped = 0   # frames older than the newest when step() returned (controller slower than the game)
 
     # ------------------------------------------------------------ plumbing
+    def _store(self, name: str, m) -> None:
+        setattr(self, name, m)
+        self.cb_count += 1
+
     def _on_odom(self, m: Odometry) -> None:
         self.odom = m
         self.odom_count += 1
+        self.cb_count += 1
         self.last_odom_wall = time.monotonic()
+
+    def _drain(self, max_callbacks: int = 200) -> None:
+        """Run every callback that is already waiting, so odom/state/wheels are the newest frame. spin_once runs one
+        callback; with queues of depth 10 a slow controller would otherwise read frames up to 10 behind."""
+        for _ in range(max_callbacks):
+            c = self.cb_count
+            rclpy.spin_once(self.node, timeout_sec=0.0)
+            if self.cb_count == c:
+                return
 
     def _on_config(self, m: String) -> None:
         try:
@@ -229,6 +245,9 @@ class AcRosEnv:
             if now - last_pub > 0.08:  # slow frame: keep the bridge's 200 ms lease alive
                 self._publish(cmd)
                 last_pub = now
+        n1 = self.odom_count
+        self._drain()
+        self.frames_skipped += self.odom_count - n1
         self._check()
         return self.obs()
 
