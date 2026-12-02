@@ -25,7 +25,10 @@ ETS2 랩실과 동일한 호스트 표준(`pixi` + Windows C++20 `ac_relay` + Fo
 | [apps/mock_ac/](apps/mock_ac/) | 게임 없이 동일 MMF 프로토콜로 동작하는 헤드리스 동역학 시뮬레이터 |
 | [tracks/](tracks/) | `FSK-2026-Endurance.json` (373콘, 870.1m), `FSK-2026-Skidpad.json` (88콘, 252.4m) RTK 측량 GT |
 | [docs/01_architecture_and_sensors.md](docs/01_architecture_and_sensors.md) | 아키텍처, 좌표계, ROS 2 토픽 계약, 센서 배치 수정 가이드 |
-| [docs/05_vehicles_and_tracks.md](docs/05_vehicles_and_tracks.md) | 설치된 FSK 차량 제원 및 트랙 요약 |
+| [docs/05_vehicles_and_tracks.md](docs/05_vehicles_and_tracks.md) | 설치된 FSK 차량 10종 제원 및 트랙 요약 |
+| [docs/06_vehicle_plant_parameters.md](docs/06_vehicle_plant_parameters.md) | MPC·제어용 차량 플랜트 파라미터 상세(질량·관성모멘트·조향·기어비·타이어·브레이크·공력) |
+| [research/README.md](research/README.md) | 플랜트 파라미터 추출 도구([extract_plant_params.py](research/extract_plant_params.py)), 전체 플랜트 JSON([plant_summary.json](research/vehicles/plant_summary.json)), 데이터 정책 |
+| [SOURCES.md](SOURCES.md) | 게임·CSP·차량 모드·트랙 데이터의 출처와 라이선스, 저장소에 넣지 않는 것 |
 
 ## 빌드 & 테스트
 

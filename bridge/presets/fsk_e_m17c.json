@@ -14,8 +14,8 @@
     "tyre_radius_m": 0.22,
     "gear_count": 6,
     "auto_shift": true,
-    "shift_up_rpm": 11500.0,
-    "shift_down_rpm": 6000.0
+    "shift_up_rpm": 8800.0,
+    "shift_down_rpm": 4800.0
   },
   "sensors": {
     "show_mounts_3d": true,

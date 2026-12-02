@@ -21,3 +21,7 @@ __pycache__/
 .venv/
 .vscode/
 *.stackdump
+
+# Local research inputs and third-party game/mod extracts (keep on disk, never publish)
+/research/extracted/
+/research/local/

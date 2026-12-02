@@ -1,24 +1,23 @@
 # Vehicles & Tracks Reference
 
-Generated automatically by `research/acd_inspect.py` from installed Assetto Corsa content and FSK 2026 RTK survey JSON files.
+Generated automatically by `research/extract_plant_params.py` from the unpacked `data/` folders of locally installed Assetto Corsa cars and the FSK 2026 track JSON files.
+The cars are third-party mods; their files are not part of this repository and the values below are derived parameters for research (authors and licences: [SOURCES.md](../SOURCES.md)).
+For detailed MPC/control plant modeling parameters (inertia, steering, tire model, powertrain, brakes, aerodynamics), see [06_vehicle_plant_parameters.md](06_vehicle_plant_parameters.md).
 
-## Installed FSK Formula Student Vehicles
+## Installed FSK Formula Student Vehicles (10 Cars)
 
-| Car ID | Name | Source | Drive | Gears | Mass (kg) | Wheelbase (m) | Track F/R (m) | CG Loc | Steer Lock (deg) | Steer Ratio | Tyre R F/R (m) |
+| Car ID | Name | Source | Drive | Gears | Mass (kg) | Wheelbase (m) | Track F/R (m) | CG F-frac | Steer Lock / Ratio | Max Wheel Steer | Tyre R (m) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `m17c` | M17c | `data/` | `RWD` | 6 | 275.0 | 1.550 | 1.100 / 1.100 | 0.40 | 120.0 | 5.00 | 0.220 / 0.220 |
-| `ucm_2016` | UCM 2016 FSAE | `data.acd (encrypted/custom)` | `-` | - | - | - | - / - | - | - | - | - / - |
-| `madformulateam_mftc3` | MAD Formula Team MFT C3 | `data.acd (encrypted/custom)` | `-` | - | - | - | - / - | - | - | - | - / - |
-| `madformulateam_mft01` | MAD Formula Team MFT01 | `data.acd (encrypted/custom)` | `-` | - | - | - | - / - | - | - | - | - / - |
-| `madformulateam_mft02` | MAD Formula Team MFT02 | `data.acd (encrypted/custom)` | `-` | - | - | - | - / - | - | - | - | - / - |
-
-### Gear Ratios & Notes
-
-- **`m17c`**: `FINAL=2.1944`, `GEARS=[2.500, 1.755, 1.330, 1.095, 0.957, 0.870]`, `INERTIA=0.4,0.3,0.75`, `GRAPHICS_OFFSET=0,-0.308,0`
-- **`ucm_2016`**: `FINAL=-`, `GEARS=[]`, `INERTIA=-`, `GRAPHICS_OFFSET=-`
-- **`madformulateam_mftc3`**: `FINAL=-`, `GEARS=[]`, `INERTIA=-`, `GRAPHICS_OFFSET=-`
-- **`madformulateam_mft01`**: `FINAL=-`, `GEARS=[]`, `INERTIA=-`, `GRAPHICS_OFFSET=-`
-- **`madformulateam_mft02`**: `FINAL=-`, `GEARS=[]`, `INERTIA=-`, `GRAPHICS_OFFSET=-`
+| `m17c` | M17c | `data/` | `RWD` | 6 | 275.0 | 1.550 | 1.100 / 1.100 | 0.400 | 120° / 5.00 | 24.0° | 0.2200 |
+| `ucm_2016` | UCM 2016 FSAE | `data/` | `RWD+ERS` | 1 | 288.0 | 1.550 | 1.100 / 1.100 | 0.483 | 105° / 4.70 | 22.3° | 0.2324 |
+| `madformulateam_mft01` | MAD Formula Team MFT01 | `data/` | `RWD` | 6 | 332.0 | 1.535 | 1.170 / 1.170 | 0.450 | 100° / -4.10 | 24.4° | 0.2286 |
+| `madformulateam_mft01_evo` | MAD Formula Team MFT01 EVO | `data/` | `RWD` | 6 | 332.0 | 1.535 | 1.170 / 1.170 | 0.450 | 100° / -4.10 | 24.4° | 0.2286 |
+| `madformulateam_mft01_fsgp` | MAD Formula Team MFT01 FSGP | `data/` | `RWD` | 6 | 332.0 | 1.535 | 1.170 / 1.170 | 0.450 | 100° / -4.10 | 24.4° | 0.2286 |
+| `madformulateam_mft02` | MAD Formula Team MFT02 | `data/` | `RWD` | 6 | 307.0 | 1.545 | 1.170 / 1.170 | 0.450 | 150° / 4.95 | 30.3° | 0.2286 |
+| `madformulateam_mft02_evo` | MAD Formula Team MFT02 EVO | `data/` | `RWD` | 6 | 307.0 | 1.545 | 1.170 / 1.170 | 0.450 | 150° / 4.95 | 30.3° | 0.2286 |
+| `madformulateam_mft02_hy` | MAD Formula Team MFT02 Hybrid | `data/` | `RWD+ERS` | 6 | 307.0 | 1.545 | 1.170 / 1.170 | 0.450 | 150° / 4.95 | 30.3° | 0.2286 |
+| `madformulateam_mftc3` | MAD Formula Team MFT C3 | `data/` | `RWD` | 6 | 318.0 | 1.580 | 1.170 / 1.170 | 0.462 | 100° / -4.10 | 24.4° | 0.2286 |
+| `madformulateam_mftc3_evo` | MAD Formula Team MFT C3 EVO | `data/` | `RWD` | 6 | 318.0 | 1.580 | 1.170 / 1.170 | 0.462 | 100° / -4.10 | 24.4° | 0.2286 |
 
 ## FSK 2026 Tracks (RTK Survey GT)
 

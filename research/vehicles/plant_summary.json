@@ -1,0 +1,2279 @@
+{
+  "cars": [
+    {
+      "car_id": "m17c",
+      "source": "data/",
+      "name": "M17c",
+      "brand": "Monash Motorsport",
+      "tags": [
+        "rwd",
+        "electric",
+        "race",
+        "singleseater",
+        "FSAE"
+      ],
+      "ui_specs": {
+        "kW": "40 kW",
+        "torque": "60Nm",
+        "weight": "200kg",
+        "topspeed": "130km/h",
+        "acceleration": "3.9s",
+        "pwratio": "2.00kg/cv"
+      },
+      "file_count": 65,
+      "chassis": {
+        "total_mass_kg": 275.0,
+        "inertia_box_whl_m": [
+          0.4,
+          0.3,
+          0.75
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 5.73,
+          "i_pitch_kgm2": 14.95,
+          "i_yaw_kgm2": 16.56
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.308,
+          0.0
+        ],
+        "driver_eyes_m": [
+          -0.00713073,
+          0.669583,
+          0.000736275
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.21,
+          0.965
+        ],
+        "bumper_cam_m": [
+          0.0,
+          0.55,
+          -0.1
+        ],
+        "fuel_default_l": 5.0,
+        "fuel_max_l": 5.0,
+        "steer_lock_deg": 120.0,
+        "steer_ratio": 5.0,
+        "linear_steer_rod_ratio": 0.00185,
+        "max_wheel_steer_deg": 24.0
+      },
+      "suspension": {
+        "wheelbase_m": 1.55,
+        "cg_location_front_frac": 0.4,
+        "lf_m": 0.93,
+        "lr_m": 0.62,
+        "track_front_m": 1.1,
+        "track_rear_m": 1.1,
+        "basey_front_m": -0.155,
+        "basey_rear_m": -0.15,
+        "hub_mass_front_kg": 14.0,
+        "hub_mass_rear_kg": 14.0,
+        "spring_rate_front_nm": 30500.0,
+        "spring_rate_rear_nm": 34300.0,
+        "arb_front_nm": 11000.0,
+        "arb_rear_nm": 11000.0,
+        "static_camber_front_deg": -0.2,
+        "static_camber_rear_deg": -0.19,
+        "toe_out_front_m": -0.0005,
+        "toe_out_rear_m": -0.0,
+        "cg_height_static_m": 0.068
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 6,
+        "gear_reverse": -2.298,
+        "gear_ratios": [
+          2.5,
+          1.755,
+          1.33,
+          1.0952,
+          0.956522,
+          0.869565
+        ],
+        "final_ratio": 2.1944,
+        "diff_power": 1.0,
+        "diff_coast": 1.0,
+        "diff_preload_nm": 103.0,
+        "shift_up_ms": 100.0,
+        "shift_down_ms": 100.0,
+        "auto_shift_up_rpm": null,
+        "auto_shift_down_rpm": null,
+        "has_ers": false
+      },
+      "engine": {
+        "rpm_min": 2800.0,
+        "rpm_limiter": 9500.0,
+        "engine_inertia": 0.005,
+        "coast_ref_rpm": 6000.0,
+        "coast_ref_torque_nm": 5.0,
+        "lut_peak_torque_nm": 59.74,
+        "lut_peak_torque_rpm": 6000.0,
+        "lut_peak_power_kw": 43.2,
+        "lut_peak_power_rpm": 9000.0
+      },
+      "brakes": {
+        "max_torque_nm": 375.0,
+        "front_share": 0.57,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Slicks Soft",
+          "width_m": 0.21,
+          "radius_m": 0.22,
+          "rim_radius_m": 0.072,
+          "angular_inertia": 0.12,
+          "rate_nm": 50388.0,
+          "dy0": 1.75,
+          "dx0": 1.4038,
+          "fz0_n": null,
+          "ls_expy": null,
+          "ls_expx": null,
+          "relaxation_length_m": 0.5393,
+          "friction_limit_angle_deg": 16.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 13.0
+        },
+        "rear": {
+          "name": "Slicks Soft",
+          "width_m": 0.21,
+          "radius_m": 0.22,
+          "rim_radius_m": 0.082,
+          "angular_inertia": 0.15,
+          "rate_nm": 59388.0,
+          "dy0": 1.75,
+          "dx0": 1.4144,
+          "fz0_n": null,
+          "ls_expy": null,
+          "ls_expx": null,
+          "relaxation_length_m": 0.4626,
+          "friction_limit_angle_deg": 10.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 13.0
+        }
+      },
+      "aero": {
+        "wing_count": 5,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          {
+            "name": "FRONT",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.18,
+              0.0
+            ]
+          },
+          {
+            "name": "REAR",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.16,
+              0.0
+            ]
+          },
+          {
+            "name": "DIFFUSER",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.05,
+              0.0
+            ]
+          },
+          {
+            "name": "REAR_MOVABLE",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.15,
+              -1.186
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "car_id": "ucm_2016",
+      "source": "data/",
+      "name": "UCM 2016 FSAE",
+      "brand": "UCM",
+      "tags": [
+        "#FSAE",
+        "awd",
+        "race",
+        "singleseater",
+        "New Zealand"
+      ],
+      "ui_specs": {
+        "bhp": "107bhp",
+        "torque": "84Nm",
+        "weight": "290kg*",
+        "topspeed": "95mph",
+        "acceleration": "0-60mph in 4.0s",
+        "pwratio": "2.71kg/hp",
+        "range": 185
+      },
+      "file_count": 61,
+      "chassis": {
+        "total_mass_kg": 288.0,
+        "inertia_box_whl_m": [
+          1.372,
+          1.2,
+          2.923
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 79.74,
+          "i_pitch_kgm2": 239.61,
+          "i_yaw_kgm2": 250.23
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.25,
+          0.025
+        ],
+        "driver_eyes_m": [
+          0.001801,
+          0.712035,
+          -0.0875104
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.48,
+          0.3
+        ],
+        "bumper_cam_m": [
+          0.0,
+          -0.058797,
+          1.6
+        ],
+        "fuel_default_l": 100.0,
+        "fuel_max_l": 100.0,
+        "steer_lock_deg": 105.0,
+        "steer_ratio": 4.7,
+        "linear_steer_rod_ratio": 0.00115,
+        "max_wheel_steer_deg": 22.34
+      },
+      "suspension": {
+        "wheelbase_m": 1.55,
+        "cg_location_front_frac": 0.483,
+        "lf_m": 0.8014,
+        "lr_m": 0.7487,
+        "track_front_m": 1.1,
+        "track_rear_m": 1.1,
+        "basey_front_m": -0.02109,
+        "basey_rear_m": -0.02109,
+        "hub_mass_front_kg": 24.0,
+        "hub_mass_rear_kg": 24.0,
+        "spring_rate_front_nm": 38800.0,
+        "spring_rate_rear_nm": 57300.0,
+        "arb_front_nm": 122400.0,
+        "arb_rear_nm": 54720.0,
+        "static_camber_front_deg": -0.6,
+        "static_camber_rear_deg": -0.0,
+        "toe_out_front_m": 0.0001,
+        "toe_out_rear_m": -0.0001,
+        "cg_height_static_m": 0.2113
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 1,
+        "gear_reverse": -1.0,
+        "gear_ratios": [
+          1.0
+        ],
+        "final_ratio": 1.0,
+        "diff_power": 0.25,
+        "diff_coast": 0.25,
+        "diff_preload_nm": 0.0,
+        "shift_up_ms": 130.0,
+        "shift_down_ms": 180.0,
+        "auto_shift_up_rpm": 0.0,
+        "auto_shift_down_rpm": 20.0,
+        "has_ers": true
+      },
+      "engine": {
+        "rpm_min": 1.0,
+        "rpm_limiter": 1818.0,
+        "engine_inertia": 0.012,
+        "coast_ref_rpm": 2000.0,
+        "coast_ref_torque_nm": 10.0,
+        "lut_peak_torque_nm": 10.0,
+        "lut_peak_torque_rpm": 0.0,
+        "lut_peak_power_kw": 0.01,
+        "lut_peak_power_rpm": 5.0
+      },
+      "brakes": {
+        "max_torque_nm": 650.0,
+        "front_share": 0.78,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Hoosier Racing Slicks Bias",
+          "width_m": 0.1905,
+          "radius_m": 0.23241,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.16,
+          "rate_nm": 112081.2,
+          "dy0": 1.7804,
+          "dx0": 1.6544,
+          "fz0_n": 1200.0,
+          "ls_expy": 0.72,
+          "ls_expx": 0.72,
+          "relaxation_length_m": 0.09609,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 11.0,
+          "pressure_ideal_psi": 17.0
+        },
+        "rear": {
+          "name": "Hoosier Racing Slicks Bias",
+          "width_m": 0.1905,
+          "radius_m": 0.23241,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.16,
+          "rate_nm": 112081.2,
+          "dy0": 1.7804,
+          "dx0": 1.6544,
+          "fz0_n": 1200.0,
+          "ls_expy": 0.72,
+          "ls_expx": 0.72,
+          "relaxation_length_m": 0.09609,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 11.0,
+          "pressure_ideal_psi": 17.0
+        }
+      },
+      "aero": {
+        "wing_count": 3,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.038,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          {
+            "name": "FRONT",
+            "area_m2": 1.038,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.16,
+              1.4
+            ]
+          },
+          {
+            "name": "REAR",
+            "area_m2": 1.038,
+            "angle_deg": 15.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.6,
+              -0.8
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "car_id": "madformulateam_mft01",
+      "source": "data/",
+      "name": "MAD Formula Team MFT01",
+      "brand": "MAD Formula Team",
+      "tags": [
+        "#FS",
+        "rwd",
+        "race",
+        "singleseater",
+        "Spain",
+        "UC3M",
+        "MADFT",
+        "Phoenix"
+      ],
+      "ui_specs": {
+        "bhp": "69 bhp",
+        "torque": "59 Nm",
+        "weight": "257 kg",
+        "topspeed": "165 km/h",
+        "acceleration": "0-100km/h in 5.5s",
+        "pwratio": "3.72 kg/hp",
+        "range": 185
+      },
+      "file_count": 50,
+      "chassis": {
+        "total_mass_kg": 332.0,
+        "inertia_box_whl_m": [
+          1.367,
+          0.846,
+          2.925
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 71.5,
+          "i_pitch_kgm2": 256.51,
+          "i_yaw_kgm2": 288.41
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.237,
+          0.3
+        ],
+        "driver_eyes_m": [
+          0.002479,
+          0.584983,
+          -0.172211
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.92,
+          -0.17
+        ],
+        "bumper_cam_m": [
+          0.0,
+          0.651203,
+          2.0
+        ],
+        "fuel_default_l": 5.0,
+        "fuel_max_l": 7.0,
+        "steer_lock_deg": 100.0,
+        "steer_ratio": -4.1,
+        "linear_steer_rod_ratio": 0.001171,
+        "max_wheel_steer_deg": 24.39
+      },
+      "suspension": {
+        "wheelbase_m": 1.535,
+        "cg_location_front_frac": 0.45,
+        "lf_m": 0.8443,
+        "lr_m": 0.6907,
+        "track_front_m": 1.17,
+        "track_rear_m": 1.17,
+        "basey_front_m": -0.02,
+        "basey_rear_m": -0.02,
+        "hub_mass_front_kg": 10.83,
+        "hub_mass_rear_kg": 11.86,
+        "spring_rate_front_nm": 131000.0,
+        "spring_rate_rear_nm": 140000.0,
+        "arb_front_nm": 7000.0,
+        "arb_rear_nm": 2000.0,
+        "static_camber_front_deg": -1.7,
+        "static_camber_rear_deg": -0.9,
+        "toe_out_front_m": 0.0,
+        "toe_out_rear_m": 0.0,
+        "cg_height_static_m": 0.2086
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 6,
+        "gear_reverse": -4.556,
+        "gear_ratios": [
+          4.556,
+          3.758,
+          3.001,
+          2.589,
+          2.319,
+          1.971
+        ],
+        "final_ratio": 2.971,
+        "diff_power": 0.51,
+        "diff_coast": 0.29,
+        "diff_preload_nm": 30.0,
+        "shift_up_ms": 130.0,
+        "shift_down_ms": 180.0,
+        "auto_shift_up_rpm": 10800.0,
+        "auto_shift_down_rpm": 6000.0,
+        "has_ers": false
+      },
+      "engine": {
+        "rpm_min": 3600.0,
+        "rpm_limiter": 11600.0,
+        "engine_inertia": 0.0238,
+        "coast_ref_rpm": 10200.0,
+        "coast_ref_torque_nm": 24.0,
+        "lut_peak_torque_nm": 53.0,
+        "lut_peak_torque_rpm": 6400.0,
+        "lut_peak_power_kw": 46.08,
+        "lut_peak_power_rpm": 10000.0
+      },
+      "brakes": {
+        "max_torque_nm": 682.0,
+        "front_share": 0.55,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.158,
+          "rate_nm": 142291.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        },
+        "rear": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.4046,
+          "angular_inertia": 0.158,
+          "rate_nm": 142291.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        }
+      },
+      "aero": {
+        "wing_count": 5,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.245,
+              -0.65
+            ]
+          },
+          {
+            "name": "FRONT",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.15,
+              1.25
+            ]
+          },
+          {
+            "name": "FANS",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              -0.24
+            ]
+          },
+          {
+            "name": "DIFFUSER",
+            "area_m2": 0.5,
+            "angle_deg": 3.0,
+            "cl_gain": 2.0,
+            "cd_gain": 2.0,
+            "position_cg_m": [
+              0.0,
+              -0.15,
+              -0.85
+            ]
+          },
+          {
+            "name": "MIRRORS",
+            "area_m2": 0.044,
+            "angle_deg": 0.0,
+            "cl_gain": 0.0,
+            "cd_gain": 0.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "car_id": "madformulateam_mft01_evo",
+      "source": "data/",
+      "name": "MAD Formula Team MFT01 EVO",
+      "brand": "MAD Formula Team",
+      "tags": [
+        "#FS",
+        "rwd",
+        "race",
+        "singleseater",
+        "Spain",
+        "UC3M",
+        "MADFT",
+        "Phoenix"
+      ],
+      "ui_specs": {
+        "bhp": "121 bhp",
+        "torque": "72 Nm",
+        "weight": "257 kg",
+        "topspeed": "200 km/h",
+        "acceleration": "0-100km/h in 4.5s",
+        "pwratio": "2.12 kg/hp",
+        "range": 185
+      },
+      "file_count": 50,
+      "chassis": {
+        "total_mass_kg": 332.0,
+        "inertia_box_whl_m": [
+          1.367,
+          0.846,
+          2.925
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 71.5,
+          "i_pitch_kgm2": 256.51,
+          "i_yaw_kgm2": 288.41
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.237,
+          0.3
+        ],
+        "driver_eyes_m": [
+          0.002479,
+          0.584983,
+          -0.172211
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.92,
+          -0.17
+        ],
+        "bumper_cam_m": [
+          0.0,
+          0.651203,
+          2.0
+        ],
+        "fuel_default_l": 15.0,
+        "fuel_max_l": 18.0,
+        "steer_lock_deg": 100.0,
+        "steer_ratio": -4.1,
+        "linear_steer_rod_ratio": 0.001171,
+        "max_wheel_steer_deg": 24.39
+      },
+      "suspension": {
+        "wheelbase_m": 1.535,
+        "cg_location_front_frac": 0.45,
+        "lf_m": 0.8443,
+        "lr_m": 0.6907,
+        "track_front_m": 1.17,
+        "track_rear_m": 1.17,
+        "basey_front_m": -0.02,
+        "basey_rear_m": -0.02,
+        "hub_mass_front_kg": 10.83,
+        "hub_mass_rear_kg": 11.86,
+        "spring_rate_front_nm": 131000.0,
+        "spring_rate_rear_nm": 140000.0,
+        "arb_front_nm": 7000.0,
+        "arb_rear_nm": 2000.0,
+        "static_camber_front_deg": -1.7,
+        "static_camber_rear_deg": -0.9,
+        "toe_out_front_m": 0.0,
+        "toe_out_rear_m": 0.0,
+        "cg_height_static_m": 0.2086
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 6,
+        "gear_reverse": -4.556,
+        "gear_ratios": [
+          4.556,
+          3.758,
+          3.001,
+          2.589,
+          2.319,
+          1.921
+        ],
+        "final_ratio": 2.821,
+        "diff_power": 0.51,
+        "diff_coast": 0.29,
+        "diff_preload_nm": 30.0,
+        "shift_up_ms": 130.0,
+        "shift_down_ms": 180.0,
+        "auto_shift_up_rpm": 10800.0,
+        "auto_shift_down_rpm": 6000.0,
+        "has_ers": false
+      },
+      "engine": {
+        "rpm_min": 3600.0,
+        "rpm_limiter": 14000.0,
+        "engine_inertia": 0.0238,
+        "coast_ref_rpm": 12500.0,
+        "coast_ref_torque_nm": 47.0,
+        "lut_peak_torque_nm": 65.0,
+        "lut_peak_torque_rpm": 10000.0,
+        "lut_peak_power_kw": 81.16,
+        "lut_peak_power_rpm": 12500.0
+      },
+      "brakes": {
+        "max_torque_nm": 692.0,
+        "front_share": 0.55,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.158,
+          "rate_nm": 142290.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        },
+        "rear": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.158,
+          "rate_nm": 142291.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        }
+      },
+      "aero": {
+        "wing_count": 5,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.245,
+              -0.65
+            ]
+          },
+          {
+            "name": "FRONT",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.15,
+              1.25
+            ]
+          },
+          {
+            "name": "FANS",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              -0.24
+            ]
+          },
+          {
+            "name": "DIFFUSER",
+            "area_m2": 0.5,
+            "angle_deg": 3.0,
+            "cl_gain": 2.0,
+            "cd_gain": 2.0,
+            "position_cg_m": [
+              0.0,
+              -0.15,
+              -0.85
+            ]
+          },
+          {
+            "name": "MIRRORS",
+            "area_m2": 0.044,
+            "angle_deg": 100.0,
+            "cl_gain": 0.0,
+            "cd_gain": 0.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "car_id": "madformulateam_mft01_fsgp",
+      "source": "data/",
+      "name": "MAD Formula Team MFT01 FSGP",
+      "brand": "MAD Formula Team",
+      "tags": [
+        "#FS",
+        "rwd",
+        "race",
+        "singleseater",
+        "Spain",
+        "UC3M",
+        "MADFT",
+        "Phoenix"
+      ],
+      "ui_specs": {
+        "bhp": "121 bhp",
+        "torque": "73 Nm",
+        "weight": "257 kg",
+        "topspeed": "165 km/h",
+        "acceleration": "0-100km/h in 4s",
+        "pwratio": "2.12 kg/hp",
+        "range": "185"
+      },
+      "file_count": 49,
+      "chassis": {
+        "total_mass_kg": 332.0,
+        "inertia_box_whl_m": [
+          1.367,
+          0.846,
+          2.925
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 71.5,
+          "i_pitch_kgm2": 256.51,
+          "i_yaw_kgm2": 288.41
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.237,
+          0.3
+        ],
+        "driver_eyes_m": [
+          0.002479,
+          0.584983,
+          -0.172211
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.92,
+          -0.17
+        ],
+        "bumper_cam_m": [
+          0.0,
+          0.651203,
+          2.0
+        ],
+        "fuel_default_l": 9.0,
+        "fuel_max_l": 10.0,
+        "steer_lock_deg": 100.0,
+        "steer_ratio": -4.1,
+        "linear_steer_rod_ratio": 0.001171,
+        "max_wheel_steer_deg": 24.39
+      },
+      "suspension": {
+        "wheelbase_m": 1.535,
+        "cg_location_front_frac": 0.45,
+        "lf_m": 0.8443,
+        "lr_m": 0.6907,
+        "track_front_m": 1.17,
+        "track_rear_m": 1.17,
+        "basey_front_m": -0.02,
+        "basey_rear_m": -0.02,
+        "hub_mass_front_kg": 10.83,
+        "hub_mass_rear_kg": 11.86,
+        "spring_rate_front_nm": 131000.0,
+        "spring_rate_rear_nm": 140000.0,
+        "arb_front_nm": 7000.0,
+        "arb_rear_nm": 2000.0,
+        "static_camber_front_deg": -1.7,
+        "static_camber_rear_deg": -0.9,
+        "toe_out_front_m": 0.0,
+        "toe_out_rear_m": 0.0,
+        "cg_height_static_m": 0.2086
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 6,
+        "gear_reverse": -4.556,
+        "gear_ratios": [
+          4.556,
+          3.758,
+          3.001,
+          2.589,
+          2.319,
+          1.971
+        ],
+        "final_ratio": 3.571,
+        "diff_power": 0.51,
+        "diff_coast": 0.29,
+        "diff_preload_nm": 30.0,
+        "shift_up_ms": 130.0,
+        "shift_down_ms": 180.0,
+        "auto_shift_up_rpm": 10800.0,
+        "auto_shift_down_rpm": 6000.0,
+        "has_ers": false
+      },
+      "engine": {
+        "rpm_min": 3600.0,
+        "rpm_limiter": 14000.0,
+        "engine_inertia": 0.0238,
+        "coast_ref_rpm": 12500.0,
+        "coast_ref_torque_nm": 47.0,
+        "lut_peak_torque_nm": 65.0,
+        "lut_peak_torque_rpm": 10000.0,
+        "lut_peak_power_kw": 81.16,
+        "lut_peak_power_rpm": 12500.0
+      },
+      "brakes": {
+        "max_torque_nm": 682.0,
+        "front_share": 0.55,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.158,
+          "rate_nm": 142291.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        },
+        "rear": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.4046,
+          "rate_nm": 142291.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        }
+      },
+      "aero": {
+        "wing_count": 5,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.245,
+              -0.65
+            ]
+          },
+          {
+            "name": "FRONT",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.15,
+              1.25
+            ]
+          },
+          {
+            "name": "FANS",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              -0.24
+            ]
+          },
+          {
+            "name": "DIFFUSER",
+            "area_m2": 0.5,
+            "angle_deg": 3.0,
+            "cl_gain": 2.0,
+            "cd_gain": 2.0,
+            "position_cg_m": [
+              0.0,
+              -0.15,
+              -0.85
+            ]
+          },
+          {
+            "name": "MIRRORS",
+            "area_m2": 0.044,
+            "angle_deg": 100.0,
+            "cl_gain": 0.0,
+            "cd_gain": 0.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "car_id": "madformulateam_mft02",
+      "source": "data/",
+      "name": "MAD Formula Team MFT02",
+      "brand": "MAD Formula Team",
+      "tags": [
+        "#FS",
+        "rwd",
+        "race",
+        "singleseater",
+        "Spain",
+        "Formula Student",
+        "MFT02",
+        "MADFT",
+        "Naomi"
+      ],
+      "ui_specs": {
+        "bhp": "69 bhp",
+        "torque": "60 Nm",
+        "weight": "232 kg",
+        "topspeed": "150 km/h",
+        "acceleration": "0-100km/h in 5.5s",
+        "pwratio": "3.36 kg/hp",
+        "range": 185
+      },
+      "file_count": 53,
+      "chassis": {
+        "total_mass_kg": 307.0,
+        "inertia_box_whl_m": [
+          0.735,
+          0.584,
+          2.128
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 22.55,
+          "i_pitch_kgm2": 124.58,
+          "i_yaw_kgm2": 129.67
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.261,
+          0.32975
+        ],
+        "driver_eyes_m": [
+          0.00247955,
+          0.589383,
+          -0.222725
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.78,
+          -0.12
+        ],
+        "bumper_cam_m": [
+          0.0,
+          0.651203,
+          2.0
+        ],
+        "fuel_default_l": 5.0,
+        "fuel_max_l": 7.0,
+        "steer_lock_deg": 150.0,
+        "steer_ratio": 4.95,
+        "linear_steer_rod_ratio": 0.001221,
+        "max_wheel_steer_deg": 30.3
+      },
+      "suspension": {
+        "wheelbase_m": 1.545,
+        "cg_location_front_frac": 0.45,
+        "lf_m": 0.8498,
+        "lr_m": 0.6953,
+        "track_front_m": 1.17,
+        "track_rear_m": 1.17,
+        "basey_front_m": -0.028,
+        "basey_rear_m": -0.028,
+        "hub_mass_front_kg": 10.33,
+        "hub_mass_rear_kg": 11.362,
+        "spring_rate_front_nm": 47714.0,
+        "spring_rate_rear_nm": 48643.0,
+        "arb_front_nm": 3000.0,
+        "arb_rear_nm": 12000.0,
+        "static_camber_front_deg": -1.7,
+        "static_camber_rear_deg": -1.2,
+        "toe_out_front_m": 0.0007,
+        "toe_out_rear_m": -0.0007,
+        "cg_height_static_m": 0.2006
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 6,
+        "gear_reverse": -4.556,
+        "gear_ratios": [
+          4.556,
+          3.758,
+          3.001,
+          2.589,
+          2.319,
+          2.0
+        ],
+        "final_ratio": 3.636,
+        "diff_power": 0.51,
+        "diff_coast": 0.29,
+        "diff_preload_nm": 25.0,
+        "shift_up_ms": 70.0,
+        "shift_down_ms": 71.0,
+        "auto_shift_up_rpm": 10800.0,
+        "auto_shift_down_rpm": 6000.0,
+        "has_ers": false
+      },
+      "engine": {
+        "rpm_min": 3600.0,
+        "rpm_limiter": 11600.0,
+        "engine_inertia": 0.0238,
+        "coast_ref_rpm": 11600.0,
+        "coast_ref_torque_nm": 9.0,
+        "lut_peak_torque_nm": 53.0,
+        "lut_peak_torque_rpm": 6400.0,
+        "lut_peak_power_kw": 46.08,
+        "lut_peak_power_rpm": 10000.0
+      },
+      "brakes": {
+        "max_torque_nm": 801.0,
+        "front_share": 0.66,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.158,
+          "rate_nm": 146856.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.115,
+          "friction_limit_angle_deg": 12.5,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 14.0
+        },
+        "rear": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.4046,
+          "rate_nm": 146856.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.115,
+          "friction_limit_angle_deg": 12.5,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 14.0
+        }
+      },
+      "aero": {
+        "wing_count": 6,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              -0.1
+            ]
+          },
+          {
+            "name": "FW",
+            "area_m2": 1.0,
+            "angle_deg": 10.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.15,
+              1.0
+            ]
+          },
+          {
+            "name": "RW",
+            "area_m2": 1.0,
+            "angle_deg": 35.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.5,
+              -1.0
+            ]
+          },
+          {
+            "name": "DIFFUSER",
+            "area_m2": 0.5,
+            "angle_deg": 9.0,
+            "cl_gain": 2.0,
+            "cd_gain": 2.0,
+            "position_cg_m": [
+              0.0,
+              -0.2,
+              -0.8
+            ]
+          },
+          {
+            "name": "VENTURI",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.2,
+              -0.7
+            ]
+          },
+          {
+            "name": "MIRRORS",
+            "area_m2": 0.044,
+            "angle_deg": 0.0,
+            "cl_gain": 0.0,
+            "cd_gain": 0.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "car_id": "madformulateam_mft02_evo",
+      "source": "data/",
+      "name": "MAD Formula Team MFT02 EVO",
+      "brand": "MAD Formula Team",
+      "tags": [
+        "#FS",
+        "rwd",
+        "race",
+        "singleseater",
+        "Spain",
+        "UC3M",
+        "MADFT",
+        "Phoenix"
+      ],
+      "ui_specs": {
+        "bhp": "121 bhp",
+        "torque": "72 Nm",
+        "weight": "232 kg",
+        "topspeed": "170 km/h",
+        "acceleration": "0-100km/h in 4.5s",
+        "pwratio": "1.92 kg/hp",
+        "range": 185
+      },
+      "file_count": 52,
+      "chassis": {
+        "total_mass_kg": 307.0,
+        "inertia_box_whl_m": [
+          0.735,
+          0.584,
+          2.128
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 22.55,
+          "i_pitch_kgm2": 124.58,
+          "i_yaw_kgm2": 129.67
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.261,
+          0.32975
+        ],
+        "driver_eyes_m": [
+          0.00247955,
+          0.589383,
+          -0.222725
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.78,
+          -0.12
+        ],
+        "bumper_cam_m": [
+          0.0,
+          0.651203,
+          2.0
+        ],
+        "fuel_default_l": 9.0,
+        "fuel_max_l": 10.0,
+        "steer_lock_deg": 150.0,
+        "steer_ratio": 4.95,
+        "linear_steer_rod_ratio": 0.001221,
+        "max_wheel_steer_deg": 30.3
+      },
+      "suspension": {
+        "wheelbase_m": 1.545,
+        "cg_location_front_frac": 0.45,
+        "lf_m": 0.8498,
+        "lr_m": 0.6953,
+        "track_front_m": 1.17,
+        "track_rear_m": 1.17,
+        "basey_front_m": -0.028,
+        "basey_rear_m": -0.028,
+        "hub_mass_front_kg": 10.33,
+        "hub_mass_rear_kg": 11.362,
+        "spring_rate_front_nm": 47714.0,
+        "spring_rate_rear_nm": 48643.0,
+        "arb_front_nm": 3000.0,
+        "arb_rear_nm": 9000.0,
+        "static_camber_front_deg": -1.7,
+        "static_camber_rear_deg": -1.2,
+        "toe_out_front_m": 0.0007,
+        "toe_out_rear_m": -0.0007,
+        "cg_height_static_m": 0.2006
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 6,
+        "gear_reverse": -4.556,
+        "gear_ratios": [
+          4.556,
+          3.758,
+          3.001,
+          2.589,
+          2.319,
+          2.0
+        ],
+        "final_ratio": 3.347,
+        "diff_power": 0.51,
+        "diff_coast": 0.29,
+        "diff_preload_nm": 25.0,
+        "shift_up_ms": 70.0,
+        "shift_down_ms": 71.0,
+        "auto_shift_up_rpm": 10800.0,
+        "auto_shift_down_rpm": 6000.0,
+        "has_ers": false
+      },
+      "engine": {
+        "rpm_min": 3600.0,
+        "rpm_limiter": 14000.0,
+        "engine_inertia": 0.0238,
+        "coast_ref_rpm": 14000.0,
+        "coast_ref_torque_nm": 15.0,
+        "lut_peak_torque_nm": 65.0,
+        "lut_peak_torque_rpm": 10000.0,
+        "lut_peak_power_kw": 81.16,
+        "lut_peak_power_rpm": 12500.0
+      },
+      "brakes": {
+        "max_torque_nm": 801.0,
+        "front_share": 0.66,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.158,
+          "rate_nm": 146856.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.115,
+          "friction_limit_angle_deg": 12.5,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 14.0
+        },
+        "rear": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.4046,
+          "rate_nm": 146856.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.115,
+          "friction_limit_angle_deg": 12.5,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 14.0
+        }
+      },
+      "aero": {
+        "wing_count": 6,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              -0.1
+            ]
+          },
+          {
+            "name": "FW",
+            "area_m2": 1.0,
+            "angle_deg": 10.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.15,
+              1.0
+            ]
+          },
+          {
+            "name": "RW",
+            "area_m2": 1.0,
+            "angle_deg": 35.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.5,
+              -1.0
+            ]
+          },
+          {
+            "name": "DIFFUSER",
+            "area_m2": 0.5,
+            "angle_deg": 9.0,
+            "cl_gain": 2.0,
+            "cd_gain": 2.0,
+            "position_cg_m": [
+              0.0,
+              -0.2,
+              -0.8
+            ]
+          },
+          {
+            "name": "VENTURI",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.2,
+              -0.7
+            ]
+          },
+          {
+            "name": "MIRRORS",
+            "area_m2": 0.044,
+            "angle_deg": 0.0,
+            "cl_gain": 0.0,
+            "cd_gain": 0.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "car_id": "madformulateam_mft02_hy",
+      "source": "data/",
+      "name": "MAD Formula Team MFT02 Hybrid",
+      "brand": "MAD Formula Team",
+      "tags": [
+        "#FS",
+        "rwd",
+        "race",
+        "singleseater",
+        "Spain",
+        "Formula Student",
+        "MFT02",
+        "MADFT",
+        "Naomi"
+      ],
+      "ui_specs": {
+        "bhp": "69 bhp",
+        "torque": "60 Nm",
+        "weight": "232 kg",
+        "topspeed": "150 km/h",
+        "acceleration": "0-100km/h in 5.5s",
+        "pwratio": "3.36 kg/hp",
+        "range": 185
+      },
+      "file_count": 58,
+      "chassis": {
+        "total_mass_kg": 307.0,
+        "inertia_box_whl_m": [
+          0.735,
+          0.584,
+          2.128
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 22.55,
+          "i_pitch_kgm2": 124.58,
+          "i_yaw_kgm2": 129.67
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.261,
+          0.32975
+        ],
+        "driver_eyes_m": [
+          0.00247955,
+          0.589383,
+          -0.222725
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.78,
+          -0.12
+        ],
+        "bumper_cam_m": [
+          0.0,
+          0.651203,
+          2.0
+        ],
+        "fuel_default_l": 5.0,
+        "fuel_max_l": 7.0,
+        "steer_lock_deg": 150.0,
+        "steer_ratio": 4.95,
+        "linear_steer_rod_ratio": 0.001221,
+        "max_wheel_steer_deg": 30.3
+      },
+      "suspension": {
+        "wheelbase_m": 1.545,
+        "cg_location_front_frac": 0.45,
+        "lf_m": 0.8498,
+        "lr_m": 0.6953,
+        "track_front_m": 1.17,
+        "track_rear_m": 1.17,
+        "basey_front_m": -0.028,
+        "basey_rear_m": -0.028,
+        "hub_mass_front_kg": 10.33,
+        "hub_mass_rear_kg": 11.362,
+        "spring_rate_front_nm": 47714.0,
+        "spring_rate_rear_nm": 48643.0,
+        "arb_front_nm": 3000.0,
+        "arb_rear_nm": 12000.0,
+        "static_camber_front_deg": -1.7,
+        "static_camber_rear_deg": -1.2,
+        "toe_out_front_m": 0.0007,
+        "toe_out_rear_m": -0.0007,
+        "cg_height_static_m": 0.2006
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 6,
+        "gear_reverse": -4.556,
+        "gear_ratios": [
+          4.556,
+          3.758,
+          3.001,
+          2.589,
+          2.319,
+          2.0
+        ],
+        "final_ratio": 3.636,
+        "diff_power": 0.51,
+        "diff_coast": 0.29,
+        "diff_preload_nm": 25.0,
+        "shift_up_ms": 70.0,
+        "shift_down_ms": 71.0,
+        "auto_shift_up_rpm": 10800.0,
+        "auto_shift_down_rpm": 6000.0,
+        "has_ers": true
+      },
+      "engine": {
+        "rpm_min": 3600.0,
+        "rpm_limiter": 11600.0,
+        "engine_inertia": 0.0238,
+        "coast_ref_rpm": 11600.0,
+        "coast_ref_torque_nm": 9.0,
+        "lut_peak_torque_nm": 53.0,
+        "lut_peak_torque_rpm": 6400.0,
+        "lut_peak_power_kw": 46.08,
+        "lut_peak_power_rpm": 10000.0
+      },
+      "brakes": {
+        "max_torque_nm": 801.0,
+        "front_share": 0.66,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.158,
+          "rate_nm": 146856.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.115,
+          "friction_limit_angle_deg": 12.5,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 14.0
+        },
+        "rear": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.4046,
+          "rate_nm": 146856.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.115,
+          "friction_limit_angle_deg": 12.5,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 14.0
+        }
+      },
+      "aero": {
+        "wing_count": 6,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              -0.1
+            ]
+          },
+          {
+            "name": "FW",
+            "area_m2": 1.0,
+            "angle_deg": 10.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.15,
+              1.0
+            ]
+          },
+          {
+            "name": "RW",
+            "area_m2": 1.0,
+            "angle_deg": 35.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.5,
+              -1.0
+            ]
+          },
+          {
+            "name": "DIFFUSER",
+            "area_m2": 0.5,
+            "angle_deg": 9.0,
+            "cl_gain": 2.0,
+            "cd_gain": 2.0,
+            "position_cg_m": [
+              0.0,
+              -0.2,
+              -0.8
+            ]
+          },
+          {
+            "name": "VENTURI",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.2,
+              -0.7
+            ]
+          },
+          {
+            "name": "MIRRORS",
+            "area_m2": 0.044,
+            "angle_deg": 100.0,
+            "cl_gain": 0.0,
+            "cd_gain": 0.0,
+            "position_cg_m": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "car_id": "madformulateam_mftc3",
+      "source": "data/",
+      "name": "MAD Formula Team MFT C3",
+      "brand": "MAD Formula Team",
+      "tags": [
+        "#FS",
+        "rwd",
+        "race",
+        "singleseater",
+        "Spain",
+        "UC3M",
+        "MADFT"
+      ],
+      "ui_specs": {
+        "bhp": "69 bhp",
+        "torque": "59 Nm",
+        "weight": "243 kg",
+        "topspeed": "145 km/h",
+        "acceleration": "0-100km/h in 4.0s",
+        "pwratio": "3.52 kg/hp",
+        "range": 185
+      },
+      "file_count": 42,
+      "chassis": {
+        "total_mass_kg": 318.0,
+        "inertia_box_whl_m": [
+          1.367,
+          1.18,
+          2.884
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 86.42,
+          "i_pitch_kgm2": 257.31,
+          "i_yaw_kgm2": 269.93
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.3,
+          0.549
+        ],
+        "driver_eyes_m": [
+          0.002495,
+          0.729594,
+          -0.365489
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.92,
+          -0.02
+        ],
+        "bumper_cam_m": [
+          0.0,
+          0.651203,
+          2.1
+        ],
+        "fuel_default_l": 5.0,
+        "fuel_max_l": 6.0,
+        "steer_lock_deg": 100.0,
+        "steer_ratio": -4.1,
+        "linear_steer_rod_ratio": 0.000871,
+        "max_wheel_steer_deg": 24.39
+      },
+      "suspension": {
+        "wheelbase_m": 1.58,
+        "cg_location_front_frac": 0.462,
+        "lf_m": 0.85,
+        "lr_m": 0.73,
+        "track_front_m": 1.17,
+        "track_rear_m": 1.17,
+        "basey_front_m": -0.0721,
+        "basey_rear_m": -0.0721,
+        "hub_mass_front_kg": 11.33,
+        "hub_mass_rear_kg": 12.362,
+        "spring_rate_front_nm": 52370.0,
+        "spring_rate_rear_nm": 42570.0,
+        "arb_front_nm": 17000.0,
+        "arb_rear_nm": 2100.0,
+        "static_camber_front_deg": -2.1,
+        "static_camber_rear_deg": -1.7,
+        "toe_out_front_m": 0.0012,
+        "toe_out_rear_m": -0.0021,
+        "cg_height_static_m": 0.1565
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 6,
+        "gear_reverse": -5.15,
+        "gear_ratios": [
+          5.15,
+          3.75,
+          3.0,
+          2.59,
+          2.32,
+          1.84
+        ],
+        "final_ratio": 3.64,
+        "diff_power": 0.51,
+        "diff_coast": 0.29,
+        "diff_preload_nm": 25.0,
+        "shift_up_ms": 130.0,
+        "shift_down_ms": 180.0,
+        "auto_shift_up_rpm": 10800.0,
+        "auto_shift_down_rpm": 6000.0,
+        "has_ers": false
+      },
+      "engine": {
+        "rpm_min": 4000.0,
+        "rpm_limiter": 11600.0,
+        "engine_inertia": 0.0238,
+        "coast_ref_rpm": 10200.0,
+        "coast_ref_torque_nm": 24.0,
+        "lut_peak_torque_nm": 53.0,
+        "lut_peak_torque_rpm": 6400.0,
+        "lut_peak_power_kw": 46.08,
+        "lut_peak_power_rpm": 10000.0
+      },
+      "brakes": {
+        "max_torque_nm": 606.0,
+        "front_share": 0.68,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.158,
+          "rate_nm": 142291.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 13.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        },
+        "rear": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.4046,
+          "rate_nm": 142291.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        }
+      },
+      "aero": {
+        "wing_count": 4,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.21,
+              0.21
+            ]
+          },
+          {
+            "name": "FRONT",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.13,
+              1.36
+            ]
+          },
+          {
+            "name": "REAR",
+            "area_m2": 1.0,
+            "angle_deg": 12.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.6,
+              -0.6
+            ]
+          },
+          {
+            "name": "DIFFUSER",
+            "area_m2": 1.0,
+            "angle_deg": 3.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.17,
+              -0.55
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "car_id": "madformulateam_mftc3_evo",
+      "source": "data/",
+      "name": "MAD Formula Team MFT C3 EVO",
+      "brand": "MAD Formula Team",
+      "tags": [
+        "#FS",
+        "rwd",
+        "race",
+        "singleseater",
+        "Spain",
+        "UC3M",
+        "MADFT",
+        "evo"
+      ],
+      "ui_specs": {
+        "bhp": "121 bhp",
+        "torque": "72 Nm",
+        "weight": "243 kg",
+        "topspeed": "170 km/h",
+        "acceleration": "0-100km/h in 3.5s",
+        "pwratio": "2.01 kg/hp",
+        "range": 185
+      },
+      "file_count": 42,
+      "chassis": {
+        "total_mass_kg": 318.0,
+        "inertia_box_whl_m": [
+          1.367,
+          1.18,
+          2.884
+        ],
+        "inertia_cuboid": {
+          "i_roll_kgm2": 86.42,
+          "i_pitch_kgm2": 257.31,
+          "i_yaw_kgm2": 269.93
+        },
+        "graphics_offset_m": [
+          0.0,
+          -0.3,
+          0.549
+        ],
+        "driver_eyes_m": [
+          0.002495,
+          0.729594,
+          -0.365489
+        ],
+        "bonnet_cam_m": [
+          0.0,
+          0.92,
+          -0.02
+        ],
+        "bumper_cam_m": [
+          0.0,
+          0.651203,
+          2.1
+        ],
+        "fuel_default_l": 5.0,
+        "fuel_max_l": 6.0,
+        "steer_lock_deg": 100.0,
+        "steer_ratio": -4.1,
+        "linear_steer_rod_ratio": 0.000871,
+        "max_wheel_steer_deg": 24.39
+      },
+      "suspension": {
+        "wheelbase_m": 1.58,
+        "cg_location_front_frac": 0.462,
+        "lf_m": 0.85,
+        "lr_m": 0.73,
+        "track_front_m": 1.17,
+        "track_rear_m": 1.17,
+        "basey_front_m": -0.0721,
+        "basey_rear_m": -0.0721,
+        "hub_mass_front_kg": 11.33,
+        "hub_mass_rear_kg": 12.362,
+        "spring_rate_front_nm": 52370.0,
+        "spring_rate_rear_nm": 42570.0,
+        "arb_front_nm": 17000.0,
+        "arb_rear_nm": 2100.0,
+        "static_camber_front_deg": -2.1,
+        "static_camber_rear_deg": -1.7,
+        "toe_out_front_m": 0.0012,
+        "toe_out_rear_m": -0.0021,
+        "cg_height_static_m": 0.1565
+      },
+      "drivetrain": {
+        "traction_type": "RWD",
+        "gear_count": 6,
+        "gear_reverse": -5.15,
+        "gear_ratios": [
+          5.15,
+          3.75,
+          3.0,
+          2.59,
+          2.32,
+          1.97
+        ],
+        "final_ratio": 3.21,
+        "diff_power": 0.51,
+        "diff_coast": 0.29,
+        "diff_preload_nm": 25.0,
+        "shift_up_ms": 130.0,
+        "shift_down_ms": 180.0,
+        "auto_shift_up_rpm": 10800.0,
+        "auto_shift_down_rpm": 6000.0,
+        "has_ers": false
+      },
+      "engine": {
+        "rpm_min": 4000.0,
+        "rpm_limiter": 14000.0,
+        "engine_inertia": 0.0238,
+        "coast_ref_rpm": 12500.0,
+        "coast_ref_torque_nm": 47.0,
+        "lut_peak_torque_nm": 65.0,
+        "lut_peak_torque_rpm": 10000.0,
+        "lut_peak_power_kw": 81.16,
+        "lut_peak_power_rpm": 12500.0
+      },
+      "brakes": {
+        "max_torque_nm": 606.0,
+        "front_share": 0.65,
+        "handbrake_torque_nm": 0.0,
+        "cockpit_adjustable": 1
+      },
+      "tyres": {
+        "front": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.158,
+          "rate_nm": 142291.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 13.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        },
+        "rear": {
+          "name": "Hoosier R25B",
+          "width_m": 0.1905,
+          "radius_m": 0.2286,
+          "rim_radius_m": 0.1397,
+          "angular_inertia": 0.4046,
+          "rate_nm": 142291.0,
+          "dy0": 1.6363,
+          "dx0": 1.7065,
+          "fz0_n": 1112.0,
+          "ls_expy": 0.71,
+          "ls_expx": 0.71,
+          "relaxation_length_m": 0.09721,
+          "friction_limit_angle_deg": 8.0,
+          "pressure_static_psi": 12.0,
+          "pressure_ideal_psi": 16.0
+        }
+      },
+      "aero": {
+        "wing_count": 4,
+        "wings": [
+          {
+            "name": "BODY",
+            "area_m2": 1.0,
+            "angle_deg": 0.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.21,
+              0.21
+            ]
+          },
+          {
+            "name": "FRONT",
+            "area_m2": 1.0,
+            "angle_deg": 6.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.13,
+              1.36
+            ]
+          },
+          {
+            "name": "REAR",
+            "area_m2": 1.0,
+            "angle_deg": 12.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              0.6,
+              -0.6
+            ]
+          },
+          {
+            "name": "DIFFUSER",
+            "area_m2": 1.0,
+            "angle_deg": 3.0,
+            "cl_gain": 1.0,
+            "cd_gain": 1.0,
+            "position_cg_m": [
+              0.0,
+              -0.17,
+              -0.55
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "file": "FSK-2026-Endurance.json",
+      "name": "FSK 2026 Endurance",
+      "cones_total": 373,
+      "sides": {
+        "right": 197,
+        "center": 21,
+        "left": 155
+      },
+      "length_m": 870.1,
+      "closed": true,
+      "projection": {
+        "lat0": 35.29215989591741,
+        "lng0": 126.5745131515104,
+        "mlat": 110540,
+        "mlng": 90861.23791785716
+      }
+    },
+    {
+      "file": "FSK-2026-Skidpad.json",
+      "name": "FSK 2026 Skidpad",
+      "cones_total": 88,
+      "sides": {
+        "left": 44,
+        "right": 42,
+        "center": 2
+      },
+      "length_m": 252.4,
+      "closed": false,
+      "projection": {
+        "lat0": 35.2922852047307,
+        "lng0": 126.57437140068065,
+        "mlat": 110540,
+        "mlng": 90861.09725813434
+      }
+    }
+  ]
+}

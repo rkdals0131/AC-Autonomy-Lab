@@ -1,21 +1,21 @@
 {
   "preset_id": "fsk_e_ucm2016",
   "car_id": "ucm_2016",
-  "vehicle_class": "e_formula_awd",
+  "vehicle_class": "e_formula_ers_rwd",
   "vehicle": {
-    "wheelbase_m": 1.56,
-    "track_front_m": 1.20,
-    "track_rear_m": 1.18,
-    "cg_location": 0.46,
-    "mass_kg": 290.0,
-    "steer_lock_deg": 120.0,
-    "steer_ratio": 5.0,
-    "max_wheel_steer_deg": 24.0,
-    "tyre_radius_m": 0.228,
+    "wheelbase_m": 1.55,
+    "track_front_m": 1.10,
+    "track_rear_m": 1.10,
+    "cg_location": 0.483,
+    "mass_kg": 288.0,
+    "steer_lock_deg": 105.0,
+    "steer_ratio": 4.7,
+    "max_wheel_steer_deg": 22.34,
+    "tyre_radius_m": 0.2324,
     "gear_count": 1,
     "auto_shift": false,
-    "shift_up_rpm": 18000.0,
-    "shift_down_rpm": 4000.0
+    "shift_up_rpm": 1800.0,
+    "shift_down_rpm": 20.0
   },
   "sensors": {
     "show_mounts_3d": true,
