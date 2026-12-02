@@ -84,7 +84,7 @@ EVENTS = ("auto", "circuit", "skidpad", "accel", "launch")
 def make_course(track_id: str, vehicle: VehicleInfo, laps: int = 1, objective: str = "sum",
                 start_offset_m: float = 6.0, slalom: str = "alternate", reverse: bool | None = None,
                 event: str = "auto", accel_length_m: float | None = None, driver: str = "path",
-                scoring: str = "fs"):
+                scoring: str = "fs", transitions: str = "tangent"):
     """track_id: a tracks/<id>.json, or synthetic 'oval', 'skidpad_std', 'accel_std'.
     event 'auto' picks from the id; 'launch' is a short straight sprint on a skidpad map's entry axis."""
     tid = track_id.lower()
@@ -98,6 +98,6 @@ def make_course(track_id: str, vehicle: VehicleInfo, laps: int = 1, objective: s
         geo = SkidpadGeometry.standard() if tid == "skidpad_std" else SkidpadGeometry.load(track_id)
         if event == "launch":
             return AccelCourse.launch_on_skidpad(geo, vehicle, length_m=accel_length_m or 20.0)
-        return SkidpadCourse(geo, vehicle, driver=driver, scoring=scoring)
+        return SkidpadCourse(geo, vehicle, driver=driver, scoring=scoring, transitions=transitions)
     track = oval_track() if tid == "oval" else Track.load(track_id, reverse=reverse)
     return CircuitCourse(track, vehicle, laps, objective, start_offset_m, slalom)

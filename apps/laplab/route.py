@@ -94,8 +94,27 @@ class Route:
         return np.stack([-self.seg_dir[:, 1], self.seg_dir[:, 0]], axis=1)
 
 
+def clothoid(h0: float, k0: float, k1: float, length: float, n: int = 2000):
+    """Clothoid from the origin with heading h0, curvature linear from k0 to k1 over `length`.
+    Returns (s, x, y, heading, curvature) sampled at n + 1 points (trapezoidal integration)."""
+    s = np.linspace(0.0, length, n + 1)
+    dk = (k1 - k0) / length if length > 0 else 0.0
+    h = h0 + k0 * s + 0.5 * dk * s * s
+    ds = length / n
+    c, sn = np.cos(h), np.sin(h)
+    x = np.concatenate([[0.0], np.cumsum(0.5 * (c[1:] + c[:-1]) * ds)])
+    y = np.concatenate([[0.0], np.cumsum(0.5 * (sn[1:] + sn[:-1]) * ds)])
+    return s, x, y, h, k0 + dk * s
+
+
+def clothoid_end(h0: float, k0: float, k1: float, length: float) -> tuple[np.ndarray, float]:
+    _, x, y, h, _ = clothoid(h0, k0, k1, length)
+    return np.array([x[-1], y[-1]]), float(h[-1])
+
+
 class RouteBuilder:
-    """Concatenates lines and arcs sampled every `step` metres, keeping the exact curvature of each piece."""
+    """Concatenates lines, arcs and clothoids sampled every `step` metres, keeping the exact curvature of each
+    piece."""
 
     def __init__(self, x: float, y: float, step: float = 0.25):
         self.pts = [(x, y)]
@@ -131,6 +150,17 @@ class RouteBuilder:
             a = a0 + sweep_rad * k / n
             self.pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
             self.kappa.append(kap)
+        return self
+
+    def clothoid(self, h0: float, k0: float, k1: float, length: float) -> "RouteBuilder":
+        """Clothoid from the current end point with heading h0 and curvature linear from k0 to k1."""
+        p0 = self.end
+        s, x, y, _, k = clothoid(h0, k0, k1, length)
+        n = max(1, int(math.ceil(length / self.step)))
+        for j in range(1, n + 1):
+            sj = length * j / n
+            self.pts.append((p0[0] + float(np.interp(sj, s, x)), p0[1] + float(np.interp(sj, s, y))))
+            self.kappa.append(float(np.interp(sj, s, k)))
         return self
 
     def build(self, name: str = "route") -> Route:

@@ -240,6 +240,28 @@ class SkidpadTests(unittest.TestCase):
         self.assertLess(sum(b["lap_times"]), sum(a["lap_times"]))  # cones may cost it back: the tuner's trade-off
         self.assertAlmostEqual(b["cost"], sum(b["lap_times"]) / 2 + 0.2 * len(b["cones_hit"]), places=3)
 
+    def test_clothoid_transitions_are_continuous(self):
+        from skidpad import SkidpadCourse, SkidpadGeometry
+        geo = SkidpadGeometry.standard()
+        for line in (0.0, 0.5, 1.0):
+            c = SkidpadCourse(geo, self.env.vehicle, scoring="ksae", transitions="clothoid")
+            p = c.path({"line": line})
+            r = c.radius(line)
+            gaps = np.hypot(*np.diff(p.xy, axis=0).T)
+            self.assertLess(float(gaps.max()), 0.26)
+            # heading changes by at most kappa * step between samples: no corners
+            dh = np.abs(np.angle(np.exp(1j * np.diff(p.seg_heading))))
+            self.assertLess(float(dh.max()), 0.26 / r + 1e-3)
+            # curvature: no steps (a tangent join jumps by 1/r at the entry and 2/r at the crossover)
+            self.assertLess(float(np.abs(np.diff(p.curvature)).max()), 0.25 / r)
+            self.assertAlmostEqual(float(p.curvature.min()), -1.0 / r, places=6)
+            self.assertAlmostEqual(float(p.curvature.max()), 1.0 / r, places=6)
+            self.assertTrue(all(c.inside_lanes(x, y, slack=0.0) for x, y in p.xy[::4]))
+            self.assertTrue(all(L > 1.0 for L in p.clothoid_lengths))
+            res = run_episode(self.env, PathDriver(p, self.env.vehicle, default_params()), c.make_timer(p),
+                              c.start_pose(p), EpisodeConfig(traj_hz=0))
+            self.assertEqual(res["status"], "ok", res)
+
     def test_ksae_scoring_times_the_whole_run(self):
         from skidpad import SkidpadCourse, SkidpadGeometry
         geo = SkidpadGeometry.standard()

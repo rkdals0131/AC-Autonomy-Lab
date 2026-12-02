@@ -16,8 +16,15 @@ The rules' layout figure is not in the documents we have, so which of the two KS
 Lines are crossed by base_link (rear axle), not the car's front; with similar speeds at both lines the offset
 cancels.
 
-Driving line: concentric circles of radius r_p in both lanes, joined by the internal common tangent through
-the crossing (needs r_p < half the centre distance), entered and left by tangent lines.
+Driving line: concentric circles of radius r_p in both lanes (needs r_p < half the centre distance). Transitions
+(`transitions`):
+- "tangent": the internal common tangent through the crossing, tangent entry and exit lines. The curvature jumps
+  (0 -> -1/r at the entry, -1/r -> +1/r at the crossover), which a car cannot follow: its yaw rate needs time to
+  reverse, so it runs wide after each transition.
+- "clothoid": the curvature changes linearly with distance. Entry: straight along the axis, then a clothoid
+  0 -> -1/r into the right circle; crossover: one S-shaped clothoid -1/r -> +1/r with its inflection on the
+  crossing; exit: clothoid +1/r -> 0 onto the axis. The lengths follow from the gap between the circles (or the
+  axis and a circle): about 6 m per half for r = 8.7 m.
 """
 from __future__ import annotations
 
@@ -29,7 +36,7 @@ from pathlib import Path
 import numpy as np
 
 from driver import Obs, VehicleInfo
-from route import Route, RouteBuilder
+from route import Route, RouteBuilder, clothoid_end
 from track import TRACKS_DIR, wrap_pi
 
 
@@ -149,6 +156,59 @@ def _ang(c: np.ndarray, p: np.ndarray) -> float:
     return math.atan2(p[1] - c[1], p[0] - c[0])
 
 
+def _left(h: float) -> np.ndarray:
+    return np.array([-math.sin(h), math.cos(h)])
+
+
+def _entry_clothoid(start: np.ndarray, h: float, c: np.ndarray, r: float, sense: float) -> tuple[float, float]:
+    """Straight from `start` with heading h, then a clothoid 0 -> sense/r (sense +1 ccw, -1 cw) that ends on the
+    circle (c, r) with its heading. Returns (straight length, clothoid length)."""
+    fwd, lat = np.array([math.cos(h), math.sin(h)]), _left(h)
+    want = float((c - start) @ lat)   # lateral offset of the centre from the straight (sense side)
+
+    def centre(L: float) -> np.ndarray:
+        p, he = clothoid_end(h, 0.0, sense / r, L)
+        return p + sense * r * _left(he)
+
+    lo, hi = 1e-6, math.pi * r            # lateral offset grows with L from sense*r
+    if sense * (float(centre(lo) @ lat) - want) > 0:
+        raise ValueError("circle too close to the straight for a clothoid entry")
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if sense * (float(centre(mid) @ lat) - want) < 0:
+            lo = mid
+        else:
+            hi = mid
+    L = 0.5 * (lo + hi)
+    straight = float((c - start) @ fwd) - float(centre(L) @ fwd)
+    return straight, L
+
+
+def _s_clothoid(X: np.ndarray, c_to: np.ndarray, r: float, h_guess: float) -> tuple[float, float]:
+    """Point-symmetric S clothoid with its inflection on X: half length L and inflection heading h such that the
+    half from X (curvature 0 -> +1/r, counter-clockwise) ends tangent to the circle (c_to, r)."""
+    def err(v):
+        h, L = v
+        p, he = clothoid_end(h, 0.0, 1.0 / r, L)
+        return X + p + r * _left(he) - c_to
+
+    v = np.array([h_guess, math.sqrt(max(24.0 * r * max(float(np.linalg.norm(c_to - X)) - r, 1e-4), 1e-6))])
+    for _ in range(40):
+        e = err(v)
+        if float(np.linalg.norm(e)) < 1e-9:
+            break
+        J = np.zeros((2, 2))
+        for k in range(2):
+            dv = np.zeros(2)
+            dv[k] = 1e-6
+            J[:, k] = (err(v + dv) - e) / 1e-6
+        v = v - np.linalg.solve(J, e)
+        v[1] = max(v[1], 1e-3)
+    if float(np.linalg.norm(err(v))) > 1e-6:
+        raise ValueError("no S clothoid through the crossing")
+    return float(v[0]), float(v[1])
+
+
 class SkidpadCourse:
     kind = "skidpad"
     param_names = ["line", "a_lat", "ramp0", "dip0", "t_preview", "la_min", "la_gain", "k_cte", "kp_speed", "k_us",
@@ -164,9 +224,13 @@ class SkidpadCourse:
     STAGE_M = 15.0    # ksae: front of the car this far before the start line
 
     def __init__(self, geo: SkidpadGeometry, vehicle: VehicleInfo, clearance_m: float = 0.10,
-                 cone_radius_m: float = 0.12, run_out_m: float = 25.0, driver: str = "path", scoring: str = "fs"):
+                 cone_radius_m: float = 0.12, run_out_m: float = 25.0, driver: str = "path", scoring: str = "fs",
+                 transitions: str = "tangent"):
         if scoring not in self.SCORINGS:
             raise ValueError(f"scoring must be one of {self.SCORINGS}")
+        if transitions not in ("tangent", "clothoid"):
+            raise ValueError("transitions must be 'tangent' or 'clothoid'")
+        self.transitions = transitions
         self.geo, self.vehicle = geo, vehicle
         self.driver = driver
         self.scoring = scoring
@@ -208,6 +272,12 @@ class SkidpadCourse:
         r = round(self.radius(params.get("line", 0.0)), 4)
         if r in self._cache:
             return self._cache[r]
+        if self.transitions == "clothoid":
+            route = self._clothoid_path(r)
+            if len(self._cache) > 64:
+                self._cache.clear()
+            self._cache[r] = route
+            return route
         g = self.geo
         cR, cL, X, F = g.c_right, g.c_left, g.crossing, g.finish
         t_in = _tangent_point(cR, r, self.start_pt, ccw=False, arriving=True)
@@ -239,6 +309,49 @@ class SkidpadCourse:
         self._cache[r] = route
         return route
 
+    def _clothoid_path(self, r: float) -> Route:
+        g = self.geo
+        cR, cL, X, F, fwd = g.c_right, g.c_left, g.crossing, g.finish, g.forward
+        hf = math.atan2(fwd[1], fwd[0])
+        S = X + float((self.start_pt - X) @ fwd) * fwd          # start, on the axis
+        Fa = X + float((F - X) @ fwd) * fwd                     # finish, on the axis
+        # entry: straight along the axis, clothoid 0 -> -1/r into the right circle (clockwise)
+        ls_in, L_in = _entry_clothoid(S, hf, cR, r, -1.0)
+        # exit, built backwards: from the finish against the axis, clockwise into the left circle
+        ls_out, L_out = _entry_clothoid(Fa, hf + math.pi, cL, r, -1.0)
+        p_rev, h_rev = clothoid_end(hf + math.pi, 0.0, -1.0 / r, L_out)
+        e_out = Fa - ls_out * fwd + p_rev                       # where the exit clothoid leaves the left circle
+        h_out = h_rev + math.pi
+        # crossover: S clothoid with its inflection on X; guess = direction of the internal tangent
+        q1 = _tangent_point(cR, r, X, ccw=False, arriving=False)
+        q2 = _tangent_point(cL, r, X, ccw=True, arriving=True)
+        h_x, L_x = _s_clothoid(X, cL, r, math.atan2(*(q2 - q1)[::-1]))
+        p_half, h_half = clothoid_end(h_x, 0.0, 1.0 / r, L_x)
+        s1, h_s1 = X - p_half, h_half                           # start of the S (point reflection of its end)
+        e_in, _ = clothoid_end(hf, 0.0, -1.0 / r, L_in)
+        e_in = S + ls_in * fwd + e_in                           # end of the entry clothoid, on the right circle
+
+        def two_laps(a: float) -> float:
+            return a + (2 * math.pi if a > math.pi else 4 * math.pi)
+
+        b = RouteBuilder(*S, step=0.25)
+        b.line_to(*(S + ls_in * fwd))
+        s_right = b.length
+        b.clothoid(hf, 0.0, -1.0 / r, L_in)
+        b.arc(cR[0], cR[1], -two_laps((_ang(cR, e_in) - _ang(cR, s1)) % (2 * math.pi)))
+        s_cross = b.length + L_x
+        b.clothoid(h_s1, -1.0 / r, 1.0 / r, 2.0 * L_x)
+        b.arc(cL[0], cL[1], two_laps((_ang(cL, e_out) - _ang(cL, X + p_half)) % (2 * math.pi)))
+        b.clothoid(h_out, 1.0 / r, 0.0, L_out)
+        b.line_to(*Fa)
+        b.line_to(*(Fa + self.run_out_m * fwd))
+        route = b.build(name=f"skidpad r={r:.2f} clothoid")
+        lap = 2 * math.pi * r
+        route.ramp_windows = [("ramp0", s_right, s_right + self.RAMP_END * lap, False),
+                              ("dip0", s_cross, s_cross + self.RAMP_END * lap, True)]
+        route.clothoid_lengths = (L_in, 2.0 * L_x, L_out)
+        return route
+
     def start_pose(self, path: Route) -> tuple[float, float, float]:
         x, y, yaw = path.pose_at(0.0)
         return x, y, yaw
@@ -255,7 +368,7 @@ class SkidpadCourse:
 
     def meta(self) -> dict:
         g = self.geo
-        return {"event": "skidpad", "driver": self.driver, "scoring": self.scoring, "start_line_m": self.start_line,
+        return {"event": "skidpad", "driver": self.driver, "scoring": self.scoring, "transitions": self.transitions, "start_line_m": self.start_line,
                 "finish_line_m": self.finish_line, "cone_penalty_s": self.cone_penalty, "c_right": g.c_right.round(3).tolist(), "c_left": g.c_left.round(3).tolist(),
                 "r_inner": round(g.r_inner, 3), "r_outer": round(g.r_outer, 3), "half_d": round(g.half_d, 3),
                 "r_path_range": [round(self.r_min, 3), round(self.r_max, 3)]}
