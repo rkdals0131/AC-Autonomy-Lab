@@ -232,7 +232,9 @@ local function startTeleport(req)
   dir:normalize()
 
   local api = ipc.SIMAPI_SET_CAR_POSITION
-  local ok, err = pcall(P.setCarPosition, 0, req.pos, dir)
+  -- Verified in-game (CSP 0.2.11): the car ends up facing opposite to the `dir` given to
+  -- setCarPosition, so pass the reversed vector. Verification below still uses the intended dir.
+  local ok, err = pcall(P.setCarPosition, 0, req.pos, VEC3(-dir.x, 0, -dir.z))
   if not ok then
     return finish(req, ipc.SIMRES_ERROR, api, 'setCarPosition: ' .. shortErr(err))
   end

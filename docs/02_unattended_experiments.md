@@ -34,7 +34,7 @@ pixi run night -- --mock --plan experiments/plans/fsk_skidpad_lateral.json --all
 1. 아래 2장의 PC 점검을 마칩니다.
 2. AC를 실행하고, 계획의 트랙(`track_id`)과 차량(`car_id`)으로 Practice 세션에 들어갑니다.
    - CSP Lua 앱 `AC Autonomy Bridge`가 켜져 있어야 합니다.
-   - 앱 창의 `SimCmd:` 줄에서 `physics.allowed`와 `resetAllowed`를 확인합니다 (5장 참고).
+   - 앱 창의 `SimCmd:` 줄에서 sim-command 채널이 살아 있는지 확인합니다. 실제 게임에서 쓸 수 있는 리셋은 teleport뿐입니다 (5장 참고).
 3. 계획의 안전 영역을 게임 안에서 검증하고 `"safe_area_validated_in_game": true`로 바꿉니다 (4장).
 4. 다른 relay(런처 포함)와 `baseline_driver`를 종료합니다. 수퍼바이저는 이들이 켜져 있으면 시작을 거부합니다.
 5. 실행합니다.
@@ -203,19 +203,19 @@ WAIT_STATE → [RESET] → ARM → PREP → EXCITE → RECOVER → DISARM → �
   - `experiment_runner_e2e_test`
   - `supervisor_mock_smoke_test`
 
+### 게임에서 확인됨 (2026-12-02, CSP 0.2.11, 오프라인 Practice, FSK 2026 Skidpad, ucm_2016)
+
+- **Lua 로딩:** `sim_commands.lua`가 오류 없이 로드되고, 능력 탐지가 `/ac/sim/capabilities`로 나옵니다. 파일을 바꾸면 CSP가 앱을 자동으로 다시 불러옵니다.
+- **앱 스크립트에서 쓸 수 있는 함수:** `physics.setCarPosition`, `physics.setCarVelocity`, `physics.resetCarState`, `ac.restartAssettoCorsa`(탐지만 하고 호출하지 않음).
+- **앱 스크립트에 없는 함수:** `ac.resetCar`, `ac.isCarResetAllowed`, `ac.tryToRestartSession`, `ac.tryToTeleportToPits`, `physics.allowed`. 그래서 실제 게임에서는 **리셋 방법이 teleport 하나뿐**입니다. `reset_to_track`과 `restart_session` 폴백은 능력 탐지에서 빠지고 시도되지 않습니다. teleport가 계속 실패하면 러너는 `reset_failed`로 일시정지합니다.
+- **teleport:** 정지한 차를 2 m 앞으로 옮겼을 때 결과 `OK`(3프레임 만에 확인). 1.5초 뒤 목표와의 오차는 0.03 m, 방향 오차 0°, 속도 0이었습니다.
+  - CSP의 `physics.setCarPosition(car, pos, dir)`은 차를 `dir`의 **반대 방향**으로 놓습니다. `sim_commands.lua`는 뒤집은 벡터를 넘깁니다. 고치기 전에는 차가 180° 돌아간 채로 놓이고 몇 초간 미끄러졌습니다.
+  - `/ac/sim/command_result`의 `final_position`은 `car.position`(차체 원점)이라 base_link(뒤차축)와 축 방향으로 1 m 안팎 다릅니다.
+- **브리지 PID와 QPC:** CSP에서는 `ffi.C`의 Win32 호출이 되지 않아 `producer_pid`가 0이고 QPC 시각 정렬도 꺼져 있습니다. mock의 게임 감지는 PID 대신 프레임 갱신을 봅니다.
+
 ### 게임에서 반드시 확인해야 함 (미검증)
 
-- **Lua 코드:** Lua 인터프리터 없이 사람이 검토만 했습니다.
-  - 대상은 `sim_commands.lua`와 브리지 연동부입니다.
-  - 처음 실행할 때 CSP Lua 콘솔과 앱 창의 `SimCmd:` 줄에서 오류가 없는지 봅니다.
-- **`physics.setCarPosition` (teleport):**
-  - 앱 스크립트에서 허용되는지 확인합니다 (`physics.allowed()`). 온라인·일부 세션에서는 막힙니다.
-  - teleport 직후 차가 튀거나 지면에 박히지 않는지 봅니다.
-  - `physics.resetCarState`로 속도가 0이 되는지 봅니다.
-- **`ac.resetCar()` / `ac.isCarResetAllowed()`:**
-  - 트랙 복귀가 실제로 어디에 내려놓는지 확인합니다. 보통 가장 가까운 트랙 위치입니다.
-  - 내려놓은 위치에서 TRANSFER가 경로에 합류할 수 있는지 봅니다.
-- **`ac.tryToRestartSession()`:** 세션 재시작 후 스폰 위치(피트·그리드)와, 재시작 동안 Lua 상태와 epoch가 어떻게 되는지 확인합니다.
+- **teleport 직후 바로 기동:** 움직이던 차, 경사·연석 위, 트랙 밖에서 돌아오는 teleport는 아직 시험하지 않았습니다.
 - **정지 상태의 클러치·시동 꺼짐:**
   - 정지 출발(`full_throttle`, `start_speed_mps: 0`)이 실제 차량에서 되는지 봅니다.
   - `coast_down`의 `driveline` (clutch / neutral / in_gear)이 의도대로 동작하는지 봅니다.
