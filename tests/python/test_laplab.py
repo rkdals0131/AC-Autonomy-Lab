@@ -240,6 +240,21 @@ class SkidpadTests(unittest.TestCase):
         self.assertLess(sum(b["lap_times"]), sum(a["lap_times"]))  # cones may cost it back: the tuner's trade-off
         self.assertAlmostEqual(b["cost"], sum(b["lap_times"]) / 2 + 0.2 * len(b["cones_hit"]), places=3)
 
+    def test_friction_circle_profile_brakes_before_the_turn(self):
+        from driver import speed_profile
+        from route import RouteBuilder
+        b = RouteBuilder(0.0, 0.0)
+        b.line_to(40.0, 0.0)
+        b.clothoid(0.0, 0.0, 0.1, 10.0)
+        r = b.build("clothoid corner")
+        plain = speed_profile(r, 10.0, 6.0, 8.0, 30.0)
+        fc = speed_profile(r, 10.0, 6.0, 8.0, 30.0, friction_circle=True)
+        self.assertTrue(np.all(fc <= plain + 1e-9))
+        end = r.s[-1]
+        self.assertAlmostEqual(float(fc[-1]), float(plain[-1]), places=6)          # at the grip limit: the same
+        mid = np.searchsorted(r.s, end - 5.0)
+        self.assertLess(float(fc[mid]), float(plain[mid]) - 0.05)                # inside the turn-in: slower
+
     def test_clothoid_transitions_are_continuous(self):
         from skidpad import SkidpadCourse, SkidpadGeometry
         geo = SkidpadGeometry.standard()

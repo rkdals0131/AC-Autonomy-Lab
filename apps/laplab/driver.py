@@ -146,25 +146,39 @@ class DriverState:
     v_target: float = 0.0
 
 
+FC_FLOOR = 0.2   # friction-circle profile: at least this share of a_brake / a_acc stays available
+
+
 def speed_profile(track, a_lat, a_acc: float, a_brake: float, v_max: float,
-                  v_min: float = 3.0) -> np.ndarray:
+                  v_min: float = 3.0, friction_circle: bool = False) -> np.ndarray:
     """Speed profile: grip limit sqrt(a_lat/|k|), then braking (backward) and acceleration (forward) passes.
-    Closed tracks wrap around; open routes start from v_min and end free."""
+    Closed tracks wrap around; open routes start from v_min and end free.
+    friction_circle: while cornering, braking and acceleration only get what the friction circle leaves,
+    a * sqrt(1 - (v^2 |k| / a_lat)^2) (at least FC_FLOOR * a). Matters where the curvature builds up gradually
+    (clothoids): without it the profile brakes late, at full a_brake, inside the turn-in."""
     k = np.abs(track.curvature)
     v = np.minimum(v_max, np.sqrt(a_lat / np.maximum(k, 1e-6)))
     v = np.maximum(v, v_min)
     n, ds = track.n, track.seg_len
+    a_lat_arr = np.broadcast_to(np.asarray(a_lat, dtype=float), (n,))
+
+    def share(vj: float, j: int) -> float:
+        if not friction_circle:
+            return 1.0
+        u = min(1.0, vj * vj * k[j] / max(a_lat_arr[j], 1e-6))
+        return max(FC_FLOOR, math.sqrt(max(0.0, 1.0 - u * u)))
+
     closed = getattr(track, "closed", True)
     for _ in range(2 if closed else 1):  # twice around so the wrap-around is consistent
         for i in range(n - 1 if closed else n - 2, -1, -1):
             j = (i + 1) % n
-            v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2.0 * a_brake * ds[i]))
+            v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2.0 * a_brake * share(v[j], j) * ds[i]))
     if not closed:
         v[0] = min(v[0], v_min)
     for _ in range(2 if closed else 1):
         for i in (range(n) if closed else range(1, n)):
             j = (i - 1) % n
-            v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2.0 * a_acc * ds[j]))
+            v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2.0 * a_acc * share(v[j], j) * ds[j]))
     return v
 
 
@@ -202,11 +216,12 @@ class PathDriver:
                 a = np.minimum(a, p["a_lat"] * scale)
             return a
 
-        prof = speed_profile(track, a_lat_with(windows), p["a_acc"], p["a_brake"], p["v_max"])
+        fc = bool(getattr(track, "friction_circle", False))
+        prof = speed_profile(track, a_lat_with(windows), p["a_acc"], p["a_brake"], p["v_max"], friction_circle=fc)
         for w in windows:
             if w[3]:
                 free = speed_profile(track, a_lat_with([x for x in windows if x is not w]), p["a_acc"], p["a_brake"],
-                                     p["v_max"])
+                                     p["v_max"], friction_circle=fc)
                 prof = np.where(track.s < w[1], free, prof)
         return prof
 

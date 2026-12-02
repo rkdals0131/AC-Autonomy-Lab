@@ -350,6 +350,7 @@ class SkidpadCourse:
         route.ramp_windows = [("ramp0", s_right, s_right + self.RAMP_END * lap, False),
                               ("dip0", s_cross, s_cross + self.RAMP_END * lap, True)]
         route.clothoid_lengths = (L_in, 2.0 * L_x, L_out)
+        route.friction_circle = True     # speed profile: brake/accelerate within the friction circle
         return route
 
     def start_pose(self, path: Route) -> tuple[float, float, float]:
