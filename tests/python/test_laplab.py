@@ -329,6 +329,24 @@ class TrimIlcTests(unittest.TestCase):
         self.assertTrue(np.allclose(new["dk"][mid], -0.5 * 0.2 / 36.0, atol=1e-6))  # left of the path: turn right
         self.assertAlmostEqual(stats["e_rms"], 0.2, places=6)
 
+    def test_ilc_cuts_speed_where_the_front_is_saturated(self):
+        from ilc import ilc_update
+        s = np.arange(0.0, 100.0, 0.25)
+        kappa = np.where(s > 20.0, -0.1, 0.0)                 # right-hand corner from s = 20 m
+        tab = {"s": s, "dk": np.zeros(len(s)), "dv": np.zeros(len(s))}
+        # in the corner: 0.3 m left of the line (= outside of a right-hander), front at 9 deg (cap 7)
+        trace = [(x, 0.3 if x > 20 else 0.0, 10.0, 9.0 if x > 20 else 2.0) for x in np.arange(0.0, 100.0, 0.17)]
+        new, stats = ilc_update(tab, trace, lam=6.0, curvature=kappa, alpha_cap=7.0, gain_v=1.0, lead_v_s=0.8)
+        mid = (s > 40) & (s < 80)
+        self.assertTrue(np.allclose(new["dk"][mid], 0.0))        # no steering learning past the tyre peak
+        self.assertTrue(np.allclose(new["dv"][mid], -0.3, atol=1e-6))
+        self.assertTrue(np.allclose(new["dv"][s < 5], 0.0))      # straight: untouched
+        # below the peak and on the line: the probe raises the speed in the corner only
+        trace = [(x, 0.0, 10.0, 4.0) for x in np.arange(0.0, 100.0, 0.17)]
+        new, _ = ilc_update(tab, trace, lam=6.0, curvature=kappa, alpha_cap=7.0, gain_v=1.0, probe=0.1)
+        self.assertTrue(np.allclose(new["dv"][mid], 0.1, atol=1e-6))
+        self.assertTrue(np.allclose(new["dv"][s < 5], 0.0))
+
     def test_ilc_learns_a_wrong_understeer_feedforward(self):
         import ilc
         with tempfile.TemporaryDirectory() as tmp:

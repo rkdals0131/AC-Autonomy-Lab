@@ -25,8 +25,9 @@ car on full throttle):
 - slew limit on throttle and brake (`PEDAL_RATE` per second);
 - rear guard: rear slip angle above `rear_cap` cuts the throttle (power oversteer).
 
-Learned feedforward (ilc.py): `ilc = {"s": [...], "dk": [...]}` adds dk(s) to the path curvature the steering
-reads. `trace` keeps (s, e_y, v) of every frame for the next ILC update.
+Learned feedforward (ilc.py): `ilc = {"s": [...], "dk": [...], "dv": [...]}` adds dk(s) to the path curvature the
+steering reads and dv(s) to the speed target. `trace` keeps (s, e_y, v, alpha_f) of every frame for the next ILC
+update.
 
 Needs Obs.slip_angle_deg (game, DynEnv); without wheel data the slip cap is inactive.
 """
@@ -108,7 +109,7 @@ class TrimDriver(PathDriver):
         if self.ilc is not None:
             kappa += float(np.interp(s_k, self.ilc["s"], self.ilc["dk"], left=0.0, right=0.0))
         if not self.stop_mode:
-            self.trace.append((pr.s, e_y, v))
+            self.trace.append((pr.s, e_y, v, self.alpha_f))
         if sgn != self.last_kappa_sign:        # new corner direction (or a straight): restart the integral
             self.ie = 0.0
             self.last_kappa_sign = sgn
@@ -127,6 +128,9 @@ class TrimDriver(PathDriver):
 
         # ---- speed: profile + PI (base class), with the front-slip cut on the target
         v_t = 0.0 if self.stop_mode else trk.interp(self.profile, pr.s + v * p["t_preview"])
+        if not self.stop_mode and self.ilc is not None and "dv" in self.ilc:
+            v_t = max(0.0, v_t + float(np.interp(pr.s + v * p["t_preview"], self.ilc["s"], self.ilc["dv"],
+                                                 left=0.0, right=0.0)))
         if not self.stop_mode and self.alpha_f > p["alpha_cap"]:
             v_t = max(v_t - p["k_alpha"] * (self.alpha_f - p["alpha_cap"]), 0.6 * v_t)
         st.v_target = v_t
