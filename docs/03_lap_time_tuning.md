@@ -152,7 +152,13 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
 - **오프라인 대역 (2026-12-02):** Endurance에서 기준 89.4초가 3세대 만에 76.5초가 됐습니다. 이 수치는 파이프라인 확인용이고, AC 물리와는 다릅니다.
 - **mock_ac + relay (격리된 이름·도메인):** teleport → arm → Endurance 한 바퀴(85.3초) → 정지 → 해제가 ROS 경로로 동작했습니다.
   - mock의 시뮬 시계는 실제 시간의 약 0.65배로 갑니다(Windows sleep 단위 때문). 게임에서는 시뮬 시간과 실제 시간이 같습니다.
-- **실제 게임에서는 아직 돌려 보지 않았습니다.** Endurance 트랙으로 Practice를 띄워야 합니다.
+- **게임 Skidpad (2026-12-02, FSK 2026 Skidpad, ucm_2016, CSP 0.2.11):**
+  - 기본 파라미터: 6.678초(랩 6.691/6.666), 콘 0. 정상 원선회 횡가속 7.9 m/s², 경로 바깥으로 0.15 m.
+  - 1차 튜닝 3세대(약 30회, 15분): 5.561초(`a_lat` 11.5, `line` 0). 횡가속 11.4 m/s².
+  - `a_lat` 13에서도 계측 랩의 정상 원선회는 12.4–12.7 m/s²로 버텼습니다. 콘을 친 곳은 원 진입(첫 오른쪽 바퀴, 1.2 m 밀림)과 교차 직후(첫 왼쪽 바퀴, 2 m 밀림)였습니다. `ramp0`과 `dip0`은 이 때문에 넣었습니다.
+  - `a_lat` 14.5 이상은 첫 오른쪽 바퀴(진입 후 25–30 m)에서 차선을 벗어났습니다.
+- **teleport 뒤 기어:** teleport(`physics.resetCarState`) 뒤 차가 중립에 놓입니다. 주행기는 중립이면 1단을 요청합니다. CSP `requestedGearIndex`가 AC 내부 번호(0 R, 1 N, 2 1단)라 브리지 Lua가 ROS 기어 번호에 1을 더해 넘깁니다.
 - 제어 주기는 relay의 GT 프레임 주기(= 게임 FPS)를 따릅니다. 게임 FPS 제한은 60 이상을 권장합니다.
-- 닫힌 트랙만 지원합니다(Endurance, 합성 타원). Skidpad(8자)와 Acceleration은 아직입니다.
+- Endurance는 게임에서 아직 돌려 보지 않았습니다.
+- Acceleration은 FSK 트랙 데이터가 없어 합성 코스(오프라인)와 Skidpad 맵의 20 m 발진 구간만 있습니다.
 - 콘 접촉·OC는 추정입니다. AC 안에서 콘이 실제로 쓰러지는지는 반영하지 않습니다.

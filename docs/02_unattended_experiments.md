@@ -204,6 +204,7 @@ WAIT_STATE → [RESET] → ARM → PREP → EXCITE → RECOVER → DISARM → �
 - **teleport:** 정지한 차를 2 m 앞으로 옮겼을 때 결과 `OK`(3프레임 만에 확인). 1.5초 뒤 목표와의 오차는 0.03 m, 방향 오차 0°, 속도 0이었습니다.
   - CSP의 `physics.setCarPosition(car, pos, dir)`은 차를 `dir`의 **반대 방향**으로 놓습니다. `sim_commands.lua`는 뒤집은 벡터를 넘깁니다. 고치기 전에는 차가 180° 돌아간 채로 놓이고 몇 초간 미끄러졌습니다.
   - `/ac/sim/command_result`의 `final_position`은 `car.position`(차체 원점)이라 base_link(뒤차축)와 축 방향으로 1 m 안팎 다릅니다.
+- **기어:** teleport 뒤(`physics.resetCarState`) 차는 중립입니다. CSP의 `requestedGearIndex`는 AC 내부 번호(0 = R, 1 = N, 2 = 1단)를 씁니다. 1을 보내면 중립 그대로였고 2를 보내자 1단이 들어갔습니다. 브리지 Lua는 ROS 규약(`-1` R, `0` N, `1..N`)에 1을 더해 넘깁니다. 후진(`-1`)은 아직 확인하지 않았습니다.
 - **브리지 PID와 QPC:** CSP에서는 `ffi.C`의 Win32 호출이 되지 않아 `producer_pid`가 0이고 QPC 시각 정렬도 꺼져 있습니다. mock의 게임 감지는 PID 대신 프레임 갱신을 봅니다.
 
 ### 게임에서 반드시 확인해야 함 (미검증)
