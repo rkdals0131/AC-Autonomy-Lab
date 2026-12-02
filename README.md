@@ -37,7 +37,10 @@ AC 설치 폴더는 Steam 라이브러리에서 자동으로 찾고, 못 찾으�
 | [ros2/src/ac_autonomy/](ros2/src/ac_autonomy/) | 기준선 경로 추종 노드(`baseline_driver_node`: `pose_source:=gnss_imu` 또는 `gt`) |
 | [apps/mock_ac/](apps/mock_ac/) | 게임 없이 동일 MMF 프로토콜로 동작하는 헤드리스 동역학 시뮬레이터 |
 | [tracks/](tracks/) | FSK 2026 코스 데이터(RTK 측량 콘 GT·중심선) 자리. 저장소에는 없고 트랙 설치 때 복사됩니다 ([tracks/README.md](tracks/README.md)) |
+| [ros2/src/ac_experiments/](ros2/src/ac_experiments/) & [experiments/plans/](experiments/plans/) | 무인 System ID 실험 러너(`experiment_runner`: 리셋 폴백·기동 라이브러리·안전 감시·`runs.jsonl`)와 실험 계획 |
+| [apps/supervisor/](apps/supervisor/) | 야간 수퍼바이저(`pixi run night` / `night-mock`): 프로세스 감시·재시작, 게임 생존 감시, MCAP 분할 녹화, 아침 보고서 |
 | [docs/01_architecture_and_sensors.md](docs/01_architecture_and_sensors.md) | 아키텍처, 좌표계, ROS 2 토픽 계약, 센서 배치 수정 가이드 |
+| [docs/02_unattended_experiments.md](docs/02_unattended_experiments.md) | 무인 야간 실험: 실행 방법, PC 점검, 안전 영역 검증, 계획 형식, 게임 내 미검증 항목 |
 | [docs/05_vehicles_and_tracks.md](docs/05_vehicles_and_tracks.md) | 설치된 FSK 차량 10종 제원 및 트랙 요약 |
 | [docs/06_vehicle_plant_parameters.md](docs/06_vehicle_plant_parameters.md) | MPC·제어용 차량 플랜트 파라미터 상세(질량·관성모멘트·조향·기어비·타이어·브레이크·공력) |
 | [research/README.md](research/README.md) | 플랜트 파라미터 추출 도구([extract_plant_params.py](research/extract_plant_params.py)), 전체 플랜트 JSON([plant_summary.json](research/vehicles/plant_summary.json)), 데이터 정책 |

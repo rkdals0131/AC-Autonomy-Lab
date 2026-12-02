@@ -63,6 +63,15 @@ if(BUILD_TESTING)
     nlohmann_json::nlohmann_json
   )
 
+  # Supervisor smoke test in mock mode (mock_ac + relay + runner + recorder under the supervisor).
+  find_package(ament_cmake_test REQUIRED)
+  ament_add_test(supervisor_mock_smoke_test
+    COMMAND python ${REPO_ROOT}/apps/supervisor/supervisor.py --mock --smoke-test
+            --plan ${CMAKE_CURRENT_SOURCE_DIR}/test/e2e_tiny_plan.json --allow-unvalidated-safe-area
+            --output-root ${CMAKE_CURRENT_BINARY_DIR}/supervisor_smoke
+    TIMEOUT 300
+    WORKING_DIRECTORY ${REPO_ROOT}
+    ENV ROS_DOMAIN_ID=74 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST AC_AUTONOMY_SHM_NAMESPACE=e2e74)
 endif()
 
 ament_package()
