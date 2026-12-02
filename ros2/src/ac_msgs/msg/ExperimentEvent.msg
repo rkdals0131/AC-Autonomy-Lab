@@ -1,16 +1,18 @@
 # Run/phase markers from ac_experiments/experiment_runner for slicing MCAP recordings.
-std_msgs/Header header        # stamp = AC paused-sim clock of the latest vehicle state
+std_msgs/Header header        # stamp = header stamp of the latest /ac/vehicle/state (AC sim clock, same as /clock)
 string session
 string plan
-uint32 run_id                 # 0 for plan-level events
-uint32 slot                   # index in the expanded run list
+string run_id                 # session-unique, e.g. "r00012"; empty for plan-level events
+uint32 pass                   # pass over the expanded plan
+int32 slot                    # index in the expanded run list of the pass; -1 for plan-level events
 string maneuver               # plan entry name
 string maneuver_type
 uint32 variant
 uint32 repetition
 uint32 attempt
-string phase                  # RESET, SETTLE, ARM, PREP, EXCITE, RECOVER, DISARM, RESULT, PAUSED, WAIT_STATE, DONE
-string event                  # plan_start, run_start, phase, abort, run_end, pause, resume, plan_end, info
-string status                 # run_end: ok / aborted / takeover / failed
+string phase                  # INIT, WAIT_STATE, RESET, ARM, PREP, EXCITE, RECOVER, DISARM, PAUSED, WAIT_UNPAUSE, DONE
+string event                  # session_start, run_start, phase_start, reset_*, armed, transfer_*, excite_start,
+                              # excite_end, abort, run_end, paused, resumed, gave_up, pass_start, plan_done, ...
+string status                 # run_end: ok / aborted / interrupted / takeover / reset_failed
 string reason
-string params_json            # JSON object with the run parameters (run_start) or event details
+string data_json              # JSON object with event details (run_start: resolved maneuver params)

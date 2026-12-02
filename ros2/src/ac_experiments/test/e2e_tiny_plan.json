@@ -1,0 +1,58 @@
+{
+  "_comment": "Tiny 2-maneuver plan for the mock e2e test and the portable engine test (mock_ac kinematics, FSK-2026-Skidpad).",
+  "name": "e2e_tiny",
+  "track_id": "FSK-2026-Skidpad",
+  "car_id": "m17c",
+  "safe_area_validated_in_game": false,
+  "plan_repeats": 1,
+  "max_attempts_per_run": 2,
+
+  "safe_area": [
+    { "type": "circle", "name": "right_circle", "center": [8.14, 2.91], "radius": 12.0 },
+    { "type": "circle", "name": "left_circle", "center": [-8.23, -3.45], "radius": 12.0 },
+    { "type": "polygon", "name": "entry_exit_corridor",
+      "points": [[9.57, -14.61], [2.05, -17.35], [-9.57, 14.61], [-2.05, 17.35]] }
+  ],
+  "start_poses": {
+    "crossing_right": { "x": -0.25, "y": -0.35, "yaw_deg": 111.2 },
+    "crossing_left": { "x": 0.16, "y": -0.19, "yaw_deg": 111.2 }
+  },
+  "routes": {
+    "circle_right": { "type": "circle", "center": [8.14, 2.91], "radius": 9.0, "direction": "cw" },
+    "circle_left": { "type": "circle", "center": [-8.23, -3.45], "radius": 9.0, "direction": "ccw" }
+  },
+  "limits": {
+    "max_speed_mps": 8.0,
+    "max_route_heading_error_deg": 60.0,
+    "settle_hold_s": 0.5,
+    "timeouts_s": { "reset": 30, "settle": 8, "arm": 3, "prep": 15, "excite": 20, "recover": 10, "disarm": 3 }
+  },
+  "reset": {
+    "methods": ["teleport", "reset_to_track", "restart_session"],
+    "result_timeout_s": 10.0,
+    "retry_backoff_s": 1.0,
+    "failure_pause_s": 30.0
+  },
+  "controller": {
+    "prep_settle_s": 0.8,
+    "prep_speed_tolerance_mps": 0.4,
+    "transfer_speed_mps": 4.0
+  },
+  "maneuvers": [
+    {
+      "name": "step_right",
+      "type": "step_steer",
+      "route": "circle_right",
+      "start_pose": "crossing_right",
+      "params": { "speed_mps": 5.0, "amplitude_norm": 0.05, "pre_s": 0.3, "hold_s": 0.8, "post_s": 0.5 }
+    },
+    {
+      "name": "chirp_left",
+      "type": "chirp",
+      "route": "circle_left",
+      "start_pose": "crossing_left",
+      "params": { "speed_mps": 5.0, "amplitude_norm": 0.04, "f0_hz": 0.5, "f1_hz": 2.0, "duration_s": 2.0,
+                  "taper_s": 0.3, "pre_s": 0.2, "post_s": 0.3, "feedback_fraction": 0.3 }
+    }
+  ]
+}

@@ -1,0 +1,166 @@
+{
+  "_comment": [
+    "Default unattended lateral-dynamics plan for FSK-2026-Skidpad (m17c).",
+    "Coordinates are the ROS world frame (ENU, metres) of tracks/FSK-2026-Skidpad.json; base_link = rear-axle ground point.",
+    "Circle centres/radii were fitted to the GT centreline/cones (inner cones r~7.5 m, outer cones r~10.55 m, lane centre r~9.0 m).",
+    "THE SAFE AREA IS NOT VALIDATED IN-GAME. Drive the car slowly along its boundary in AC (Foxglove: /ac/ground_truth/ego/pose)",
+    "and check there are no walls/objects inside it before setting safe_area_validated_in_game to true.",
+    "The runner refuses to start a plan with safe_area_validated_in_game=false unless --allow-unvalidated-safe-area is given."
+  ],
+  "name": "fsk_skidpad_lateral",
+  "description": "Steady-state circle speed ramps, step steers, chirp, multisine and PRBS steering on both skidpad circles.",
+  "track_id": "FSK-2026-Skidpad",
+  "car_id": "m17c",
+  "safe_area_validated_in_game": false,
+  "plan_repeats": 20,
+  "max_attempts_per_run": 2,
+  "shuffle": false,
+  "seed": 1,
+
+  "safe_area": [
+    { "type": "circle", "name": "right_circle", "center": [8.14, 2.91], "radius": 12.0 },
+    { "type": "circle", "name": "left_circle", "center": [-8.23, -3.45], "radius": 12.0 },
+    { "type": "polygon", "name": "entry_exit_corridor",
+      "points": [[9.57, -14.61], [2.05, -17.35], [-9.57, 14.61], [-2.05, 17.35]] }
+  ],
+
+  "start_poses": {
+    "_comment": "Both circles pass the crossing with heading ~111 deg (right circle clockwise, left circle counter-clockwise).",
+    "crossing_right": { "x": -0.25, "y": -0.35, "yaw_deg": 111.2 },
+    "crossing_left": { "x": 0.16, "y": -0.19, "yaw_deg": 111.2 },
+    "entry": { "x": 4.61, "y": -12.51, "yaw_deg": 109.0 }
+  },
+
+  "routes": {
+    "circle_right": { "type": "circle", "center": [8.14, 2.91], "radius": 9.0, "direction": "cw" },
+    "circle_left": { "type": "circle", "center": [-8.23, -3.45], "radius": 9.0, "direction": "ccw" }
+  },
+
+  "limits": {
+    "max_speed_mps": 13.0,
+    "overspeed_margin_mps": 1.5,
+    "max_yaw_rate_radps": 2.2,
+    "max_sideslip_deg": 15.0,
+    "sideslip_min_speed_mps": 3.0,
+    "spin_hold_s": 0.2,
+    "max_route_heading_error_deg": 75.0,
+    "stale_state_s": 0.5,
+    "standstill_speed_mps": 0.3,
+    "settle_hold_s": 1.0,
+    "safe_area_margin_m": 0.0,
+    "timeouts_s": { "reset": 90, "settle": 15, "arm": 3, "prep": 45, "excite": 120, "recover": 20, "disarm": 3 }
+  },
+
+  "reset": {
+    "methods": ["teleport", "reset_to_track", "restart_session"],
+    "pos_tolerance_m": 1.5,
+    "yaw_tolerance_deg": 15.0,
+    "verify_timeout_ms": 1500,
+    "result_timeout_s": 25.0,
+    "max_consecutive_failures": 3,
+    "max_rounds": 3,
+    "retry_backoff_s": 5.0,
+    "failure_pause_s": 300.0
+  },
+
+  "controller": {
+    "vehicle_from_relay": true,
+    "lookahead_min_m": 3.0,
+    "lookahead_gain_s": 0.3,
+    "lookahead_max_m": 7.0,
+    "cte_gain": 0.5,
+    "speed_kp": 0.35,
+    "speed_ki": 0.10,
+    "prep_speed_tolerance_mps": 0.4,
+    "prep_settle_s": 2.0,
+    "prep_max_cte_m": 0.75,
+    "prep_max_heading_error_deg": 10.0,
+    "transfer_speed_mps": 4.0
+  },
+
+  "maneuvers": [
+    {
+      "name": "ss_ramp_right",
+      "type": "steady_state_circle",
+      "route": "circle_right",
+      "start_pose": "crossing_right",
+      "repetitions": 2,
+      "params": { "speed_mps": 4.0, "end_speed_mps": 11.5, "ramp_rate_mps2": 0.15, "pre_s": 3.0, "hold_s": 0.0,
+                  "stop_at_steer_norm": 0.9, "stop_at_sideslip_deg": 8.0 }
+    },
+    {
+      "name": "ss_ramp_left",
+      "type": "steady_state_circle",
+      "route": "circle_left",
+      "start_pose": "crossing_left",
+      "repetitions": 2,
+      "params": { "speed_mps": 4.0, "end_speed_mps": 11.5, "ramp_rate_mps2": 0.15, "pre_s": 3.0, "hold_s": 0.0,
+                  "stop_at_steer_norm": 0.9, "stop_at_sideslip_deg": 8.0 }
+    },
+    {
+      "name": "step_steer_right",
+      "type": "step_steer",
+      "route": "circle_right",
+      "start_pose": "crossing_right",
+      "repetitions": 2,
+      "params": { "pre_s": 1.0, "hold_s": 2.0, "post_s": 2.0, "ramp_s": 0.05, "feedback_fraction": 0.0 },
+      "grid": { "speed_mps": [5.0, 7.0, 9.0], "amplitude_norm": [-0.06, 0.06] }
+    },
+    {
+      "name": "step_steer_left",
+      "type": "step_steer",
+      "route": "circle_left",
+      "start_pose": "crossing_left",
+      "repetitions": 2,
+      "params": { "pre_s": 1.0, "hold_s": 2.0, "post_s": 2.0, "ramp_s": 0.05, "feedback_fraction": 0.0 },
+      "grid": { "speed_mps": [5.0, 7.0, 9.0], "amplitude_norm": [-0.06, 0.06] }
+    },
+    {
+      "name": "chirp_right",
+      "type": "chirp",
+      "route": "circle_right",
+      "start_pose": "crossing_right",
+      "repetitions": 2,
+      "params": { "amplitude_norm": 0.05, "f0_hz": 0.2, "f1_hz": 3.0, "duration_s": 20.0, "sweep": "log",
+                  "taper_s": 1.0, "feedback_fraction": 0.3 },
+      "grid": { "speed_mps": [6.0, 8.0] }
+    },
+    {
+      "name": "multisine_left",
+      "type": "multisine",
+      "route": "circle_left",
+      "start_pose": "crossing_left",
+      "repetitions": 2,
+      "params": { "speed_mps": 7.0, "amplitude_norm": 0.05, "f_min_hz": 0.1, "f_max_hz": 3.0, "n_freqs": 12,
+                  "period_s": 10.0, "periods": 3, "phase": "schroeder", "feedback_fraction": 0.3 }
+    },
+    {
+      "name": "prbs_right",
+      "type": "prbs",
+      "route": "circle_right",
+      "start_pose": "crossing_right",
+      "repetitions": 2,
+      "params": { "speed_mps": 7.0, "amplitude_norm": 0.04, "bit_s": 0.15, "order": 7, "periods": 1, "seed": 3,
+                  "feedback_fraction": 0.3 }
+    },
+    {
+      "name": "throttle_prbs_left",
+      "type": "prbs",
+      "route": "circle_left",
+      "start_pose": "crossing_left",
+      "repetitions": 1,
+      "params": { "speed_mps": 6.0, "channel": "throttle", "amplitude_norm": 0.15, "bit_s": 0.3, "order": 6,
+                  "periods": 1, "seed": 5 }
+    },
+    {
+      "_comment": "Disabled: on the skidpad a steering ramp spirals the car across the inner/outer cone rings. Enable on a large open area.",
+      "name": "ramp_steer_right",
+      "type": "ramp_steer",
+      "route": "circle_right",
+      "start_pose": "crossing_right",
+      "enabled": false,
+      "repetitions": 1,
+      "params": { "speed_mps": 5.0, "rate_norm_per_s": 0.02, "max_steer_norm": 0.5, "direction": "auto", "hold_s": 1.0 }
+    }
+  ]
+}

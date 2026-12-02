@@ -26,11 +26,14 @@ env = { ROS_DOMAIN_ID = "43", RMW_IMPLEMENTATION = "rmw_fastrtps_cpp", ROS_AUTOM
 
 [tasks]
 configure = { cmd = "python bridge/configure.py" }
-build = { cmd = "colcon build --merge-install --packages-select ac_msgs ac_relay ac_autonomy --cmake-args -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON", cwd = "ros2" }
+build = { cmd = "colcon build --merge-install --packages-select ac_msgs ac_relay ac_autonomy ac_experiments --cmake-args -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON", cwd = "ros2" }
 relay = { cmd = "ros2/install/lib/ac_relay/ac_relay.exe" }
 mock = { cmd = "ros2/install/lib/ac_relay/mock_ac.exe" }
 driver = { cmd = "ros2/install/lib/ac_autonomy/baseline_driver_node.exe" }
+runner = { cmd = "ros2/install/lib/ac_experiments/experiment_runner.exe" }
 launcher = { cmd = "cmd /c start \"\" pythonw apps/launcher/launcher.py" }
 test-portable = { cmd = "cmake -S tests -B tests/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build tests/build && ctest --test-dir tests/build --output-on-failure" }
 test-python = { cmd = "python -m unittest discover -s tests/python -v" }
-test = { cmd = "colcon test --merge-install --packages-select ac_relay ac_autonomy && colcon test-result --verbose", cwd = "ros2", depends-on = ["build", "test-portable", "test-python"] }
+# The ROS e2e tests run mock_ac + ac_relay on isolated ROS domains AND isolated shared-memory names
+# (AC_AUTONOMY_SHM_NAMESPACE), never on the game's; sequential so the mock/relay pairs never overlap.
+test = { cmd = "colcon test --merge-install --executor sequential --packages-select ac_relay ac_autonomy ac_experiments && colcon test-result --verbose", cwd = "ros2", depends-on = ["build", "test-portable", "test-python"] }

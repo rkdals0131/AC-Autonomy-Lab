@@ -1,0 +1,97 @@
+{
+  "_comment": [
+    "Longitudinal plan for the three straights of FSK-2026-Endurance (43-53 m long, found from the GT centerline).",
+    "The straights are short: excitations are cut early by the route-end guard (stopping distance + route_end_margin_m)",
+    "and such runs are recorded with \"truncated\": true. Coast-downs therefore only cover the upper speed band.",
+    "THE SAFE AREA IS NOT VALIDATED IN-GAME: each polygon is the straight +/-4 m wide, 8 m beyond both ends.",
+    "Check in AC that nothing solid is inside before setting safe_area_validated_in_game to true."
+  ],
+  "name": "fsk_endurance_longitudinal",
+  "description": "Full-throttle launches, brake steps and short coast-downs on the endurance straights.",
+  "track_id": "FSK-2026-Endurance",
+  "car_id": "m17c",
+  "safe_area_validated_in_game": false,
+  "plan_repeats": 10,
+  "max_attempts_per_run": 2,
+
+  "safe_area": [
+    { "type": "polygon", "name": "straight_a", "points": [[-38.07, -87.86], [20.39, -79.74], [19.29, -71.82], [-39.17, -79.94]] },
+    { "type": "polygon", "name": "straight_b", "points": [[26.86, 33.51], [-15.80, 87.81], [-22.09, 82.87], [20.57, 28.57]] },
+    { "type": "polygon", "name": "straight_c", "points": [[-48.29, 87.72], [-7.27, 41.16], [-1.27, 46.45], [-42.29, 93.01]] }
+  ],
+
+  "start_poses": {
+    "straight_a": { "x": -30.70, "y": -82.80, "yaw_deg": 7.9 },
+    "straight_b": { "x": 18.77, "y": 37.33, "yaw_deg": 128.1 },
+    "straight_c": { "x": -40.00, "y": 84.36, "yaw_deg": -48.6 }
+  },
+
+  "routes": {
+    "straight_a": { "type": "line", "start": [-30.70, -82.80], "heading_deg": 7.9, "length_m": 43.0 },
+    "straight_b": { "type": "line", "start": [18.77, 37.33], "heading_deg": 128.1, "length_m": 53.1 },
+    "straight_c": { "type": "line", "start": [-40.00, 84.36], "heading_deg": -48.6, "length_m": 46.0 }
+  },
+
+  "limits": {
+    "max_speed_mps": 14.0,
+    "overspeed_margin_mps": 1.5,
+    "max_yaw_rate_radps": 1.5,
+    "max_sideslip_deg": 12.0,
+    "max_route_heading_error_deg": 45.0,
+    "route_end_margin_m": 3.0,
+    "route_end_decel_mps2": 5.0,
+    "timeouts_s": { "reset": 90, "settle": 15, "arm": 3, "prep": 30, "excite": 70, "recover": 20, "disarm": 3 }
+  },
+
+  "reset": {
+    "methods": ["teleport", "reset_to_track", "restart_session"],
+    "pos_tolerance_m": 1.5,
+    "yaw_tolerance_deg": 15.0
+  },
+
+  "controller": {
+    "vehicle_from_relay": true,
+    "prep_settle_s": 1.0,
+    "prep_speed_tolerance_mps": 0.5,
+    "transfer_speed_mps": 5.0,
+    "transfer_join_max_s_m": 4.0
+  },
+
+  "maneuvers": [
+    {
+      "name": "launch",
+      "type": "full_throttle",
+      "route": "straight_b",
+      "start_pose": "straight_b",
+      "repetitions": 2,
+      "params": { "start_speed_mps": 0.0, "max_duration_s": 10.0 },
+      "grid": { "throttle": [0.5, 1.0], "end_speed_mps": [12.0] }
+    },
+    {
+      "name": "brake_step",
+      "type": "brake_step",
+      "route": "straight_a",
+      "start_pose": "straight_a",
+      "repetitions": 2,
+      "params": { "pre_s": 0.5, "end_speed_mps": 1.0 },
+      "grid": { "speed_mps": [6.0, 9.0], "brake": [0.3, 0.6, 1.0] }
+    },
+    {
+      "name": "coast_down",
+      "type": "coast_down",
+      "route": "straight_c",
+      "start_pose": "straight_c",
+      "repetitions": 3,
+      "params": { "speed_mps": 11.0, "end_speed_mps": 3.0, "driveline": "clutch", "max_duration_s": 40.0 }
+    },
+    {
+      "name": "throttle_chirp",
+      "type": "chirp",
+      "route": "straight_b",
+      "start_pose": "straight_b",
+      "repetitions": 2,
+      "params": { "speed_mps": 6.0, "channel": "throttle", "amplitude_norm": 0.2, "f0_hz": 0.3, "f1_hz": 3.0,
+                  "duration_s": 4.0, "taper_s": 0.3, "pre_s": 0.3, "post_s": 0.3 }
+    }
+  ]
+}

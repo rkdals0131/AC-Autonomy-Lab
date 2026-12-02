@@ -20,3 +20,18 @@ target_compile_options(test_core PRIVATE /W4 /EHsc /utf-8 /permissive- /external
 target_link_libraries(test_core PRIVATE nlohmann_json::nlohmann_json)
 
 add_test(NAME core_unit_tests COMMAND test_core)
+
+add_executable(test_experiments
+  test_experiments.cpp
+  ${BRIDGE}/core/experiment_plan.cpp
+  ${BRIDGE}/core/maneuvers.cpp
+  ${BRIDGE}/core/experiment_engine.cpp
+  ${BRIDGE}/core/track_loader.cpp
+)
+target_compile_features(test_experiments PRIVATE cxx_std_20)
+target_include_directories(test_experiments PRIVATE ${BRIDGE}/common ${BRIDGE}/core)
+target_compile_definitions(test_experiments PRIVATE AC_LAB_ROOT="${REPO_ROOT}")
+target_compile_options(test_experiments PRIVATE /W4 /EHsc /utf-8 /permissive- /external:anglebrackets /external:W0)
+target_link_libraries(test_experiments PRIVATE nlohmann_json::nlohmann_json)
+
+add_test(NAME experiment_core_tests COMMAND test_experiments)
