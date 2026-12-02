@@ -88,6 +88,168 @@ void test_sensor_synthesizer_lever_arm_and_gnss() {
     CHECK_NEAR(f1.gnss->latitude_deg, 35.2921599, 1e-4);
 }
 
+void test_cone_detector_realism() {
+    using ac_core::ConeColor;
+    using ac_core::DetectedCone;
+    using ac_core::TrackCone;
+
+    ac_core::ConeDetectorConfig base_cfg{};
+    base_cfg.mount_pos_base_m = {0.48, 0.0, 1.02};
+    base_cfg.max_range_m = 25.0;
+    base_cfg.min_range_m = 0.8;
+    base_cfg.hfov_deg = 110.0;
+    const ac_core::Pose3D ego{};  // base_link at the world origin, facing +x
+    std::mt19937_64 rng(7);
+
+    auto cone_at = [](const ac_core::ConeDetectorConfig& cfg, uint32_t id, double range, double y = 0.0) {
+        TrackCone c{};
+        c.id = id;
+        c.color = ConeColor::Blue;
+        c.pos_enu = {cfg.mount_pos_base_m.x + range, y, 0.0};
+        return c;
+    };
+    auto find = [](const std::vector<DetectedCone>& dets, uint32_t gt_id) -> const DetectedCone* {
+        for (const auto& d : dets) {
+            if (d.gt_id == gt_id) return &d;
+        }
+        return nullptr;
+    };
+
+    // Occlusion (deterministic, no noise)
+    {
+        auto cfg = base_cfg;
+        cfg.occlusion = true;
+        // From 1.02 m a cone 3 m behind another is seen over it ...
+        auto d = ac_core::simulate_cone_scan(cfg, ego, {cone_at(cfg, 1, 5.0), cone_at(cfg, 2, 8.0)}, false, rng);
+        CHECK(find(d, 1) != nullptr);
+        CHECK(find(d, 2) != nullptr);
+        // ... one 0.5 m behind it is hidden ...
+        d = ac_core::simulate_cone_scan(cfg, ego, {cone_at(cfg, 1, 5.0), cone_at(cfg, 3, 5.5)}, false, rng);
+        CHECK(find(d, 1) != nullptr);
+        CHECK(find(d, 3) == nullptr);
+        // ... unless it is laterally clear of the silhouette
+        d = ac_core::simulate_cone_scan(cfg, ego, {cone_at(cfg, 1, 5.0), cone_at(cfg, 4, 5.5, 1.0)}, false, rng);
+        CHECK(find(d, 4) != nullptr);
+        // A sensor below the cone tip (0.3 m < 0.325 m) loses the cone behind entirely
+        auto low = cfg;
+        low.mount_pos_base_m = {0.48, 0.0, 0.3};
+        d = ac_core::simulate_cone_scan(low, ego, {cone_at(low, 1, 5.0), cone_at(low, 2, 8.0)}, false, rng);
+        CHECK(find(d, 2) == nullptr);
+
+        // No GT identity leaks into the reported id; truth carries it
+        d = ac_core::simulate_cone_scan(cfg, ego, {cone_at(cfg, 1, 5.0)}, false, rng);
+        CHECK(d.size() == 1);
+        if (!d.empty()) {
+            CHECK(d[0].id == 0u);
+            CHECK(d[0].gt_id == 1u);
+            CHECK_NEAR(d[0].pos_base.x, 5.48, 1e-9);
+            CHECK_NEAR(d[0].pos_base.z, 0.0, 1e-9);
+            CHECK_NEAR(d[0].gt_pos_base.x, 5.48, 1e-9);
+        }
+        cfg.expose_gt_ids = true;
+        d = ac_core::simulate_cone_scan(cfg, ego, {cone_at(cfg, 1, 5.0)}, false, rng);
+        CHECK(!d.empty() && d[0].id == 1u);
+    }
+
+    // Extrinsic yaw bias: sensor really turned +1 deg, so a cone dead ahead is reported 1 deg right
+    {
+        auto cfg = base_cfg;
+        cfg.extrinsic_yaw_bias_deg = 1.0;
+        const auto d = ac_core::simulate_cone_scan(cfg, ego, {cone_at(cfg, 1, 10.0)}, false, rng);
+        CHECK(d.size() == 1);
+        if (!d.empty()) {
+            CHECK_NEAR(d[0].pos_base.y, 10.0 * std::sin(-1.0 * ac_core::kDegToRad), 1e-3);
+            CHECK_NEAR(d[0].gt_pos_base.y, 0.0, 1e-9);
+        }
+    }
+
+    constexpr int kScans = 4000;
+    // Detection probability falls to ~50% (x detect_prob_near) at range_50pct_m
+    {
+        auto cfg = base_cfg;
+        cfg.detect_prob_near = 0.97;
+        cfg.range_50pct_m = 18.0;
+        cfg.falloff_width_m = 2.5;
+        cfg.dropout_prob = 0.0;
+        int hits = 0;
+        for (int i = 0; i < kScans; ++i) {
+            hits += find(ac_core::simulate_cone_scan(cfg, ego, {cone_at(cfg, 1, 18.0)}, true, rng), 1) ? 1 : 0;
+        }
+        CHECK_NEAR(static_cast<double>(hits) / kScans, 0.485, 0.04);
+    }
+    // Clutter: Poisson mean per scan, all inside the FOV sector and marked as false positives
+    {
+        auto cfg = base_cfg;
+        cfg.false_positives_per_scan = 0.3;
+        int fps = 0;
+        bool all_in_fov = true;
+        for (int i = 0; i < kScans; ++i) {
+            for (const auto& d : ac_core::simulate_cone_scan(cfg, ego, {}, true, rng)) {
+                ++fps;
+                const double dx = d.pos_base.x - cfg.mount_pos_base_m.x;
+                const double dy = d.pos_base.y - cfg.mount_pos_base_m.y;
+                const double r = std::hypot(dx, dy);
+                all_in_fov = all_in_fov && d.gt_id == 0 && r >= cfg.min_range_m - 1e-9 && r <= cfg.max_range_m + 1e-9 &&
+                             std::abs(std::atan2(dy, dx)) <= 0.5 * cfg.hfov_deg * ac_core::kDegToRad + 1e-9;
+            }
+        }
+        CHECK_NEAR(static_cast<double>(fps) / kScans, 0.3, 0.03);
+        CHECK(all_in_fov);
+    }
+    // Colour errors: with swap share 1 they become blue<->yellow swaps, never Unknown
+    {
+        auto cfg = base_cfg;
+        cfg.dropout_prob = 0.0;
+        cfg.color_accuracy = 0.5;
+        cfg.color_swap_share = 1.0;
+        int yellow = 0, unknown = 0, total = 0;
+        for (int i = 0; i < kScans; ++i) {
+            for (const auto& d : ac_core::simulate_cone_scan(cfg, ego, {cone_at(cfg, 1, 5.0)}, true, rng)) {
+                ++total;
+                yellow += d.color == ConeColor::Yellow ? 1 : 0;
+                unknown += d.color == ConeColor::Unknown ? 1 : 0;
+            }
+        }
+        CHECK(total == kScans);
+        CHECK_NEAR(static_cast<double>(yellow) / std::max(1, total), 0.5, 0.04);
+        CHECK(unknown == 0);
+    }
+}
+
+void test_cone_detector_latency() {
+    ac_core::RigPreset preset{};
+    preset.cone_detector.rate_hz = 20.0;
+    preset.cone_detector.latency_s = 0.05;
+    ac_core::SensorSynthesizer synth(preset, false, 3);
+
+    ac_core::TrackMap track{};
+    ac_core::TrackCone cone{};
+    cone.id = 9;
+    cone.color = ac_core::ConeColor::Yellow;
+    cone.pos_enu = {10.0, 0.0, 0.0};
+    track.cones.push_back(cone);
+
+    ac_ipc::AcStateShm st{};
+    st.magic = ac_ipc::kMagicState;
+    st.abi_version = ac_ipc::kAbiVersion;
+    st.look_ac[0] = 1.0;  // facing East
+    st.up_ac[1] = 1.0;
+    st.cg_height_m = 0.28f;
+
+    st.paused_sim_time_us = 1000000;  // scan captured here ...
+    CHECK(synth.update(st, &track).cone_scans.empty());
+    st.paused_sim_time_us = 1020000;  // ... still inside the 50 ms latency ...
+    CHECK(synth.update(st, &track).cone_scans.empty());
+    st.paused_sim_time_us = 1060000;  // ... released, stamped with its capture time
+    const auto f = synth.update(st, &track);
+    CHECK(f.cone_scans.size() == 1);
+    if (!f.cone_scans.empty()) {
+        CHECK(f.cone_scans[0].capture_us == 1000000u);
+        CHECK(f.cone_scans[0].cones.size() == 1);
+        CHECK(!f.cone_scans[0].cones.empty() && f.cone_scans[0].cones[0].gt_id == 9u);
+    }
+}
+
 void test_depth_lidar_unprojection() {
     const uint32_t w = 320, h = 180;
     std::vector<float> depth(w * h, 10.0f);  // Flat vertical wall 10 m ahead along camera optical Z
@@ -152,6 +314,8 @@ void test_path_follower_closed_loop_skidpad() {
 int main() {
     test_coord_frames_and_track();
     test_sensor_synthesizer_lever_arm_and_gnss();
+    test_cone_detector_realism();
+    test_cone_detector_latency();
     test_depth_lidar_unprojection();
     test_path_follower_closed_loop_skidpad();
     if (g_failures == 0) {

@@ -12,7 +12,169 @@ Vec3 parse_vec3(const nlohmann::json& j, const char* key, const Vec3& def) {
     return {j[key][0].get<double>(), j[key][1].get<double>(), j[key][2].get<double>()};
 }
 
+ConeColor swapped_color(ConeColor c) {
+    switch (c) {
+        case ConeColor::Blue: return ConeColor::Yellow;
+        case ConeColor::Yellow: return ConeColor::Blue;
+        case ConeColor::OrangeSmall: return ConeColor::OrangeLarge;
+        case ConeColor::OrangeLarge: return ConeColor::OrangeSmall;
+        default: return ConeColor::Unknown;
+    }
+}
+
+// XY covariance in base_link of a polar (range, bearing) measurement.
+std::array<double, 4> polar_cov_xy(double range, double bearing, double sigma_r, double sigma_b) {
+    const double cb = std::cos(bearing), sb = std::sin(bearing);
+    const double vr = sigma_r * sigma_r;
+    const double vt = (range * sigma_b) * (range * sigma_b);
+    return {
+        vr * cb * cb + vt * sb * sb,
+        (vr - vt) * cb * sb,
+        (vr - vt) * cb * sb,
+        vr * sb * sb + vt * cb * cb,
+    };
+}
+
+double range_sigma(const ConeDetectorConfig& cfg, double range) {
+    return std::max(cfg.min_range_sigma_m, cfg.range_noise_pct * range + cfg.range_noise_quad_per_m * range * range);
+}
+
 }  // namespace
+
+std::vector<DetectedCone> simulate_cone_scan(
+    const ConeDetectorConfig& cfg,
+    const Pose3D& ego,
+    const std::vector<TrackCone>& cones,
+    bool enable_noise,
+    std::mt19937_64& rng) {
+    std::vector<DetectedCone> dets;
+    const double half_fov = 0.5 * cfg.hfov_deg * kDegToRad;
+    const double max_r = std::max(cfg.max_range_m, cfg.min_range_m + 1e-3);
+    const double sigma_b = cfg.bearing_noise_deg * kDegToRad;
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    // Visibility is decided from the real sensor pose (nominal mount + calibration error).
+    const Basis3 sensor_in_base = basis_from_rpy_deg(0.0, 0.0, cfg.extrinsic_yaw_bias_deg);
+    const Vec3 sensor_pos_world = ego.pos + ego.basis.to_world(cfg.mount_pos_base_m + cfg.extrinsic_pos_bias_m);
+
+    struct Candidate {
+        const TrackCone* cone;
+        Vec3 rel;              // cone base in the real sensor frame
+        double range;
+        double bearing;
+        double half_width;     // angular half-width of the silhouette
+        double visible = 1.0;  // unoccluded fraction
+    };
+    // Cones closer than min_range or just outside the FOV still occlude, so collect them too.
+    std::vector<Candidate> cands;
+    for (const auto& cone : cones) {
+        const Vec3 rel = sensor_in_base.to_local(ego.basis.to_local(cone.pos_enu - sensor_pos_world));
+        const double range = std::hypot(rel.x, rel.y);
+        if (range < 0.05 || range > max_r) continue;
+        const double bearing = std::atan2(rel.y, rel.x);
+        const double half_width = std::atan2(cfg.cone_base_radius_m, range);
+        if (std::abs(bearing) > half_fov + half_width) continue;
+        cands.push_back({&cone, rel, range, bearing, half_width});
+    }
+
+    if (cfg.occlusion && cfg.cone_height_m > 0.0) {
+        std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.range < b.range; });
+        const double c = cfg.cone_height_m;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            Candidate& far = cands[i];
+            for (size_t k = 0; k < i; ++k) {
+                const Candidate& near = cands[k];
+                const double lo = std::max(far.bearing - far.half_width, near.bearing - near.half_width);
+                const double hi = std::min(far.bearing + far.half_width, near.bearing + near.half_width);
+                if (hi <= lo) continue;
+                const double h_overlap = std::clamp((hi - lo) / (2.0 * far.half_width), 0.0, 1.0);
+                // The line from the sensor over the near cone's tip reaches this height at the far
+                // cone's range; everything of the far cone below it is hidden.
+                const double h = -near.rel.z;  // sensor height above the near cone's base
+                const double shadow = h - (h - c) * (far.range / near.range);
+                const double v_hidden = std::clamp(shadow / c, 0.0, 1.0);
+                far.visible *= 1.0 - h_overlap * v_hidden;
+            }
+        }
+    }
+
+    for (const auto& cand : cands) {
+        if (cand.range < cfg.min_range_m || std::abs(cand.bearing) > half_fov) continue;
+        if (cfg.occlusion && cand.visible < cfg.min_visible_fraction) continue;
+        const double r = cand.range;
+        if (enable_noise) {
+            double p = cfg.detect_prob_near * (1.0 - cfg.dropout_prob) * cand.visible;
+            if (cfg.range_50pct_m > 0.0) {
+                p /= 1.0 + std::exp((r - cfg.range_50pct_m) / std::max(0.05, cfg.falloff_width_m));
+            }
+            if (u01(rng) >= p) continue;
+        }
+
+        const double sigma_r = range_sigma(cfg, r);
+        double meas_r = r;
+        double meas_b = cand.bearing;
+        if (enable_noise) {
+            std::normal_distribution<double> nr(0.0, sigma_r);
+            std::normal_distribution<double> nb(0.0, sigma_b);
+            meas_r = std::max(0.1, r + nr(rng));
+            meas_b = cand.bearing + nb(rng);
+        }
+
+        const TrackCone& cone = *cand.cone;
+        DetectedCone dc{};
+        dc.id = cfg.expose_gt_ids ? cone.id : 0;
+        dc.color = cone.color;
+        dc.confidence = static_cast<float>(std::clamp(1.0 - 0.3 * (r / max_r), 0.3, 0.99) * cand.visible);
+        if (enable_noise) {
+            double acc = cfg.color_accuracy;
+            if (cfg.color_accuracy_at_max_range >= 0.0) {
+                acc += (cfg.color_accuracy_at_max_range - cfg.color_accuracy) * std::clamp(r / max_r, 0.0, 1.0);
+            }
+            if (u01(rng) > acc) {
+                const ConeColor swapped = swapped_color(cone.color);
+                if (cfg.color_swap_share > 0.0 && swapped != ConeColor::Unknown && u01(rng) < cfg.color_swap_share) {
+                    dc.color = swapped;  // a confidently wrong colour: keep the confidence
+                } else {
+                    dc.color = ConeColor::Unknown;
+                    dc.confidence *= 0.5f;
+                }
+            }
+        }
+        // Reported in base_link through the nominal mount (the detector doesn't know its calibration error).
+        dc.pos_base = cfg.mount_pos_base_m + Vec3{meas_r * std::cos(meas_b), meas_r * std::sin(meas_b), cand.rel.z};
+        dc.cov_xy = polar_cov_xy(meas_r, meas_b, sigma_r, sigma_b);
+
+        dc.gt_id = cone.id;
+        dc.gt_color = cone.color;
+        dc.gt_pos_base = ego.basis.to_local(cone.pos_enu - ego.pos);
+        dc.visible_fraction = static_cast<float>(cand.visible);
+        dets.push_back(dc);
+    }
+
+    if (enable_noise && cfg.false_positives_per_scan > 0.0) {
+        std::poisson_distribution<int> n_fp(cfg.false_positives_per_scan);
+        const int n = n_fp(rng);
+        const double r0 = cfg.min_range_m;
+        for (int k = 0; k < n; ++k) {
+            // Uniform over the FOV sector area
+            const double r = std::sqrt(r0 * r0 + u01(rng) * (max_r * max_r - r0 * r0));
+            const double b = (2.0 * u01(rng) - 1.0) * half_fov;
+            const double pick = u01(rng);
+            DetectedCone dc{};
+            dc.color = pick < 0.4 ? ConeColor::Blue : (pick < 0.8 ? ConeColor::Yellow : ConeColor::Unknown);
+            dc.confidence = static_cast<float>(0.2 + 0.3 * u01(rng));
+            dc.pos_base = {cfg.mount_pos_base_m.x + r * std::cos(b), cfg.mount_pos_base_m.y + r * std::sin(b), 0.0};
+            dc.cov_xy = polar_cov_xy(r, b, range_sigma(cfg, r), sigma_b);
+            dc.gt_pos_base = dc.pos_base;
+            dc.visible_fraction = 0.0f;
+            dets.push_back(dc);
+        }
+    }
+
+    // Real detectors emit in no particular order; don't leak "sorted by range" or "clutter last".
+    if (enable_noise) std::shuffle(dets.begin(), dets.end(), rng);
+    return dets;
+}
 
 bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, std::string* error) {
     std::ifstream in(preset_path);
@@ -121,10 +283,27 @@ bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, s
             out.cone_detector.max_range_m = j.value("max_range_m", out.cone_detector.max_range_m);
             out.cone_detector.min_range_m = j.value("min_range_m", out.cone_detector.min_range_m);
             out.cone_detector.hfov_deg = j.value("hfov_deg", out.cone_detector.hfov_deg);
-            out.cone_detector.range_noise_pct = j.value("range_noise_pct", out.cone_detector.range_noise_pct);
-            out.cone_detector.bearing_noise_deg = j.value("bearing_noise_deg", out.cone_detector.bearing_noise_deg);
-            out.cone_detector.color_accuracy = j.value("color_accuracy", out.cone_detector.color_accuracy);
-            out.cone_detector.dropout_prob = j.value("dropout_prob", out.cone_detector.dropout_prob);
+            auto& cd = out.cone_detector;
+            cd.range_noise_pct = j.value("range_noise_pct", cd.range_noise_pct);
+            cd.range_noise_quad_per_m = j.value("range_noise_quad_per_m", cd.range_noise_quad_per_m);
+            cd.min_range_sigma_m = j.value("min_range_sigma_m", cd.min_range_sigma_m);
+            cd.bearing_noise_deg = j.value("bearing_noise_deg", cd.bearing_noise_deg);
+            cd.detect_prob_near = j.value("detect_prob_near", cd.detect_prob_near);
+            cd.range_50pct_m = j.value("range_50pct_m", cd.range_50pct_m);
+            cd.falloff_width_m = j.value("falloff_width_m", cd.falloff_width_m);
+            cd.dropout_prob = j.value("dropout_prob", cd.dropout_prob);
+            cd.color_accuracy = j.value("color_accuracy", cd.color_accuracy);
+            cd.color_accuracy_at_max_range = j.value("color_accuracy_at_max_range", cd.color_accuracy_at_max_range);
+            cd.color_swap_share = j.value("color_swap_share", cd.color_swap_share);
+            cd.occlusion = j.value("occlusion", cd.occlusion);
+            cd.cone_base_radius_m = j.value("cone_base_radius_m", cd.cone_base_radius_m);
+            cd.cone_height_m = j.value("cone_height_m", cd.cone_height_m);
+            cd.min_visible_fraction = j.value("min_visible_fraction", cd.min_visible_fraction);
+            cd.false_positives_per_scan = j.value("false_positives_per_scan", cd.false_positives_per_scan);
+            cd.latency_s = j.value("latency_s", cd.latency_s);
+            cd.extrinsic_yaw_bias_deg = j.value("extrinsic_yaw_bias_deg", cd.extrinsic_yaw_bias_deg);
+            cd.extrinsic_pos_bias_m = parse_vec3(j, "extrinsic_pos_bias_m", cd.extrinsic_pos_bias_m);
+            cd.expose_gt_ids = j.value("expose_gt_ids", cd.expose_gt_ids);
         }
     }
     return true;
@@ -152,6 +331,7 @@ void SensorSynthesizer::reset() {
     prev_sim_us_ = 0;
     next_gnss_us_ = 0;
     next_cone_us_ = 0;
+    pending_cone_scans_.clear();
     prev_vel_enu_ = {};
     prev_omega_base_ = {};
     filtered_alpha_base_ = {};
@@ -293,71 +473,25 @@ SynthesizedFrame SensorSynthesizer::update(const ac_ipc::AcStateShm& state, cons
         out.gnss = g;
     }
 
-    // Rate-limited virtual cone detector from track cone GT
+    // Rate-limited virtual cone detector from track cone GT; each scan is released after the
+    // processing latency and keeps its capture time as stamp.
     if (preset_.cone_detector.enabled && track && !track->cones.empty()) {
         const uint64_t cone_period_us = static_cast<uint64_t>(1e6 / std::max(1.0, preset_.cone_detector.rate_hz));
         if (!initialized_ || state.paused_sim_time_us >= next_cone_us_) {
             next_cone_us_ = state.paused_sim_time_us + cone_period_us;
-            std::vector<DetectedCone> dets;
-            const double half_fov_rad = 0.5 * preset_.cone_detector.hfov_deg * kDegToRad;
-            const Vec3 sensor_pos_enu = out.ego_pose.pos + out.ego_pose.basis.to_world(preset_.cone_detector.mount_pos_base_m);
-            std::uniform_real_distribution<double> u01(0.0, 1.0);
-
-            for (const auto& cone : track->cones) {
-                const Vec3 rel_enu = cone.pos_enu - sensor_pos_enu;
-                const Vec3 rel_sensor = out.ego_pose.basis.to_local(rel_enu);
-                const double range = std::hypot(rel_sensor.x, rel_sensor.y);
-                if (range < preset_.cone_detector.min_range_m || range > preset_.cone_detector.max_range_m) {
-                    continue;
-                }
-                const double bearing = std::atan2(rel_sensor.y, rel_sensor.x);
-                if (std::abs(bearing) > half_fov_rad) {
-                    continue;
-                }
-                if (enable_noise_ && u01(rng_) < preset_.cone_detector.dropout_prob) {
-                    continue;
-                }
-
-                double meas_range = range;
-                double meas_bearing = bearing;
-                const double sigma_r = std::max(0.02, range * preset_.cone_detector.range_noise_pct);
-                const double sigma_b = preset_.cone_detector.bearing_noise_deg * kDegToRad;
-                if (enable_noise_) {
-                    std::normal_distribution<double> nr(0.0, sigma_r);
-                    std::normal_distribution<double> nb(0.0, sigma_b);
-                    meas_range = std::max(0.1, range + nr(rng_));
-                    meas_bearing = bearing + nb(rng_);
-                }
-
-                DetectedCone dc{};
-                dc.id = cone.id;
-                dc.color = cone.color;
-                dc.confidence = static_cast<float>(std::clamp(1.0 - 0.3 * (range / preset_.cone_detector.max_range_m), 0.3, 0.99));
-                if (enable_noise_ && u01(rng_) > preset_.cone_detector.color_accuracy) {
-                    dc.color = ConeColor::Unknown;
-                    dc.confidence *= 0.5f;
-                }
-                const Vec3 pos_in_sensor{
-                    meas_range * std::cos(meas_bearing),
-                    meas_range * std::sin(meas_bearing),
-                    rel_sensor.z,
-                };
-                dc.pos_base = preset_.cone_detector.mount_pos_base_m + pos_in_sensor;
-
-                // Approximate XY covariance in base_link
-                const double cb = std::cos(meas_bearing), sb = std::sin(meas_bearing);
-                const double vr = sigma_r * sigma_r;
-                const double vt = (meas_range * sigma_b) * (meas_range * sigma_b);
-                dc.cov_xy = {
-                    vr * cb * cb + vt * sb * sb,
-                    (vr - vt) * cb * sb,
-                    (vr - vt) * cb * sb,
-                    vr * sb * sb + vt * cb * cb,
-                };
-                dets.push_back(dc);
-            }
-            out.detected_cones = std::move(dets);
+            ConeScan scan{};
+            scan.capture_us = state.paused_sim_time_us;
+            scan.cones = simulate_cone_scan(preset_.cone_detector, out.ego_pose, track->cones, enable_noise_, rng_);
+            pending_cone_scans_.push_back(std::move(scan));
+            constexpr size_t kMaxPendingScans = 64;
+            while (pending_cone_scans_.size() > kMaxPendingScans) pending_cone_scans_.pop_front();
         }
+    }
+    const uint64_t cone_latency_us = static_cast<uint64_t>(std::max(0.0, preset_.cone_detector.latency_s) * 1e6);
+    while (!pending_cone_scans_.empty() &&
+           pending_cone_scans_.front().capture_us + cone_latency_us <= state.paused_sim_time_us) {
+        out.cone_scans.push_back(std::move(pending_cone_scans_.front()));
+        pending_cone_scans_.pop_front();
     }
 
     prev_sim_us_ = state.paused_sim_time_us;

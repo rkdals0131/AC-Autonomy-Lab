@@ -89,10 +89,26 @@
       "max_range_m": 25.0,
       "min_range_m": 0.8,
       "hfov_deg": 110.0,
-      "range_noise_pct": 0.015,
+      "range_noise_pct": 0.01,
+      "range_noise_quad_per_m": 0.0005,
+      "min_range_sigma_m": 0.02,
       "bearing_noise_deg": 0.3,
-      "color_accuracy": 0.96,
-      "dropout_prob": 0.02
+      "detect_prob_near": 0.97,
+      "range_50pct_m": 18.0,
+      "falloff_width_m": 2.5,
+      "dropout_prob": 0.0,
+      "color_accuracy": 0.97,
+      "color_accuracy_at_max_range": 0.8,
+      "color_swap_share": 0.25,
+      "occlusion": true,
+      "cone_base_radius_m": 0.114,
+      "cone_height_m": 0.325,
+      "min_visible_fraction": 0.4,
+      "false_positives_per_scan": 0.3,
+      "latency_s": 0.05,
+      "extrinsic_yaw_bias_deg": 0.0,
+      "extrinsic_pos_bias_m": [0.0, 0.0, 0.0],
+      "expose_gt_ids": false
     }
   }
 }

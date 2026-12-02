@@ -4,6 +4,7 @@
 #include "track_loader.hpp"
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <optional>
 #include <random>
@@ -60,6 +61,8 @@ struct LidarMountConfig {
     uint32_t preview_stride = 2;
 };
 
+// Virtual cone detector fed by track GT. Every realism option defaults to "off" so that a preset
+// without the key keeps the original behaviour; the shipped presets turn them on explicitly.
 struct ConeDetectorConfig {
     bool enabled = true;
     std::string frame_id = "base_link";
@@ -68,10 +71,48 @@ struct ConeDetectorConfig {
     double max_range_m = 25.0;
     double min_range_m = 0.8;
     double hfov_deg = 110.0;
+
+    // Range noise sigma = max(min_range_sigma_m, range_noise_pct * r + range_noise_quad_per_m * r^2)
     double range_noise_pct = 0.015;
+    double range_noise_quad_per_m = 0.0;
+    double min_range_sigma_m = 0.02;
     double bearing_noise_deg = 0.3;
-    double color_accuracy = 0.96;
+
+    // Detection probability p(r) = detect_prob_near / (1 + exp((r - range_50pct_m) / falloff_width_m)),
+    // times (1 - dropout_prob) and the visible fraction. range_50pct_m <= 0 disables the falloff.
+    double detect_prob_near = 1.0;
+    double range_50pct_m = 0.0;
+    double falloff_width_m = 2.0;
     double dropout_prob = 0.02;
+
+    // Colour accuracy falls linearly from color_accuracy (0 m) to color_accuracy_at_max_range
+    // (< 0: constant). Of the colour errors, color_swap_share become blue<->yellow or
+    // small<->large orange swaps, the rest become Unknown.
+    double color_accuracy = 0.96;
+    double color_accuracy_at_max_range = -1.0;
+    double color_swap_share = 0.0;
+
+    // Occlusion by nearer cones: horizontal overlap of silhouettes combined with the vertical
+    // shadow cast from the sensor height. Cones below min_visible_fraction are not detected.
+    bool occlusion = false;
+    double cone_base_radius_m = 0.114;
+    double cone_height_m = 0.325;
+    double min_visible_fraction = 0.4;
+
+    // Clutter: Poisson-distributed false positives per scan, uniform over the FOV area.
+    double false_positives_per_scan = 0.0;
+
+    // Processing latency: a scan is released latency_s after capture, stamped with capture time.
+    double latency_s = 0.0;
+
+    // Fixed extrinsic calibration error: the real sensor sits at mount + pos bias, rotated by the
+    // yaw bias, but detections are converted to base_link with the nominal mount.
+    double extrinsic_yaw_bias_deg = 0.0;
+    Vec3 extrinsic_pos_bias_m{0.0, 0.0, 0.0};
+
+    // Debug only: report GT cone ids in Cone.id. Real detectors have no persistent identity, so this
+    // hands SLAM free data association. Use /ac/debug/cone_detection_truth instead.
+    bool expose_gt_ids = false;
 };
 
 struct VehicleParams {
@@ -131,12 +172,33 @@ struct WheelOdomOutput {
 };
 
 struct DetectedCone {
-    uint32_t id = 0;
+    // What the detector reports
+    uint32_t id = 0;  // 0 unless expose_gt_ids
     ConeColor color = ConeColor::Unknown;
     Vec3 pos_base{};
     float confidence = 1.0f;
     std::array<double, 4> cov_xy{};
+
+    // Privileged truth for the same detection (debug/teacher only)
+    uint32_t gt_id = 0;  // 0 = false positive
+    ConeColor gt_color = ConeColor::Unknown;
+    Vec3 gt_pos_base{};
+    float visible_fraction = 1.0f;
 };
+
+struct ConeScan {
+    uint64_t capture_us = 0;
+    std::vector<DetectedCone> cones;
+};
+
+// One scan of the virtual cone detector at the given ego pose (pure function, used by
+// SensorSynthesizer and the tests). Occlusion and extrinsic bias apply even without noise.
+std::vector<DetectedCone> simulate_cone_scan(
+    const ConeDetectorConfig& cfg,
+    const Pose3D& ego,
+    const std::vector<TrackCone>& cones,
+    bool enable_noise,
+    std::mt19937_64& rng);
 
 struct SynthesizedFrame {
     uint64_t stamp_us = 0;
@@ -147,7 +209,8 @@ struct SynthesizedFrame {
     ImuOutput imu{};
     WheelOdomOutput wheel_odom{};
     std::optional<GnssOutput> gnss;
-    std::optional<std::vector<DetectedCone>> detected_cones;
+    // Cone scans whose latency elapsed during this update (usually zero or one).
+    std::vector<ConeScan> cone_scans;
 };
 
 class SensorSynthesizer {
@@ -174,6 +237,7 @@ private:
     uint64_t prev_sim_us_ = 0;
     uint64_t next_gnss_us_ = 0;
     uint64_t next_cone_us_ = 0;
+    std::deque<ConeScan> pending_cone_scans_;
     Vec3 prev_vel_enu_{};
     Vec3 prev_omega_base_{};
     Vec3 filtered_alpha_base_{};

@@ -179,6 +179,7 @@ public:
         pub_gt_cones_ = create_publisher<ac_msgs::msg::ConeArray>("/ac/ground_truth/cones", qos_tl);
         pub_gt_cone_markers_ = create_publisher<visualization_msgs::msg::MarkerArray>("/ac/ground_truth/cone_markers", qos_tl);
         pub_det_cones_ = create_publisher<ac_msgs::msg::ConeArray>("/ac/sensing/cones", qos_be);
+        pub_det_cone_truth_ = create_publisher<ac_msgs::msg::ConeArray>("/ac/debug/cone_detection_truth", qos_be);
         pub_det_cone_markers_ = create_publisher<visualization_msgs::msg::MarkerArray>("/ac/sensing/cone_markers", qos_be);
         pub_drive_state_ = create_publisher<ac_msgs::msg::DriveState>("/ac/drive/state", qos_rel);
         pub_sensors_cfg_ = create_publisher<std_msgs::msg::String>("/ac/sensors/config", qos_tl);
@@ -959,18 +960,22 @@ private:
             pub_gnss_vel_->publish(gv);
         }
 
-        // /ac/sensing/cones
-        if (frame.detected_cones.has_value()) {
+        // /ac/sensing/cones (+ index-aligned privileged truth on /ac/debug/cone_detection_truth).
+        // Stamped with the capture time; released after the configured detector latency.
+        for (const auto& scan : frame.cone_scans) {
+            const auto scan_stamp = stamp_from_us(scan.capture_us);
             ac_msgs::msg::ConeArray arr{};
-            arr.header.stamp = stamp;
+            arr.header.stamp = scan_stamp;
             arr.header.frame_id = preset_.cone_detector.frame_id;
+            ac_msgs::msg::ConeArray truth{};
+            truth.header = arr.header;
             visualization_msgs::msg::MarkerArray marr{};
             visualization_msgs::msg::Marker clear{};
             clear.action = visualization_msgs::msg::Marker::DELETEALL;
             marr.markers.push_back(clear);
 
-            for (size_t i = 0; i < frame.detected_cones->size(); ++i) {
-                const auto& dc = (*frame.detected_cones)[i];
+            for (size_t i = 0; i < scan.cones.size(); ++i) {
+                const auto& dc = scan.cones[i];
                 ac_msgs::msg::Cone c{};
                 c.id = dc.id;
                 c.color = static_cast<uint8_t>(dc.color);
@@ -980,10 +985,22 @@ private:
                 c.confidence = dc.confidence;
                 c.covariance_xy = dc.cov_xy;
                 arr.cones.push_back(c);
+
+                // id = GT cone id (0 = false positive), colour/position = truth, confidence = visible fraction
+                ac_msgs::msg::Cone t{};
+                t.id = dc.gt_id;
+                t.color = static_cast<uint8_t>(dc.gt_color);
+                t.position.x = dc.gt_pos_base.x;
+                t.position.y = dc.gt_pos_base.y;
+                t.position.z = dc.gt_pos_base.z;
+                t.confidence = dc.visible_fraction;
+                truth.cones.push_back(t);
+
                 marr.markers.push_back(
-                    make_cone_marker(static_cast<int32_t>(i + 1), "det_cones", arr.header.frame_id, stamp, dc.pos_base, dc.color));
+                    make_cone_marker(static_cast<int32_t>(i + 1), "det_cones", arr.header.frame_id, scan_stamp, dc.pos_base, dc.color));
             }
             pub_det_cones_->publish(arr);
+            pub_det_cone_truth_->publish(truth);
             pub_det_cone_markers_->publish(marr);
         }
 
@@ -1066,6 +1083,7 @@ private:
     rclcpp::Publisher<ac_msgs::msg::ConeArray>::SharedPtr pub_gt_cones_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_gt_cone_markers_;
     rclcpp::Publisher<ac_msgs::msg::ConeArray>::SharedPtr pub_det_cones_;
+    rclcpp::Publisher<ac_msgs::msg::ConeArray>::SharedPtr pub_det_cone_truth_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_det_cone_markers_;
     rclcpp::Publisher<ac_msgs::msg::DriveState>::SharedPtr pub_drive_state_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_sensors_cfg_;
