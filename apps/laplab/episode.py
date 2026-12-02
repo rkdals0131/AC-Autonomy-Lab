@@ -20,8 +20,11 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
                 cfg: EpisodeConfig | None = None) -> dict:
     """Runs one episode and returns a JSON-able result. Raises Interrupted (nothing to score).
 
-    timer: update(obs) each frame, .done, .result() -> dict (with 'cost'), .lateral(obs) -> offset for logs."""
+    timer: update(obs) each frame, .done, .result() -> dict (with 'cost'), .lateral(obs) -> offset for logs.
+    The timer always gets the true frame from env.step; when the env has observe(obs) (noise.NoisyEnv), the
+    driver gets that estimate instead."""
     cfg = cfg or EpisodeConfig()
+    see = getattr(env, "observe", None) or (lambda o: o)
     wall0 = time.time()
     obs = env.reset(*start_pose)
     driver.reset()
@@ -39,7 +42,7 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
                          round(obs.yaw_rate, 3), round(obs.vy, 3), *_wheel_cols(obs)])
         if timer.done:
             break
-        cmd = driver.act(obs)
+        cmd = driver.act(see(obs))
         obs = env.step(cmd)
 
     out = timer.result()
@@ -58,7 +61,7 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
         t_stop, x0, y0 = obs.t, obs.x, obs.y
         d_max = abs(timer.lateral(obs))
         while obs.speed > 0.3 and obs.t - t_stop < cfg.stop_timeout_s:
-            obs = env.step(driver.act(obs))
+            obs = env.step(driver.act(see(obs)))
             d_max = max(d_max, abs(timer.lateral(obs)))
         out["stop_m"] = round(math.hypot(obs.x - x0, obs.y - y0), 2)
         out["stop_s"] = round(obs.t - t_stop, 2)

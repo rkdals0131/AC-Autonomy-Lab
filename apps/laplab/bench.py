@@ -1,0 +1,583 @@
+"""Common benchmark ("exam"): any driver / policy, the same events, perturbations and sensing noise, one report.
+
+  pixi run python apps/laplab/bench.py --suite standard --seeds 5 --workers 6 \
+      --cand name=trim_cl1,driver=trim,params=bridge/recordings/laptune/ksae_cl1/best.json,transitions=clothoid \
+      --cand name=path_n2,driver=path,params=bridge/recordings/laptune/skid_night2/best.json \
+      --event skidpad:FSK-2026-Skidpad:ksae --env dyn:bridge/recordings/models/ucm_2016_dyn_v0.json \
+      --out bridge/recordings/bench/<name>
+
+A run = candidate x event x environment x condition x seed. Each run is one episode (episode.run_episode); the
+timer and the cone-hit penalties always use the GT course and the true state, the driver gets what the condition
+gives it (noise.NoisyEnv) and drives a path built from the GT or the ESTIMATED cone map (perception.py).
+
+Candidates (`Candidate`): a driver factory + parameters (+ course options of its own planner: `transitions`).
+  driver: 'path' (PathDriver), 'trim' (TrimDriver), 'launch' (accel.LaunchDriver), 'course' (the course's own
+  choice), or 'module:attr' - any importable callable (apps/laplab is on sys.path)
+      factory(path, vehicle, params, course=course) -> driver     (course is passed only if accepted)
+  A driver needs reset() and act(obs) -> Command; optional stop_mode (bool attribute; without it the harness
+  brakes after the scored part) and predicted_time(). An MPC, an imitation or RL policy, or an e2e net plugs in
+  as such a factory; with `privileged: false` conditions it gets no per-wheel signals, so it must not need them.
+Events: 'skidpad:<track>:<scoring>', 'accel:<track>', 'circuit:<track>' (perception is skidpad/accel only).
+Environments: 'dyn:<model.json>' (DynEnv, the fitted model; robust.py's model perturbations apply), 'kinematic'.
+Conditions (`CONDITIONS`, one dict; `SUITES` lists them): model perturbation (robust.SCENARIOS name),
+  localization noise (noise.LOC_LEVELS spec), privileged on/off (+ slip estimate), perception level
+  (perception.PERC_LEVELS) and protocol. Stochastic conditions run `seeds` times; the seeds are shared between
+  candidates (common random numbers: the same noise for everyone).
+Output: results.json (every run) and REPORT.md (per condition and aggregate: mean, worst, DNF rate, CVaR 20 %).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib
+import inspect
+import json
+import math
+import sys
+import time
+import zlib
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import numpy as np  # noqa: E402
+
+from courses import make_course  # noqa: E402
+from driver import Command, PathDriver, default_params  # noqa: E402
+from envs import KinematicConfig, KinematicEnv  # noqa: E402
+from episode import EpisodeConfig, run_episode  # noqa: E402
+from noise import LocalizationNoise, NoisyEnv, loc_noise  # noqa: E402
+import perception as P  # noqa: E402
+import robust  # noqa: E402
+
+MAX_WORKERS = 6
+DNF_NO_COURSE = 2000.0       # cost when no course could be fitted (nothing driven)
+
+# ----------------------------------------------------------------------------------------------- conditions
+# One dict: name -> condition. Fields (all optional): group, model (robust.SCENARIOS name), loc (noise spec),
+# perc (perception level / spec or None = GT map), protocol (static | survey | online), privileged, slip_est,
+# look_s (static look), survey_mps, refit_s.
+CONDITIONS: dict[str, dict] = {"nominal": {"group": "nominal"}}
+for _n in robust.CHECK_SET[1:]:
+    CONDITIONS[_n] = {"group": "model", "model": _n}
+for _l in ("low", "mid", "high"):
+    CONDITIONS[f"loc {_l}"] = {"group": "loc", "loc": _l}
+for _c in ("pos", "yaw", "speed", "yaw_rate", "latency", "dropout"):
+    CONDITIONS[f"loc high:{_c}"] = {"group": "loc_part", "loc": f"high:{_c}"}
+CONDITIONS["no wheel signals"] = {"group": "priv", "privileged": False}
+CONDITIONS["no wheel signals + slip est"] = {"group": "priv", "privileged": False, "slip_est": True}
+for _l in ("perfect", "low", "mid", "high"):
+    CONDITIONS[f"perc {_l}"] = {"group": "perc", "perc": _l}
+for _l in ("mid", "high"):
+    for _p in ("survey", "online"):
+        CONDITIONS[f"perc {_l} {_p}"] = {"group": "perc_proto", "perc": _l, "protocol": _p}
+for _l in ("low", "mid", "high"):
+    CONDITIONS[f"real {_l}"] = {"group": "real", "loc": _l, "perc": _l, "privileged": False, "slip_est": True,
+                                "protocol": "online"}
+CONDITIONS["real mid + grip x0.95"] = {"group": "real", "model": "grip x0.95", "loc": "mid", "perc": "mid",
+                                       "privileged": False, "slip_est": True, "protocol": "online"}
+CONDITIONS["real mid + delay +1 frame"] = {"group": "real", "model": "delay +1 frame", "loc": "mid", "perc": "mid",
+                                           "privileged": False, "slip_est": True, "protocol": "online"}
+
+SUITES: dict[str, list[str]] = {
+    "smoke": ["nominal", "loc mid", "perc mid", "real mid"],
+    "standard": (["nominal"] + robust.CHECK_SET[1:] + ["loc low", "loc mid", "loc high", "no wheel signals",
+                 "no wheel signals + slip est", "perc low", "perc mid", "perc high", "real low", "real mid",
+                 "real high", "real mid + grip x0.95"]),
+    "noise": ["nominal", "loc low", "loc mid", "loc high"] + [f"loc high:{c}" for c in
+              ("pos", "yaw", "speed", "yaw_rate", "latency", "dropout")],
+    "perception": ["nominal", "perc perfect", "perc low", "perc mid", "perc high", "perc mid survey",
+                   "perc mid online", "perc high survey", "perc high online"],
+}
+SUITES["full"] = list(CONDITIONS)
+
+GROUP_ORDER = ["nominal", "model", "loc", "loc_part", "priv", "perc", "perc_proto", "real"]
+
+
+def is_stochastic(c: dict) -> bool:
+    return (not loc_noise(c.get("loc")).is_zero) or P.perc_noise(c.get("perc")) is not None
+
+
+# ----------------------------------------------------------------------------------------------- candidates
+@dataclass
+class Candidate:
+    name: str
+    driver: str = "path"                 # path | trim | launch | course | module:attr
+    params: dict = field(default_factory=dict)
+    transitions: str = "tangent"         # skidpad planner option
+    events: list | None = None           # event kinds it runs (None: by driver)
+    source: str = ""
+
+    def runs(self, kind: str) -> bool:
+        if self.events is not None:
+            return kind in self.events
+        if self.driver == "launch":
+            return kind in ("accel", "launch")
+        if self.driver in ("path", "trim"):
+            return kind in ("skidpad", "circuit")
+        return True
+
+    @staticmethod
+    def from_spec(spec) -> "Candidate":
+        """dict, or 'name=..,driver=..,params=<json>,transitions=..,events=skidpad+accel'."""
+        if isinstance(spec, str):
+            d = dict(kv.split("=", 1) for kv in spec.split(",") if kv.strip())
+        else:
+            d = dict(spec)
+        params, src = d.get("params", {}), ""
+        if isinstance(params, str):
+            src = params
+            j = json.loads(Path(params).read_text(encoding="utf-8"))
+            params = j.get("params", j)
+        ev = d.get("events")
+        if isinstance(ev, str):
+            ev = [e for e in ev.replace("+", " ").split() if e]
+        return Candidate(name=d.get("name") or Path(src).parent.name or d.get("driver", "path"),
+                         driver=d.get("driver", "path"), params={k: float(v) for k, v in params.items()},
+                         transitions=d.get("transitions", "tangent"), events=ev, source=src)
+
+
+def make_factory(name: str):
+    """Driver factory by name: factory(path, vehicle, params, course) -> driver."""
+    if name == "path":
+        return lambda path, veh, params, course=None: PathDriver(path, veh, params)
+    if name == "trim":
+        from trim import TrimDriver
+        return lambda path, veh, params, course=None: TrimDriver(path, veh, params)
+    if name == "launch":
+        from accel import LaunchDriver
+        return lambda path, veh, params, course=None: LaunchDriver(path, veh, params)
+    if name == "course":
+        return lambda path, veh, params, course=None: course.make_driver(path, veh, params)
+    if ":" in name:
+        mod, attr = name.split(":", 1)
+        obj = getattr(importlib.import_module(mod), attr)
+        try:
+            takes_course = "course" in inspect.signature(obj).parameters
+        except (TypeError, ValueError):
+            takes_course = False
+        if takes_course:
+            return lambda path, veh, params, course=None: obj(path, veh, params, course=course)
+        return lambda path, veh, params, course=None: obj(path, veh, params)
+    raise ValueError(f"unknown driver '{name}' (path, trim, launch, course or module:attr)")
+
+
+class PolicyAdapter:
+    """Gives a driver without stop_mode / predicted_time what run_episode expects: after the scored part it
+    keeps the policy's steering and brakes."""
+
+    def __init__(self, d):
+        self.d = d
+        self._stop = False
+
+    @property
+    def stop_mode(self):
+        return self._stop
+
+    @stop_mode.setter
+    def stop_mode(self, v):
+        self._stop = bool(v)
+
+    def reset(self):
+        self._stop = False
+        self.d.reset()
+
+    def predicted_time(self) -> float:
+        return float("nan")
+
+    def act(self, o):
+        c = self.d.act(o)
+        return Command(steer=c.steer, throttle=0.0, brake=1.0, gear=c.gear) if self._stop else c
+
+
+def _adapt(d):
+    return d if (hasattr(d, "stop_mode") and hasattr(d, "predicted_time")) else PolicyAdapter(d)
+
+
+# ----------------------------------------------------------------------------------------------- events, envs
+def parse_event(spec: str) -> dict:
+    parts = spec.split(":")
+    kind = parts[0]
+    if kind not in ("skidpad", "accel", "circuit", "launch"):
+        raise ValueError(f"event kind must be skidpad, accel, circuit or launch: '{spec}'")
+    track = parts[1] if len(parts) > 1 and parts[1] else {"skidpad": "skidpad_std", "accel": "accel_std",
+                                                          "circuit": "oval", "launch": "skidpad_std"}[kind]
+    scoring = parts[2] if len(parts) > 2 else "fs"
+    name = f"{kind}/{track}" + (f"/{scoring}" if kind == "skidpad" else "")
+    return {"name": name, "kind": kind, "track": track, "scoring": scoring}
+
+
+def parse_env(spec: str) -> dict:
+    if spec == "kinematic":
+        return {"name": "kinematic", "kind": "kinematic", "model": None}
+    if spec.startswith("dyn"):
+        model = spec.split(":", 1)[1] if ":" in spec else ""
+        return {"name": "dyn" + (f":{Path(model).stem}" if model else ":default"), "kind": "dyn", "model": model}
+    raise ValueError(f"env must be 'kinematic' or 'dyn[:<model.json>]': '{spec}'")
+
+
+_MODEL_CACHE: dict[str, dict] = {}
+
+
+def _model(path: str) -> dict:
+    from dynenv import default_params as dyn_defaults, load_params
+    if not path:
+        return dyn_defaults()
+    if path not in _MODEL_CACHE:
+        _MODEL_CACHE[path] = load_params(path)
+    return _MODEL_CACHE[path]
+
+
+def make_env(env: dict, kind: str, scenario: str):
+    """(env, start offset) for a robust.SCENARIOS perturbation, or (None, None) when it does not apply."""
+    front, rear, delay, off = robust.SCENARIOS[scenario]
+    if env["kind"] == "dyn":
+        from dynenv import DynEnv
+        m, off = robust.perturbed(_model(env["model"]), scenario)
+        return DynEnv(m), off
+    if (front != rear) or delay:
+        return None, None             # the kinematic stand-in has no axle balance or actuator delay model
+    accel = kind in ("accel", "launch")
+    cfg = KinematicConfig(a_drive_max=12.0, traction_mps2=8.0) if accel else KinematicConfig()
+    cfg.grip_mps2 *= front
+    return KinematicEnv(cfg=cfg), off
+
+
+# ----------------------------------------------------------------------------------------------- one run
+def _seeds(seed: int, cond_name: str, event_name: str) -> list[np.random.Generator]:
+    ss = np.random.SeedSequence([seed, zlib.crc32(cond_name.encode()), zlib.crc32(event_name.encode())])
+    return [np.random.default_rng(s) for s in ss.spawn(3)]
+
+
+def run_job(job: dict) -> dict:
+    """One episode (top level so worker processes can run it)."""
+    w0 = time.time()
+    cand, ev, envd, cname, cond, seed = (job["candidate"], job["event"], job["env"], job["cond_name"],
+                                         job["cond"], job["seed"])
+    row = {"candidate": cand["name"], "event": ev["name"], "env": envd["name"], "condition": cname,
+           "group": cond.get("group", ""), "seed": seed}
+    env, off = make_env(envd, ev["kind"], cond.get("model", "nominal"))
+    if env is None:
+        return {**row, "status": "n/a"}
+    veh = env.vehicle
+    params = {**default_params(), **cand["params"]}
+    course_driver = "trim" if cand["driver"] == "trim" else "path"
+    gt = make_course(ev["track"], veh, event=ev["kind"], driver=course_driver, scoring=ev["scoring"],
+                     transitions=cand.get("transitions", "tangent"))
+    gt_path = gt.path(params)
+    start = robust.shifted(gt.start_pose(gt_path), off)
+    r_loc, r_det, r_env = _seeds(seed, cname, ev["name"])
+    lcfg = loc_noise(cond.get("loc"))
+    pcfg = P.perc_noise(cond.get("perc"))
+    proc = LocalizationNoise(lcfg, r_loc)
+    course, path, refit, mapping = gt, gt_path, None, None
+    if pcfg is not None:
+        protocol = cond.get("protocol", "static")
+        cones, labels = P.gt_cones(gt)
+        det = P.ConeDetector(pcfg, cones, labels, r_det)
+        mapper = P.ConeMapper()
+        if protocol == "survey":
+            poses = P.route_poses(gt_path, cond.get("survey_mps", 5.0), pcfg.hz)
+        else:
+            poses = P.static_poses(start, cond.get("look_s", 1.0), pcfg.hz)
+        P.build_map(det, mapper, proc, poses)
+        est = P.CourseEstimator(gt, veh)
+        pose0 = proc.pose(*start, 0.0)             # the car's own estimate of where it stands
+        xy, labs, _ = mapper.cones()
+        try:
+            course, diag = est.build(xy, labs, pose0)
+            path = course.path(params)
+        except (ValueError, np.linalg.LinAlgError) as e:
+            return {**row, "status": "dnf", "reason": f"no_course: {e}", "cost": DNF_NO_COURSE, "cones": 0,
+                    "time": None, "progress_m": 0.0, "map": {"cones": int(len(xy))}, "wall_s": round(time.time() - w0, 2)}
+        row["map"] = {**diag, **est.errors(course, params), "protocol": protocol}
+        if protocol == "online":
+            mapping = P.OnlineMapping(det, mapper)
+            refit = (est, mapper, pose0, cond.get("refit_s", 1.0))
+    drv = _adapt(make_factory(cand["driver"])(path, veh, params, course=course))
+    if refit is not None:
+        est, mapper, pose0, refit_s = refit
+        drv = P.OnlineRefit(drv, est, mapper, params, pose0, refit_s)
+    noisy = (not lcfg.is_zero) or (not cond.get("privileged", True)) or mapping is not None
+    if noisy:
+        env = NoisyEnv(env, lcfg, privileged=cond.get("privileged", True), slip_est=cond.get("slip_est", False),
+                       seed=r_env, perception=mapping, loc_process=proc)
+    res = run_episode(env, drv, gt.make_timer(gt_path), start, EpisodeConfig(traj_hz=0.0))
+    laps = res.get("laps4") or res.get("lap_times") or []
+    row.update({"status": res["status"], "reason": res.get("reason", ""), "cost": res["cost"],
+                "cones": len(res.get("cones_hit", [])),
+                "time": res.get("total_time") if res.get("total_time") is not None else
+                (round(sum(res.get("lap_times", [])), 4) if res["status"] == "ok" and res.get("lap_times") else None),
+                "laps": laps, "progress_m": res.get("progress_m"), "v_max": res.get("v_max")})
+    if noisy:
+        row["loc"] = env.summary()
+    if refit is not None:
+        row["refits"] = drv.refits
+        row["refit_failures"] = drv.failures
+        if drv.course is not None:
+            row["map_final"] = est.errors(drv.course, params)
+    row["wall_s"] = round(time.time() - w0, 2)
+    return row
+
+
+# ----------------------------------------------------------------------------------------------- harness
+def make_jobs(candidates: list[Candidate], events: list[dict], envs: list[dict], conditions: dict[str, dict],
+              seeds: int) -> list[dict]:
+    jobs = []
+    for ev in events:
+        for envd in envs:
+            for cand in candidates:
+                if not cand.runs(ev["kind"]):
+                    continue
+                for cname, cond in conditions.items():
+                    if cond.get("perc") and ev["kind"] not in ("skidpad", "accel"):
+                        continue
+                    for s in range(seeds if is_stochastic(cond) else 1):
+                        jobs.append({"candidate": asdict(cand), "event": ev, "env": envd, "cond_name": cname,
+                                     "cond": cond, "seed": s})
+    return jobs
+
+
+def run_bench(candidates: list[Candidate], events: list[dict], envs: list[dict], conditions: dict[str, dict],
+              seeds: int = 5, workers: int = 4, verbose: bool = True) -> dict:
+    """Python API: runs everything, returns {"meta", "rows", "summary"}."""
+    candidates = [c if isinstance(c, Candidate) else Candidate.from_spec(c) for c in candidates]
+    events = [parse_event(e) if isinstance(e, str) else e for e in events]
+    envs = [parse_env(e) if isinstance(e, str) else e for e in envs]
+    jobs = make_jobs(candidates, events, envs, conditions, seeds)
+    workers = max(1, min(int(workers), MAX_WORKERS))
+    t0 = time.time()
+    rows: list[dict] = []
+    if verbose:
+        print(f"{len(jobs)} runs, {workers} workers", flush=True)
+    if workers == 1:
+        for i, j in enumerate(jobs):
+            rows.append(run_job(j))
+            if verbose:
+                _progress(i + 1, len(jobs), rows[-1], t0)
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(run_job, j) for j in jobs]
+            for i, f in enumerate(as_completed(futs)):
+                rows.append(f.result())
+                if verbose:
+                    _progress(i + 1, len(jobs), rows[-1], t0)
+    order = {id(j): k for k, j in enumerate(jobs)}
+    key = {(j["candidate"]["name"], j["event"]["name"], j["env"]["name"], j["cond_name"], j["seed"]): order[id(j)]
+           for j in jobs}
+    rows.sort(key=lambda r: key.get((r["candidate"], r["event"], r["env"], r["condition"], r["seed"]), 0))
+    meta = {"created": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "seeds": seeds,
+            "wall_s": round(time.time() - t0, 1), "candidates": [asdict(c) for c in candidates], "events": events,
+            "envs": envs, "conditions": conditions}
+    return {"meta": meta, "rows": rows, "summary": summarize(rows, list(conditions))}
+
+
+def _progress(i: int, n: int, r: dict, t0: float) -> None:
+    if r.get("status") == "n/a":
+        return
+    c = r.get("cost")
+    print(f"  [{i}/{n} {time.time() - t0:6.0f}s] {r['candidate']:14s} {r['event']:28s} {r['condition']:28s} "
+          f"s{r['seed']} {r['status']:3s} {c if c is not None else '-':>9} cones {r.get('cones', '-')} "
+          f"{r.get('reason', '') if r['status'] != 'ok' else ''}", flush=True)
+
+
+def cvar(costs: list[float], frac: float = 0.2) -> float | None:
+    if not costs:
+        return None
+    k = max(1, math.ceil(frac * len(costs)))
+    return float(np.mean(sorted(costs)[-k:]))
+
+
+def _stats(rows: list[dict]) -> dict:
+    rows = [r for r in rows if r.get("status") != "n/a"]
+    if not rows:
+        return {}
+    costs = [r["cost"] for r in rows]
+    ok = [r for r in rows if r["status"] == "ok"]
+    out = {"n": len(rows), "dnf": len(rows) - len(ok), "dnf_rate": round((len(rows) - len(ok)) / len(rows), 3),
+           "mean": round(float(np.mean(costs)), 4), "worst": round(max(costs), 4), "cvar20": round(cvar(costs), 4),
+           "ok_mean": round(float(np.mean([r["cost"] for r in ok])), 4) if ok else None,
+           "ok_worst": round(max(r["cost"] for r in ok), 4) if ok else None,
+           "cones_mean": round(float(np.mean([r.get("cones", 0) for r in rows])), 3),
+           "reasons": sorted({r.get("reason", "") for r in rows if r["status"] != "ok"})}
+    maps = [r["map"] for r in rows if r.get("map")]
+    if maps:
+        for k in ("c_err_m", "r_path_err_m", "heading_err_deg", "lat_err_finish_m"):
+            v = [abs(m[k]) for m in maps if k in m]
+            if v:
+                out[f"map_{k}_mean"] = round(float(np.mean(v)), 4)
+    locs = [r["loc"] for r in rows if r.get("loc")]
+    if locs:
+        out["loc_pos_rms_m"] = round(float(np.mean([x["pos_rms_m"] for x in locs])), 4)
+        out["loc_est_rms_m"] = round(float(np.mean([x.get("est_pos_rms_m", 0.0) for x in locs])), 4)
+    return out
+
+
+def summarize(rows: list[dict], cond_order: list[str]) -> dict:
+    """{(event, env): {candidate: {"overall", "groups": {g: stats}, "conditions": {c: stats}}}} as nested dicts."""
+    out: dict = {}
+    for r in rows:
+        out.setdefault(r["event"], {}).setdefault(r["env"], {}).setdefault(r["candidate"], []).append(r)
+    for ev, by_env in out.items():
+        for envn, by_c in by_env.items():
+            for cn, rs in by_c.items():
+                conds = {}
+                for c in cond_order:
+                    cr = [r for r in rs if r["condition"] == c]
+                    if cr:
+                        conds[c] = _stats(cr)
+                groups = {}
+                for g in GROUP_ORDER:
+                    gr = [r for r in rs if r.get("group") == g]
+                    if gr:
+                        groups[g] = _stats(gr)
+                by_c[cn] = {"overall": _stats(rs), "groups": groups, "conditions": conds}
+    return out
+
+
+# ----------------------------------------------------------------------------------------------- report
+def _fmt(s: dict | None, key: str = "mean") -> str:
+    if not s:
+        return "-"
+    v = s.get(key)
+    if v is None:
+        return "-"
+    txt = f"{v:.3f}" if v < 1000 else f"{v:.0f}"
+    if s.get("dnf"):
+        txt += f" ({s['dnf']}/{s['n']} DNF)"
+    return txt
+
+
+def report_md(result: dict, title: str = "Benchmark") -> str:
+    meta, summ = result["meta"], result["summary"]
+    L = [f"# {title}", "", f"- Created {meta['created']}, {len(result['rows'])} runs, {meta['wall_s']} s wall, "
+         f"seeds per stochastic condition: {meta['seeds']}",
+         "- Cost: the event's own score (time + cone penalties); DNF = 1000 + 1000 x (share not driven), "
+         f"no course from the map = {DNF_NO_COURSE:g}. CVaR20 = mean of the worst 20 % of runs.", ""]
+    L.append("## Candidates\n")
+    L.append("| name | driver | transitions | params |")
+    L.append("| --- | --- | --- | --- |")
+    for c in meta["candidates"]:
+        L.append(f"| {c['name']} | {c['driver']} | {c['transitions']} | {c['source'] or '-'} |")
+    L.append("")
+    for ev, by_env in summ.items():
+        for envn, by_c in by_env.items():
+            cands = list(by_c)
+            L.append(f"## {ev} / {envn}\n")
+            L.append("| candidate | nominal | mean | worst | DNF rate | CVaR20 | mean (finished) | cones/run |")
+            L.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+            for cn in cands:
+                s = by_c[cn]
+                o, nom = s["overall"], s["conditions"].get("nominal")
+                L.append(f"| {cn} | {_fmt(nom)} | {_fmt(o)} | {_fmt(o, 'worst')} | {o['dnf_rate'] * 100:.0f} % | "
+                         f"{_fmt(o, 'cvar20')} | {_fmt(o, 'ok_mean')} | {o['cones_mean']:.2f} |")
+            L.append("")
+            L.append("Per group (mean cost; DNF count):\n")
+            L.append("| group | " + " | ".join(cands) + " |")
+            L.append("| --- |" + " --- |" * len(cands))
+            for g in GROUP_ORDER:
+                if any(g in by_c[c]["groups"] for c in cands):
+                    L.append(f"| {g} | " + " | ".join(_fmt(by_c[c]["groups"].get(g)) for c in cands) + " |")
+            L.append("")
+            L.append("Per condition (mean cost over seeds; DNF count; mean cones):\n")
+            L.append("| condition | " + " | ".join(cands) + " |")
+            L.append("| --- |" + " --- |" * len(cands))
+            conds = [c for c in meta["conditions"] if any(c in by_c[x]["conditions"] for x in cands)]
+            for c in conds:
+                cells = []
+                for x in cands:
+                    s = by_c[x]["conditions"].get(c)
+                    cells.append("-" if not s else f"{_fmt(s)} c{s['cones_mean']:.1f}")
+                L.append(f"| {c} | " + " | ".join(cells) + " |")
+            L.append("")
+            # map / localization diagnostics (candidate independent up to the path it drives)
+            diag = []
+            for c in conds:
+                s = by_c[cands[0]]["conditions"].get(c, {})
+                keys = [k for k in s if k.startswith("map_") or k.startswith("loc_")]
+                if keys:
+                    diag.append(f"| {c} | " + ", ".join(f"{k.replace('map_', '').replace('_mean', '')} "
+                                                       f"{s[k]:.3f}" for k in keys) + " |")
+            if diag:
+                L.append(f"Map / localization errors ({cands[0]}'s runs, mean of |error|):\n")
+                L.append("| condition | errors |")
+                L.append("| --- | --- |")
+                L.extend(diag)
+                L.append("")
+            reasons = {cn: by_c[cn]["overall"].get("reasons") for cn in cands if by_c[cn]["overall"].get("reasons")}
+            if reasons:
+                L.append("DNF reasons: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in reasons.items()))
+                L.append("")
+    return "\n".join(L)
+
+
+def write_outputs(result: dict, out_dir: Path, title: str) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "results.json").write_text(json.dumps(result, indent=1, default=float), encoding="utf-8")
+    (out_dir / "REPORT.md").write_text(report_md(result, title), encoding="utf-8")
+
+
+# ----------------------------------------------------------------------------------------------- CLI
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--cand", action="append", default=[], help="candidate: name=..,driver=..,params=<json>,"
+                    "transitions=..,events=skidpad+accel (repeat)")
+    ap.add_argument("--candidates", default="", help="JSON file with a list of candidate dicts")
+    ap.add_argument("--event", action="append", default=[], help="skidpad:<track>:<fs|ksae|ksae_gates>, "
+                    "accel:<track>, circuit:<track> (repeat)")
+    ap.add_argument("--env", action="append", default=[], help="dyn:<model.json> or kinematic (repeat)")
+    ap.add_argument("--suite", default="smoke", help=f"condition suite: {', '.join(SUITES)}")
+    ap.add_argument("--only", default="", help="comma-separated condition names instead of the suite")
+    ap.add_argument("--conditions", default="", help="JSON file with extra conditions {name: {...}} (added to "
+                    "the suite)")
+    ap.add_argument("--seeds", type=int, default=5)
+    ap.add_argument("--workers", type=int, default=4, help=f"processes (at most {MAX_WORKERS})")
+    ap.add_argument("--out", default="", help="output directory (default bridge/recordings/bench/<time>)")
+    ap.add_argument("--title", default="")
+    ap.add_argument("--list", action="store_true", help="print the suites and conditions and exit")
+    args = ap.parse_args(argv)
+
+    if args.list:
+        for s, cs in SUITES.items():
+            print(f"{s}: {', '.join(cs)}")
+        for c, d in CONDITIONS.items():
+            print(f"  {c}: {d}")
+        return 0
+    cands = [Candidate.from_spec(c) for c in args.cand]
+    if args.candidates:
+        cands += [Candidate.from_spec(c) for c in json.loads(Path(args.candidates).read_text(encoding="utf-8"))]
+    if not cands:
+        ap.error("no candidates (--cand / --candidates)")
+    allc = dict(CONDITIONS)
+    if args.conditions:
+        extra = json.loads(Path(args.conditions).read_text(encoding="utf-8"))
+        allc.update(extra)
+    if args.only:
+        names = [n.strip() for n in args.only.split(",") if n.strip()]
+    else:
+        if args.suite not in SUITES:
+            ap.error(f"unknown suite {args.suite}")
+        names = list(SUITES[args.suite]) + ([n for n in extra if n not in SUITES[args.suite]]
+                                            if args.conditions else [])
+    bad = [n for n in names if n not in allc]
+    if bad:
+        ap.error(f"unknown conditions: {bad}")
+    conditions = {n: allc[n] for n in names}
+    events = [parse_event(e) for e in (args.event or ["skidpad:skidpad_std:ksae"])]
+    envs = [parse_env(e) for e in (args.env or ["dyn"])]
+    result = run_bench(cands, events, envs, conditions, seeds=args.seeds, workers=args.workers)
+    out = Path(args.out) if args.out else REPO / "bridge" / "recordings" / "bench" / dt.datetime.now().strftime(
+        "%Y%m%d_%H%M%S")
+    write_outputs(result, out, args.title or f"Benchmark: {args.suite if not args.only else 'custom'}")
+    print(report_md(result, args.title or "Benchmark"))
+    print(f"\nwritten to {out}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
