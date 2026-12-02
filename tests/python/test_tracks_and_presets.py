@@ -1,25 +1,38 @@
-"""Verify installed Assetto Corsa tracks, CSP Lua bridge app, and sensor rig preset JSONs."""
+"""Verify installed Assetto Corsa tracks, CSP Lua bridge app, and sensor rig preset JSONs.
+
+Checks that need the game or the (not redistributed) FSK track data are skipped when those are absent.
+"""
 from __future__ import annotations
 
 import json
+import sys
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-AC_ROOT = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa")
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from ac_paths import find_ac_root  # noqa: E402
+
+AC_ROOT = find_ac_root()
+TRACK_IDS = ("FSK-2026-Endurance", "FSK-2026-Skidpad")
+HAVE_TRACK_DATA = all((REPO_ROOT / "tracks" / f"{tid}.json").exists() for tid in TRACK_IDS)
 
 
 class TestTracksAndPresets(unittest.TestCase):
-    def test_fsk_tracks_installed_in_ac(self) -> None:
-        for tid in ("FSK-2026-Endurance", "FSK-2026-Skidpad"):
-            kn5 = AC_ROOT / "content" / "tracks" / tid / f"{tid}.kn5"
-            self.assertTrue(kn5.exists(), f"Missing installed AC track: {kn5}")
-            gt_json = REPO_ROOT / "tracks" / f"{tid}.json"
-            self.assertTrue(gt_json.exists(), f"Missing repo track GT: {gt_json}")
-            data = json.loads(gt_json.read_text(encoding="utf-8"))
+    @unittest.skipUnless(HAVE_TRACK_DATA, "tracks/FSK-2026-*.json not installed (see tracks/README.md)")
+    def test_fsk_track_data(self) -> None:
+        for tid in TRACK_IDS:
+            data = json.loads((REPO_ROOT / "tracks" / f"{tid}.json").read_text(encoding="utf-8"))
             self.assertGreater(len(data.get("cones", [])), 50)
             self.assertIn("projection", data)
 
+    @unittest.skipIf(AC_ROOT is None, "Assetto Corsa not found (set AC_ROOT)")
+    def test_fsk_tracks_installed_in_ac(self) -> None:
+        for tid in TRACK_IDS:
+            kn5 = AC_ROOT / "content" / "tracks" / tid / f"{tid}.kn5"
+            self.assertTrue(kn5.exists(), f"Missing installed AC track: {kn5}")
+
+    @unittest.skipIf(AC_ROOT is None, "Assetto Corsa not found (set AC_ROOT)")
     def test_csp_lua_app_installed_and_synced(self) -> None:
         repo_app = REPO_ROOT / "ac_app" / "ac_autonomy_bridge"
         ac_app = AC_ROOT / "apps" / "lua" / "ac_autonomy_bridge"

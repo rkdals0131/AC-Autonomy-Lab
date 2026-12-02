@@ -4,6 +4,19 @@ Assetto Corsa(CSP 0.2.11) + Windows 네이티브 **ROS 2 Jazzy (RoboStack / pixi
 
 ETS2 랩실과 동일한 호스트 표준(`pixi` + Windows C++20 `ac_relay` + Foxglove + MCAP + `rclcpp` 비의존 알고리즘 코어)을 따르면서, **바이너리 후킹/DLL 인젝션 없이 CSP Lua 공식 API만으로 자유 센서 배치·물리 GT·제어 주입·3D 궤적 오버레이**를 구현했습니다.
 
+## 준비물 (직접 구해서 설치)
+
+> **게임, 차량, 트랙은 이 저장소에 들어 있지 않습니다.** 모두 다른 제작자의 것이라 각자 구해서 설치해야 합니다. 차량과 트랙은 평범한 Assetto Corsa 모드 설치입니다.
+
+| 준비물 | 설치 방법 |
+| --- | --- |
+| Assetto Corsa (Steam) + [Custom Shaders Patch](https://acstuff.club/patch/) 0.2.11 이상 + [Content Manager](https://acstuff.club/app/) | 각 배포처 안내대로 설치 |
+| 포뮬러 스튜던트 차량 모드 (`m17c`, `ucm_2016`, `madformulateam_*` 등) | 배포처에서 받아 Content Manager로 설치. 제작자와 배포처는 [SOURCES.md](SOURCES.md) |
+| FSK 2026 트랙 (`FSK-2026-Endurance.zip`, `FSK-2026-Skidpad.zip`) | 직접 구한 뒤 `pixi run python scripts/install_tracks.py`. 자세한 내용은 [tracks/README.md](tracks/README.md) |
+| 인게임 브리지 앱 | `pixi run python scripts/install_ac_app.py` |
+
+AC 설치 폴더는 Steam 라이브러리에서 자동으로 찾고, 못 찾으면 `--ac-root` 인자나 환경변수 `AC_ROOT`로 지정합니다.
+
 ## 빠른 실행
 
 1. Content Manager에서 차량(`m17c`, `ucm_2016`, `madformulateam_mftc3` 등)과 트랙(`FSK 2026 Endurance` 또는 `FSK 2026 Skidpad`)을 선택해 주행을 시작합니다.
@@ -23,7 +36,7 @@ ETS2 랩실과 동일한 호스트 표준(`pixi` + Windows C++20 `ac_relay` + Fo
 | [ros2/src/ac_msgs/](ros2/src/ac_msgs/) | `VehicleState`, `WheelState`, `DriveCommand`, `DriveState`, `Cone`, `ConeArray`, `DriveControl.srv` |
 | [ros2/src/ac_autonomy/](ros2/src/ac_autonomy/) | 기준선 경로 추종 노드(`baseline_driver_node`: `pose_source:=gnss_imu` 또는 `gt`) |
 | [apps/mock_ac/](apps/mock_ac/) | 게임 없이 동일 MMF 프로토콜로 동작하는 헤드리스 동역학 시뮬레이터 |
-| [tracks/](tracks/) | `FSK-2026-Endurance.json` (373콘, 870.1m), `FSK-2026-Skidpad.json` (88콘, 252.4m) RTK 측량 GT |
+| [tracks/](tracks/) | FSK 2026 코스 데이터(RTK 측량 콘 GT·중심선) 자리. 저장소에는 없고 트랙 설치 때 복사됩니다 ([tracks/README.md](tracks/README.md)) |
 | [docs/01_architecture_and_sensors.md](docs/01_architecture_and_sensors.md) | 아키텍처, 좌표계, ROS 2 토픽 계약, 센서 배치 수정 가이드 |
 | [docs/05_vehicles_and_tracks.md](docs/05_vehicles_and_tracks.md) | 설치된 FSK 차량 10종 제원 및 트랙 요약 |
 | [docs/06_vehicle_plant_parameters.md](docs/06_vehicle_plant_parameters.md) | MPC·제어용 차량 플랜트 파라미터 상세(질량·관성모멘트·조향·기어비·타이어·브레이크·공력) |

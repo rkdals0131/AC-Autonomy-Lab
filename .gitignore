@@ -25,3 +25,8 @@ __pycache__/
 # Local research inputs and third-party game/mod extracts (keep on disk, never publish)
 /research/extracted/
 /research/local/
+
+# FSK track course data (RTK cone survey JSON + preview PNG) is not redistributed;
+# scripts/install_tracks.py copies it here from the track ZIPs you obtain yourself.
+/tracks/*
+!/tracks/README.md

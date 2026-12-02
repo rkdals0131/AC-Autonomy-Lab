@@ -10,8 +10,11 @@ import math
 import sys
 from pathlib import Path
 
-AC_CARS_DIR = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars")
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from ac_paths import require_ac_root  # noqa: E402
+
+AC_CARS_DIR: Path = Path()  # set in main() from --ac-root / AC_ROOT / Steam libraries
 TRACKS_DIR = REPO_ROOT / "tracks"
 RESEARCH_VEHICLES_DIR = REPO_ROOT / "research" / "vehicles"
 PLANT_JSON_OUT = RESEARCH_VEHICLES_DIR / "plant_summary.json"
@@ -571,6 +574,12 @@ def write_plant_parameters_md(cars: list[dict]) -> None:
 
 
 def main() -> int:
+    import argparse
+
+    global AC_CARS_DIR
+    parser = argparse.ArgumentParser(description="Extract plant parameters from unpacked AC car data/ folders.")
+    parser.add_argument("--ac-root", help="Assetto Corsa folder (default: AC_ROOT env or Steam libraries)")
+    AC_CARS_DIR = require_ac_root(parser.parse_args().ac_root) / "content" / "cars"
     RESEARCH_VEHICLES_DIR.mkdir(parents=True, exist_ok=True)
     cars = [load_car_data(c) for c in TARGET_CARS]
     tracks = inspect_tracks()

@@ -26,6 +26,13 @@ void check(bool cond, const char* expr, int line) {
 #define CHECK(x) check((x), #x, __LINE__)
 #define CHECK_NEAR(a, b, tol) check(std::abs((a) - (b)) <= (tol), #a " ~= " #b, __LINE__)
 
+// FSK track data is not redistributed with the repo (see tracks/README.md); tests that need it skip.
+bool have_track(const std::filesystem::path& root, const char* track_id, const char* test_name) {
+    if (std::filesystem::exists(root / "tracks" / (std::string(track_id) + ".json"))) return true;
+    std::cout << "[SKIP] " << test_name << ": tracks/" << track_id << ".json not installed\n";
+    return false;
+}
+
 void test_coord_frames_and_track() {
     // Verified against FSK-2026-Endurance.json pt[0] and fast_lane.ai pt[0]
     const ac_core::Vec3 enu{-33.2068, -27.6011, 0.4265};
@@ -39,6 +46,7 @@ void test_coord_frames_and_track() {
     CHECK_NEAR(back.z, enu.z, 1e-6);
 
     const std::filesystem::path root = AC_LAB_ROOT;
+    if (!have_track(root, "FSK-2026-Endurance", "test_coord_frames_and_track (track part)")) return;
     ac_core::TrackMap endur{};
     std::string err;
     CHECK(ac_core::find_and_load_track_map(root / "tracks", "FSK-2026-Endurance", endur, &err));
@@ -272,6 +280,7 @@ void test_depth_lidar_unprojection() {
 
 void test_path_follower_closed_loop_skidpad() {
     const std::filesystem::path root = AC_LAB_ROOT;
+    if (!have_track(root, "FSK-2026-Endurance", "test_path_follower_closed_loop_skidpad")) return;
     ac_core::TrackMap track{};
     CHECK(ac_core::find_and_load_track_map(root / "tracks", "FSK-2026-Endurance", track));
 

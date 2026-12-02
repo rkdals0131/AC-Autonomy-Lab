@@ -81,6 +81,9 @@ TEST(AcRelayE2E, SensorsAndClosedLoopGnssImuDrive) {
     ASSERT_TRUE(std::filesystem::exists(relay_exe)) << "Missing " << relay_exe;
     ASSERT_TRUE(std::filesystem::exists(driver_exe)) << "Missing " << driver_exe;
 
+    if (!std::filesystem::exists(root / "tracks" / "FSK-2026-Skidpad.json")) {
+        GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed (see tracks/README.md)";
+    }
     ac_core::TrackMap skidpad{};
     ASSERT_TRUE(ac_core::find_and_load_track_map(root / "tracks", "FSK-2026-Skidpad", skidpad));
 

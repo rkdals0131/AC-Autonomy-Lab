@@ -22,7 +22,7 @@
 
 ## 다시 생성하기
 
-설치된 차량이 모두 `data/`로 풀려 있어야 합니다. 경로는 스크립트 상단의 `AC_CARS_DIR`입니다.
+설치된 차량이 모두 `data/`로 풀려 있어야 합니다. AC 폴더는 Steam 라이브러리에서 자동으로 찾고, 못 찾으면 `--ac-root`나 환경변수 `AC_ROOT`로 지정합니다. 트랙 요약은 `tracks/`에 코스 데이터가 설치되어 있을 때만 들어갑니다.
 
 ```powershell
 pixi run python research/extract_plant_params.py
