@@ -6,8 +6,8 @@
 
 | 종목 | 코스 | 점수 |
 | --- | --- | --- |
-| Skidpad (`skidpad.py`) | 콘에서 두 원의 중심·반경을 맞추고 8자 경로를 만듦 | 오른쪽 2바퀴째와 왼쪽 2바퀴째의 평균 + 콘 0.2초 |
-| Acceleration (`accel.py`) | 규정 배치(75 m, 폭 3 m) 합성, 또는 Skidpad 맵의 진입 축 위 짧은 발진 구간 | 출발선→결승선 시간 + 콘 2초 |
+| Skidpad (`skidpad.py`) | 콘에서 두 원의 중심·반경을 맞추고 8자 경로를 만듦 | FS: 오른쪽 2바퀴째와 왼쪽 2바퀴째의 평균 + 콘 0.2초. KSAE: 출발선→결승선 전체 시간 + 콘 0.125초 (4장) |
+| Acceleration (`accel.py`) | 트랙 JSON의 `accel` 블록, 규정 배치(75 m, 폭 3 m) 합성, 또는 Skidpad 맵의 진입 축 위 짧은 발진 구간 | 출발선→결승선 시간 + 콘 2초 |
 | 닫힌 트랙 (`courses.py`) | 트랙 JSON 중심선과 콘 코리도 | 랩타임 + 콘 2초, OC 10초 |
 
 ```text
@@ -41,7 +41,10 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
+| `--env` | `ros` | `ros`는 게임, `kinematic`은 오프라인 대역, `dyn`은 게임 기록으로 맞춘 경량 시뮬레이터(8장, `--dyn-model` 필요) |
 | `--driver` | `path` | Skidpad 주행기. `path`는 pure pursuit + 속도 프로파일, `trim`은 한계 선회 주행기(`trim.py`) |
+| `--scoring` | `fs` | Skidpad 채점. `fs`, `ksae`(두 원 중심을 잇는 선이 출발·결승선), `ksae_gates`(진입·탈출 게이트가 출발·결승선) |
+| `--transitions` | `tangent` | Skidpad 전환 구간. `tangent`는 직선·원을 바로 잇고, `clothoid`는 곡률을 선형으로 바꿈 (4.2절) |
 | `--event` | `auto` | 종목. `auto`는 트랙 이름으로 정함(`skidpad`, `accel`, 그 밖은 닫힌 트랙). `launch`는 Skidpad 맵의 발진 구간 |
 | `--params` | `auto` | 튜닝할 파라미터 (쉼표 구분). `auto`는 종목별 목록, `all`은 전부. 나머지는 기본값 또는 `--init`의 값으로 고정 |
 | `--set` | - | 고정값 덮어쓰기, 예: `a_acc=6,v_max=20` |
@@ -105,7 +108,11 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
   - 2→3번째 통과가 오른쪽 계측 랩, 4→5번째가 왼쪽 계측 랩이고, 점수는 둘의 평균입니다.
   - 각 원에서 실제로 한 바퀴(±0.4바퀴)를 돌았는지 각도로 확인합니다.
   - 콘 접촉 1개당 0.2초입니다. 차 전체가 차선(두 고리, 진입·탈출 차선) 밖으로 나가면 DNF입니다.
-- **한계 주행:** 첫 바퀴는 계측하지 않으므로, 여기서 한계에 다가갑니다.
+- **KSAE 채점 (`--scoring ksae`, 2026 KSAE 자율주행 포뮬러 규정 제40조를 우리가 읽은 방식):**
+  - 차 앞끝을 출발선 15 m 앞에 세우고, 출발선부터 결승선까지 전체 시간을 잽니다. 콘 1개당 0.125초, 차선 이탈은 DNF입니다.
+  - 규정의 배치도가 우리가 가진 문서에 없어 출발·결승선 위치는 두 가지로 읽을 수 있습니다. `ksae`는 두 원 중심을 잇는 선(네 바퀴 전체), `ksae_gates`는 진입·탈출 게이트(진입 직선 + 네 바퀴 + 탈출 직선)입니다.
+  - FS와 달리 진입 바퀴와 교차 직후 바퀴도 계측되므로, 전환 구간을 빨리 지나는 것이 중요해집니다.
+- **한계 주행:** FS 채점에서는 첫 바퀴를 계측하지 않으므로, 여기서 한계에 다가갑니다.
   - `ramp0`: 횡가속 목표를 `a_lat`의 이 비율에서 시작해 첫 바퀴의 75 % 지점까지 1로 올립니다.
   - `k_dv`, `dv_band`: 코너에서 경로보다 바깥으로 `dv_band` 넘게 밀리면, 넘은 만큼 속도 목표를 낮춥니다. 접지 한계를 넘은 속도에서 스스로 물러납니다.
   - `k_us`: 횡가속에 비례해 조향을 더하는 언더스티어 보상입니다.
@@ -127,11 +134,31 @@ pure pursuit는 앞의 한 점을 보고 반응만 하므로, 한계 선회에�
 - **전환 바퀴:** 진입과 교차 직후의 비계측 바퀴에서는 기준선을 `tr_off0` m 바깥으로 옮겼다가 첫 바퀴의 75 % 지점까지 0으로 줄입니다. 전환 뒤 안쪽으로 넘어가는 오차가 안쪽 콘에 닿지 않게 합니다.
 - 슬립각은 relay의 `/ac/wheels/state`에서 옵니다. 바퀴 데이터가 없는 환경에서는 슬립 관련 기능이 꺼집니다.
 
+### 4.2 클로소이드 전환 (`--transitions clothoid`)
+
+`tangent` 경로는 진입에서 곡률이 0 → −1/r, 교차에서 −1/r → +1/r로 계단처럼 바뀝니다. 차의 yaw rate는 계단을 따라갈 수 없어서 전환마다 바깥으로 밀리고, 이를 막으려고 `ramp0`·`dip0`으로 속도를 낮췄습니다.
+
+- `clothoid` 경로는 곡률이 거리에 따라 선형으로 바뀝니다.
+  - 진입: 축을 따라 직선 → 클로소이드 0 → −1/r로 오른쪽 원에 접합니다.
+  - 교차: 변곡점이 교차점에 있는 점대칭 S자 클로소이드 하나(−1/r → +1/r)입니다.
+  - 탈출: 클로소이드 +1/r → 0으로 탈출 축에 붙습니다.
+- 클로소이드 길이는 원과 축 사이 간격에서 풀어 정합니다. r = 8.75 m에서 진입·탈출 약 5.4 m, S자 약 5.4 m입니다.
+- **마찰원 속도 프로파일:** 이전 프로파일은 선회 중에도 감속·가속을 `a_brake`·`a_acc` 전부로 계산했습니다. 곡률이 서서히 커지는 클로소이드에서는 이 때문에 진입 감속이 늦어져, 게임에서 13.8 m/s로 들어가 바깥 콘 2개를 쳤습니다. 클로소이드 경로에서는 감속·가속에 마찰원이 남긴 만큼만 씁니다: a·√(1 − (v²|κ|/`a_lat`)²), 최소 20 %.
+
+### 4.3 반복 학습 제어 (`ilc.py`)
+
+같은 경로를 여러 번 달리며 위치별 곡률 보정 dk(s)와 속도 보정 dv(s)를 표로 배웁니다(P형, 선행 시간, 이동 평균 Q 필터).
+
+- 앞바퀴 슬립각이 `alpha_cap`에 가까운 곳은 조향으로 더 돌 수 없으므로, 조향 학습을 끄고 속도 학습으로 넘깁니다. 슬립각 데이터가 없으면 바깥으로 0.15 m 넘게 밀린 곳을 포화로 봅니다.
+- DNF가 나면 가장 좋았던 표로 돌아가고 속도 탐색 폭을 반으로 줄입니다.
+- **결과 (경량 시뮬레이터, KSAE + 클로소이드):** 경로 오차는 줄었지만 시간은 줄지 않았습니다(7장). 한계 선회에서는 선을 정확히 지키는 것이 시간을 만들지 않습니다. 차선 안에서 바깥으로 밀리는 것은 콘을 치지 않는 한 손해가 아닙니다.
+
 ## 5. Acceleration (`accel.py`)
 
 - **규정형 계측:** 차 앞끝을 출발선 0.30 m 뒤에 세우고, 앞끝이 출발선을 지날 때부터 결승선(75 m)을 지날 때까지 잽니다. 10·20·40·60 m 구간 기록도 남깁니다.
 - **점수:** 시간 + 콘 접촉 1개당 2초. 차 전체가 차선 밖으로 나가면 DNF입니다.
-- **코스:** FSK Acceleration 트랙 데이터가 아직 없어 두 가지를 씁니다.
+- **코스:**
+  - 트랙 JSON(`AccelCourse.from_json` / `load`): `accel` 블록(출발·결승선, 차선 폭, 출발 간격, 런오프)과 `event: accel` 콘을 읽습니다. 직접 만든 ACL Proving Ground 맵(`tools/trackgen`, 9장)의 `accel`과 `all` 레이아웃이 이 형식입니다.
   - `--track accel_std`: 규정 배치(75 m, 폭 3 m, 콘 5 m 간격) 합성 코스. 오프라인 전용입니다.
   - `--event launch`: Skidpad 맵의 진입 → 교차점 → 탈출 축 위 20 m 직선입니다. 가속 기록은 처음 20 m의 발진이 대부분을 정하므로, 게임에서 발진 제어를 지금 맞출 수 있습니다.
 - **발진 주행기 (`LaunchDriver`):** 조향은 경로 추종 그대로입니다. 스로틀은 `launch_thr`에서 1까지 `launch_ramp_s` 동안 올리고, 구동 바퀴 슬립 비가 `tc_slip`을 넘으면 넘은 만큼 줄입니다(`tc_gain`, 0이면 끔). 슬립 비는 relay의 `/ac/wheels/state`에서 옵니다.
@@ -179,6 +206,7 @@ pure pursuit는 앞의 한 점을 보고 반응만 하므로, 한계 선회에�
 - 닫힌 트랙: `line`부터 `k_us`까지 11개.
 - Skidpad: `line, a_lat, ramp0, t_preview, la_min, la_gain, k_cte, kp_speed, k_us, k_dv, dv_band`.
 - Skidpad + `--driver trim`: `line, a_lat, alpha_cap, k_alpha, tr_lambda, tr_zeta, tr_ki, tr_preview, k_us, tr_off0, dip0`.
+- Skidpad + `--driver trim` + KSAE 채점: `line, a_lat, alpha_cap, k_alpha, tr_lambda, tr_preview, k_us, tr_off0, ramp0, dip0, a_acc` (진입·전환 바퀴가 계측되므로 진입 가속과 `ramp0`도 튜닝). `path` 주행기는 KSAE에서 `a_acc`가 더해집니다.
 - Acceleration/launch: `launch_thr, launch_ramp_s, tc_slip, tc_gain, la_min, k_cte`.
 
 ## 7. 확인된 것과 한계
@@ -203,6 +231,55 @@ pure pursuit는 앞의 한 점을 보고 반응만 하므로, 한계 선회에�
 - **게임 발진 (2026-12-03, 20 m, 6세대 52회):** 최고 2.067초(TC 끔, `launch_thr` 0.74, 램프 0.13초), 20 m 통과 속도 17.2 m/s. TC를 켠 후보는 모두 더 느렸습니다(5장 참고).
 - **teleport 뒤 기어:** teleport(`physics.resetCarState`) 뒤 차가 중립에 놓입니다. 주행기는 중립이면 1단을 요청합니다. CSP `requestedGearIndex`가 AC 내부 번호(0 R, 1 N, 2 1단)라 브리지 Lua가 ROS 기어 번호에 1을 더해 넘깁니다.
 - 제어 주기는 relay의 GT 프레임 주기(= 게임 FPS)를 따릅니다. 게임 FPS 제한은 60 이상을 권장합니다.
+- **KSAE 채점 Skidpad (2026-12-03, `ksae`, trim 주행기):**
+  - FS 최고 파라미터를 KSAE로 다시 매기면 trim 20.83초, `path` 20.98초였습니다. 계측되는 첫 오른쪽 바퀴(약 5.36초)와 교차 직후 바퀴(약 5.30초)가 정상 바퀴(5.06–5.11초)보다 느렸습니다.
+  - KSAE 점수로 튜닝(`tangent`, 약 35회): 20.548초. 다시 달리면 20.524초 두 번, 콘 0. 바퀴 [5.29, 5.05, 5.15, 5.03]초.
+  - 같은 파라미터로 `clothoid`(마찰원 프로파일 전): 20.72/20.75초, 진입 직후 바깥 콘 2개.
+  - `clothoid` + 마찰원 프로파일: 20.398/20.400초, 콘 0. 바퀴 [5.24, 5.04, 5.08, 5.03]초. 첫 오른쪽 바퀴 0.05초, 교차 직후 바퀴 0.07초가 줄었습니다.
+  - `clothoid`로 다시 튜닝(`ksae_cl1`): 1세대 20.328초.
+- **경량 시뮬레이터에서의 ILC (2026-12-03, KSAE + 클로소이드, 8회):**
+  - 속도 학습 포함: 경로 오차 RMS 0.24 → 0.15 m, 시간 20.575 → 20.86초 (나빠짐).
+  - 조향만(`--gain-v 0`): 경로 오차 0.24 → 0.16 m, 시간 +0.06초.
+  - 그래서 ILC는 게임에서 돌리지 않았습니다.
 - Endurance는 게임에서 아직 돌려 보지 않았습니다.
-- Acceleration은 FSK 트랙 데이터가 없어 합성 코스(오프라인)와 Skidpad 맵의 20 m 발진 구간만 있습니다.
+- Acceleration은 FSK 트랙 데이터가 없습니다. 합성 코스, Skidpad 맵의 20 m 발진 구간, 직접 만든 ACL Proving Ground 맵(게임에 아직 올리지 않음)이 있습니다.
 - 콘 접촉·OC는 추정입니다. AC 안에서 콘이 실제로 쓰러지는지는 반영하지 않습니다.
+
+## 8. 경량 시뮬레이터 (`dynenv.py`, `dynfit.py`)
+
+게임 기록으로 맞춘 평면 4륜 모델입니다. `KinematicEnv`·`AcRosEnv`와 같은 인터페이스라 `--env dyn --dyn-model <json>`으로 튜너와 ILC에 붙습니다. Skidpad 한 번에 약 4초가 걸려 게임(25초)보다 6배쯤 빠르고, 게임과 동시에 돌릴 수 있습니다.
+
+- **모델:** 무게중심 기준 평면 강체(vx, vy, yaw rate), 공기저항·구름저항.
+  - 바퀴 하중: 준정적, 가감속·횡가속·v²에 대한 회귀식입니다.
+  - 타이어: 정규화한 결합 슬립에 Magic Formula 형태, 하중에 따른 마찰계수 변화(마찰 타원)입니다.
+  - 바퀴 회전: 바퀴마다 상태 하나, semi-implicit 적분이라 게임 프레임 주기에서도 헛돎이 안정적입니다.
+  - 구동: 앞바퀴 토크 맵, 뒤축 토크 맵 + 점성 LSD. 조향은 다항식(Ackermann 포함)과 지연 프레임입니다.
+  - 게임이 보고하는 슬립 비는 relaxation length만큼 늦으므로, 관측값에도 같은 지연을 넣습니다(TC가 이 값에 반응).
+- **맞추기 (`dynfit.py`, `sysid` 환경):** bag을 npz로 바꾼 기록에서 바퀴별 타이어 힘, 하중, 구동계를 차례로 맞추고, 마지막에 개루프 rollout으로 마찰계수 배율을 다듬습니다.
+  ```powershell
+  pixi run -e sysid python apps/laplab/dynfit.py <a.npz> <b.npz> --holdout <c.npz> --rollout-mu --car-id ucm_2016 --closed-loop <세션들>
+  ```
+- **검증:** 학습에 쓰지 않은 기록으로 개루프 오차를 보고, 기록된 튜너 시도를 모델에서 같은 파라미터로 다시 달려 순위(Spearman)·DNF 재현율·랩타임 오차를 봅니다.
+- **v0 결과 (ucm_2016, 학습 bag 2개):**
+  - 바퀴별 힘 R²: 횡력 앞 0.996, 뒤 0.988 / 종력 0.986–0.993. 하중 R² 0.66–0.75.
+  - 개루프 위치 오차 중앙값: 0.5 s 0.05 m, 1 s 0.14 m, 2 s 0.44 m.
+  - 폐루프 순위: Skidpad 두 세션 Spearman 0.89 / 0.93, DNF 재현율 1.0 / 0.8. 학습에 쓰지 않은 trim 세션 0.82 / 0.67. 발진은 순위는 맞지만(0.85) 2.7 % 빠릅니다.
+  - 한계 근처에서 게임이 더 언더스티어합니다. 정상 선회 최대 횡가속은 모델 13.41, 게임 13.79 m/s²입니다.
+  - 클로소이드 전환의 효과를 게임(−0.126초)과 거의 같게 예측했습니다(−0.115초).
+- 맞춘 모델은 `bridge/recordings/models/`(git 제외)에 둡니다. 코드의 기본값은 교과서식 합성값입니다.
+- **필요한 데이터:** 일정 반경에서 한계까지 속도 올리기, 여러 속도의 step-steer, TC 없이 스로틀을 고정한 발진, 직선 제동·coast-down. ACL Proving Ground의 `open` 레이아웃이 이 용도입니다.
+
+## 9. ACL Proving Ground 맵 (`tools/trackgen`)
+
+가속·Skidpad·Endurance와 넓은 공터를 한 맵에 담은 AC 트랙을 직접 만듭니다. kn5·텍스처·ini·맵 이미지를 모두 우리 코드(numpy)로 생성하고, 게임·모드·Kunos 자산은 쓰지 않습니다.
+
+- **레이아웃:** `accel`(75 m, 폭 3 m), `skidpad`(FS 규정 기하), `endurance`(FS 규정 범위의 절차적 콘 코스, seed 3: 478.5 m), `all`(세 종목 + 250 × 320 m 공터), `open`(480 × 320 m 빈 패드).
+- **노면:** 패드 FRICTION 1.05, 바깥 잔디 0.70. 주행 중 관측한 surfaceGrip 값입니다. 콘과 페인트 선은 보이기만 하고 충돌은 없습니다.
+- **명령:**
+  ```powershell
+  pixi run python tools/trackgen/generate.py              # tools/trackgen/build/ 에 생성 (git 제외)
+  pixi run python tools/trackgen/generate.py --install    # AC content/tracks/acl_proving_ground 에도 복사
+  pixi run python tools/trackgen/validate.py tools/trackgen/build/acl_proving_ground
+  ```
+- 랩 JSON은 `tracks/acl_proving_ground-<layout>.json`(git 제외)에 씁니다. 게임이 보고하는 트랙 id에는 레이아웃이 빠져 있으므로, 지금은 `--track acl_proving_ground-<layout>`으로 직접 지정합니다.
+- 아직 게임에 올려 보지 않았습니다. 삼각형 방향, 출발 위치 높이, 실제 그립은 게임에서 확인해야 합니다. AI spline이 없어 AI 주행과 리플레이 카메라는 동작하지 않습니다.
