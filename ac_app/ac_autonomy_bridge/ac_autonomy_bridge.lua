@@ -5,6 +5,14 @@
 local ffi = require('ffi')
 local bit = require('bit')
 local ipc = require('ipc_defs')
+-- Optional sim-command executor (teleport/reset for unattended experiments). A missing or broken
+-- module must never take the bridge down, so it is loaded and driven through pcall.
+local simCmdLoaded, simCmd = pcall(require, 'sim_commands')
+if not simCmdLoaded then
+  pcall(ac.warn, '[ac_autonomy_bridge] sim_commands.lua not loaded: ' .. tostring(simCmd))
+  simCmd = nil
+end
+local simCmdError = nil
 
 -- Win32 QPC + PID for exact steady-clock alignment with Windows C++ ac_relay.
 local win32Ok = pcall(ffi.cdef, [[
@@ -417,6 +425,11 @@ local function processDriveCommands(dt)
     latchDisarm(ipc.DISARM_PANIC_F11, currentHostEpoch())
     return
   end
+  -- No driving while a sim command (teleport/reset/restart) is executing or being verified.
+  if simCmd and simCmd.isBusy() then
+    if armed then releaseControls(ipc.DISARM_SIM_COMMAND) end
+    return
+  end
   if sim.isPaused then
     if armed then releaseControls(ipc.DISARM_PAUSED) end
     return
@@ -698,8 +711,50 @@ local function publishState()
   stateMm.seq_begin = stateSeq
 end
 
+-- Called by sim_commands.lua when a command starts executing: release the drive override and latch
+-- the epoch that was streaming, so driving resumes only after a fresh arm (new epoch). An existing
+-- takeover/panic latch on that epoch keeps its own reason (it must still read as a human takeover).
+local function onSimCommandStart()
+  local hostEpoch = currentHostEpoch()
+  if latchedEpoch ~= nil and latchedEpoch == hostEpoch then
+    releaseControls(latchedReason)
+  else
+    latchDisarm(ipc.DISARM_SIM_COMMAND, hostEpoch)
+  end
+  userSteerHoldTime = 0.0
+end
+
+if simCmd then
+  local okInit, initRes = pcall(simCmd.init, {
+    ac = ac,
+    physics = physics,
+    vec3 = vec3,
+    car = car,
+    sim = sim,
+    producerPid = producerPid,
+    sessionId = sessionId,
+    nowQpcNs = nowQpcNs,
+    qpcAvailable = function() return qpcScaleToNs > 0.0 end,
+    onCommandStart = onSimCommandStart,
+  })
+  if not okInit then
+    simCmdError = tostring(initRes)
+    pcall(ac.warn, '[ac_autonomy_bridge] sim_commands.init failed: ' .. simCmdError)
+    simCmd = nil
+  elseif initRes ~= true then
+    simCmdError = 'sim-command channel unavailable'
+  end
+end
+
 function script.update(dt)
   if not car then return end
+  if simCmd then
+    local okSim, errSim = pcall(simCmd.update, dt)
+    if not okSim and simCmdError == nil then
+      simCmdError = tostring(errSim)
+      pcall(ac.warn, '[ac_autonomy_bridge] sim_commands.update failed: ' .. simCmdError)
+    end
+  end
   processDriveCommands(dt)
   publishState()
 end
@@ -786,6 +841,18 @@ function windowMain(dt)
   end
   if ui.button('PANIC DISARM (F11)', vec2(-1, 28)) then
     uiManualPanic = true
+  end
+
+  ui.separator()
+  if simCmd then
+    local okD, line1, line2 = pcall(simCmd.describe)
+    if okD then
+      ui.text(line1 or '')
+      ui.text(line2 or '')
+    end
+  end
+  if simCmdError then
+    ui.text('SimCmd error: ' .. simCmdError)
   end
 
   ui.separator()

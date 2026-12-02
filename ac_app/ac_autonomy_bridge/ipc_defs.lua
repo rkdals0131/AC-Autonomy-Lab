@@ -84,10 +84,43 @@ M.DISARM_PANIC_F11 = 4
 M.DISARM_PAUSED = 5
 M.DISARM_HOST = 6
 M.DISARM_REPLAY = 7
+M.DISARM_SIM_COMMAND = 8
 
 M.SHM_STATE_NAME = 'AC_Autonomy_State'
 M.SHM_CONTROL_NAME = 'AC_Autonomy_Control'
 M.SHM_OVERLAY_NAME = 'AC_Autonomy_Overlay'
+M.SHM_SIMCMD_NAME = 'AC_Autonomy_SimCmd'
+
+-- Sim-command channel (Local\AC_Autonomy_SimCmd), own magic/ABI: see AcSimCmdShm in ac_ipc_layout.hpp
+M.MAGIC_SIMCMD_REQUEST = 0x41435351
+M.MAGIC_SIMCMD_ACK = 0x41435341
+M.SIMCMD_ABI_VERSION = 1
+M.SIMCMD_MESSAGE_LEN = 96
+
+M.SIMCMD_NONE = 0
+M.SIMCMD_TELEPORT = 1
+M.SIMCMD_RESET_TO_TRACK = 2
+M.SIMCMD_RESTART_SESSION = 3
+M.SIMCMD_TELEPORT_TO_PITS = 4
+
+M.SIMRES_PENDING = 0
+M.SIMRES_OK = 1
+M.SIMRES_NOT_AVAILABLE = 2
+M.SIMRES_ERROR = 3
+M.SIMRES_NOT_VERIFIED = 4
+M.SIMRES_REJECTED = 5
+
+M.SIMAPI_SET_CAR_POSITION = 1
+M.SIMAPI_SET_CAR_VELOCITY = 2
+M.SIMAPI_RESET_CAR_STATE = 4
+M.SIMAPI_RESET_CAR = 8
+M.SIMAPI_TRY_TO_RESTART_SESSION = 16
+M.SIMAPI_TRY_TO_TELEPORT_TO_PITS = 32
+M.SIMAPI_IS_CAR_RESET_ALLOWED = 64
+M.SIMAPI_PHYSICS_ALLOWED = 128
+M.SIMAPI_ON_CAR_JUMPED = 256
+M.SIMAPI_ON_SESSION_START = 512
+M.SIMAPI_RESTART_ASSETTO_CORSA = 1024
 
 M.STATE_LAYOUT = [[
   uint64_t seq_begin;
@@ -191,6 +224,46 @@ M.OVERLAY_LAYOUT = [[
   float path_points_ac[256][4];
   float markers_ac[128][8];
   uint64_t seq_end;
+]]
+
+M.SIMCMD_LAYOUT = [[
+  uint64_t req_seq_begin;
+  uint32_t req_magic;
+  uint32_t req_abi_version;
+  uint64_t command_id;
+  uint64_t sent_qpc_ns;
+  uint32_t command;
+  uint32_t req_flags;
+  double target_pos_ac[3];
+  double target_dir_ac[3];
+  float pos_tolerance_m;
+  float yaw_tolerance_deg;
+  uint32_t verify_timeout_ms;
+  float fuel_mult;
+  uint64_t req_seq_end;
+
+  uint64_t ack_seq_begin;
+  uint32_t ack_magic;
+  uint32_t ack_abi_version;
+  uint32_t producer_pid;
+  uint32_t capability_mask;
+  uint64_t session_id;
+  uint64_t heartbeat_qpc_ns;
+  int32_t physics_allowed;
+  int32_t reset_allowed;
+  uint64_t received_command_id;
+  uint64_t acked_command_id;
+  uint32_t acked_command;
+  uint32_t result;
+  uint32_t api_used_mask;
+  uint32_t frames_waited;
+  double final_pos_ac[3];
+  float pos_error_m;
+  float yaw_error_deg;
+  float elapsed_ms;
+  uint32_t ack_reserved;
+  char message[96];
+  uint64_t ack_seq_end;
 ]]
 
 return M

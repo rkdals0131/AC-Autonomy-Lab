@@ -13,7 +13,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DriveState.msg"
   "msg/Cone.msg"
   "msg/ConeArray.msg"
+  "msg/SimCommandResult.msg"
+  "msg/ExperimentEvent.msg"
   "srv/DriveControl.srv"
+  "srv/SimCommand.srv"
   DEPENDENCIES std_msgs geometry_msgs
 )
 

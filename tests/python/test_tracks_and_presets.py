@@ -36,7 +36,10 @@ class TestTracksAndPresets(unittest.TestCase):
     def test_csp_lua_app_installed_and_synced(self) -> None:
         repo_app = REPO_ROOT / "ac_app" / "ac_autonomy_bridge"
         ac_app = AC_ROOT / "apps" / "lua" / "ac_autonomy_bridge"
-        for fname in ("manifest.ini", "ipc_defs.lua", "ac_autonomy_bridge.lua"):
+        repo_files = sorted(f.name for f in repo_app.iterdir() if f.is_file())
+        for required in ("manifest.ini", "ipc_defs.lua", "ac_autonomy_bridge.lua", "sim_commands.lua"):
+            self.assertIn(required, repo_files)
+        for fname in repo_files:
             self.assertTrue((ac_app / fname).exists(), f"Missing installed Lua file: {ac_app / fname}")
             self.assertEqual(
                 (repo_app / fname).read_text(encoding="utf-8"),

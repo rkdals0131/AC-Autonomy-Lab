@@ -1,8 +1,17 @@
 // Standalone headless dynamic bicycle simulator speaking the exact Local\AC_Autonomy_* MMF protocol.
-// Enables full offline testing of ac_relay, sensors (IMU/RTK GNSS/Wheel Odom/Cones), and controllers without Steam/AC.
+// Enables full offline testing of ac_relay, sensors (IMU/RTK GNSS/Wheel Odom/Cones), controllers and the
+// unattended experiment runner without Steam/AC.
+//
+// Drive-by-wire mirrors the in-game Lua bridge: epochs, lease watchdog, host disarm, and latched
+// takeover/sim-command disarms that only a new epoch clears. The sim-command channel
+// (Local\AC_Autonomy_SimCmd) is executed like the Lua app does it: TELEPORT sets the pose,
+// RESET_TO_TRACK snaps to the nearest centerline point, RESTART_SESSION / TELEPORT_TO_PITS go to the
+// start pose. Fault-injection flags let tests exercise the fallbacks the real game might need.
 
 #include "ac_ipc_layout.hpp"
 #include "coord_frames.hpp"
+#include "sim_cmd_shm.hpp"
+#include "sim_command_util.hpp"
 #include "track_loader.hpp"
 #include "win_shm.hpp"
 
@@ -13,37 +22,78 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 
 namespace {
 volatile sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
+
+struct Options {
+    std::string track_id = "FSK-2026-Skidpad";
+    std::string car_id = "m17c";
+    std::filesystem::path tracks_dir = "tracks";
+    double duration_s = 0.0;      // 0 = run until SIGINT
+    double hz = 100.0;
+    uint32_t missing_api = 0;     // kSimApi* bits reported as missing
+    bool physics_not_allowed = false;
+    bool reset_not_allowed = false;
+    bool teleport_noop = false;   // calls "succeed" but the car does not move (-> NOT_VERIFIED)
+    double takeover_at_s = -1.0;  // inject a USER_BRAKE takeover while armed after this sim time
+    double freeze_after_s = -1.0; // stop publishing frames (simulated hang) after this wall time
+    bool no_simcmd = false;       // behave like an old bridge without the sim-command channel
+};
+
+uint32_t parse_api_list(const std::string& list) {
+    uint32_t mask = 0;
+    std::stringstream ss(list);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (item == "teleport") mask |= ac_ipc::kSimApiSetCarPosition;
+        else if (item == "reset_to_track") mask |= ac_ipc::kSimApiResetCar;
+        else if (item == "restart_session") mask |= ac_ipc::kSimApiTryToRestartSession;
+        else if (item == "teleport_to_pits") mask |= ac_ipc::kSimApiTryToTeleportToPits;
+    }
+    return mask;
+}
+
+double wrap_pi(double a) {
+    while (a > ac_core::kPi) a -= 2.0 * ac_core::kPi;
+    while (a < -ac_core::kPi) a += 2.0 * ac_core::kPi;
+    return a;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
-    std::string track_id = "FSK-2026-Skidpad";
-    std::string car_id = "m17c";
-    std::filesystem::path tracks_dir = "tracks";
-    double duration_s = 0.0;  // 0 = run until SIGINT
-    double hz = 100.0;
-
+    Options opt{};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--track" && i + 1 < argc) track_id = argv[++i];
-        else if (a == "--car" && i + 1 < argc) car_id = argv[++i];
-        else if (a == "--tracks-dir" && i + 1 < argc) tracks_dir = argv[++i];
-        else if (a == "--duration" && i + 1 < argc) duration_s = std::stod(argv[++i]);
-        else if (a == "--hz" && i + 1 < argc) hz = std::stod(argv[++i]);
+        if (a == "--track" && i + 1 < argc) opt.track_id = argv[++i];
+        else if (a == "--car" && i + 1 < argc) opt.car_id = argv[++i];
+        else if (a == "--tracks-dir" && i + 1 < argc) opt.tracks_dir = argv[++i];
+        else if (a == "--duration" && i + 1 < argc) opt.duration_s = std::stod(argv[++i]);
+        else if (a == "--hz" && i + 1 < argc) opt.hz = std::stod(argv[++i]);
+        else if (a == "--simcmd-missing" && i + 1 < argc) opt.missing_api = parse_api_list(argv[++i]);
+        else if (a == "--physics-not-allowed") opt.physics_not_allowed = true;
+        else if (a == "--reset-not-allowed") opt.reset_not_allowed = true;
+        else if (a == "--teleport-noop") opt.teleport_noop = true;
+        else if (a == "--takeover-at-s" && i + 1 < argc) opt.takeover_at_s = std::stod(argv[++i]);
+        else if (a == "--freeze-after-s" && i + 1 < argc) opt.freeze_after_s = std::stod(argv[++i]);
+        else if (a == "--no-simcmd") opt.no_simcmd = true;
     }
 
     ac_core::TrackMap track{};
     std::string err;
     double x = 0.0, y = 0.0, z = 0.0, yaw = 0.0;
-    if (ac_core::find_and_load_track_map(tracks_dir, track_id, track, &err) && track.centerline.size() >= 2) {
+    bool has_track = false;
+    if (ac_core::find_and_load_track_map(opt.tracks_dir, opt.track_id, track, &err) && track.centerline.size() >= 2) {
+        has_track = true;
         x = track.centerline[0].pos_enu.x;
         y = track.centerline[0].pos_enu.y;
         z = track.centerline[0].pos_enu.z;
@@ -53,22 +103,30 @@ int main(int argc, char** argv) {
         std::cout << "[mock_ac] Loaded track " << track.name << " start=(" << x << ", " << y << ") yaw_deg="
                   << (yaw * ac_core::kRadToDeg) << "\n";
     } else {
-        std::cerr << "[mock_ac] Warning: " << err << " — starting at origin\n";
+        std::cerr << "[mock_ac] Warning: " << err << " - starting at origin\n";
     }
+    const double start_x = x, start_y = y, start_z = z, start_yaw = yaw;
 
     ac_win::SharedMemory<ac_ipc::AcStateShm> state_shm;
     ac_win::SharedMemory<ac_ipc::AcControlShm> control_shm;
+    ac_win::SharedMemory<ac_ipc::AcSimCmdShm> simcmd_shm;
     if (!state_shm.open_or_create(ac_ipc::kShmNameState, &err) ||
         !control_shm.open_or_create(ac_ipc::kShmNameControl, &err)) {
         std::cerr << "[mock_ac] Shared memory error: " << err << "\n";
         return 1;
     }
+    if (!opt.no_simcmd && !simcmd_shm.open_or_create(ac_ipc::kShmNameSimCmd, &err)) {
+        std::cerr << "[mock_ac] Sim-command shared memory error: " << err << "\n";
+        return 1;
+    }
 
-    const double dt = 1.0 / std::max(20.0, hz);
+    const double dt = 1.0 / std::max(20.0, opt.hz);
     const double wheelbase = 1.55;
     const double half_track = 0.55;
     const double tyre_r = 0.22;
     const double max_wheel_steer = 24.0 * ac_core::kDegToRad;
+    const double cg_fwd = wheelbase * 0.6;  // car.position (CG) ahead of base_link
+    const double cg_up = 0.28;
 
     double v = 0.0;
     int32_t gear = 1;
@@ -79,45 +137,310 @@ int main(int argc, char** argv) {
     const uint32_t pid = static_cast<uint32_t>(GetCurrentProcessId());
     const auto start_wall = std::chrono::steady_clock::now();
 
+    // Drive-by-wire state (mirrors ac_autonomy_bridge.lua processDriveCommands)
+    bool armed = false;
+    uint64_t active_epoch = 0;
+    uint64_t last_cmd_seq = 0;
+    uint32_t disarm_reason = 0;
+    uint64_t last_cmd_recv_ns = 0;
+    std::optional<uint64_t> latched_epoch;
+    uint32_t latched_reason = 0;
+    bool takeover_injected = false;
+    double cmd_steer_norm = 0.0, cmd_throttle = 0.0, cmd_brake = 0.0;
+
+    auto release = [&](uint32_t reason) {
+        armed = false;
+        cmd_steer_norm = cmd_throttle = cmd_brake = 0.0;
+        disarm_reason = reason;
+    };
+    auto host_epoch = [&]() -> uint64_t {
+        const auto* ctl = control_shm.get();
+        if (ctl && ctl->magic == ac_ipc::kMagicControl && ctl->epoch != 0) return ctl->epoch;
+        return active_epoch;
+    };
+    auto latch = [&](uint32_t reason, uint64_t epoch) {
+        release(reason);
+        latched_epoch = epoch;
+        latched_reason = reason;
+    };
+
+    // Sim-command state
+    uint64_t ack_seq = 0;
+    uint64_t received_id = 0;
+    ac_ipc::AcSimCmdShm ack{};
+    uint64_t last_ack_write_ns = 0;
+    struct ActiveCmd {
+        ac_ipc::AcSimCmdShm req{};
+        int frames = 0;
+        uint32_t api = 0;
+    };
+    std::optional<ActiveCmd> active_cmd;
+    if (auto* shm = simcmd_shm.get()) {
+        ac_ipc::AcSimCmdShm prev{};
+        if (ac_win::read_simcmd_ack(shm, prev)) {
+            received_id = prev.received_command_id;
+            ack = prev;
+        }
+        ack_seq = std::max(shm->ack_seq_begin, shm->ack_seq_end);
+        if (ack_seq & 1u) ++ack_seq;
+    }
+    const uint32_t all_api = ac_ipc::kSimApiSetCarPosition | ac_ipc::kSimApiSetCarVelocity |
+                             ac_ipc::kSimApiResetCarState | ac_ipc::kSimApiResetCar |
+                             ac_ipc::kSimApiTryToRestartSession | ac_ipc::kSimApiTryToTeleportToPits |
+                             ac_ipc::kSimApiIsCarResetAllowed | ac_ipc::kSimApiPhysicsAllowed |
+                             ac_ipc::kSimApiOnCarJumped | ac_ipc::kSimApiOnSessionStart;
+
+    auto finish_cmd = [&](const ac_ipc::AcSimCmdShm& req, uint32_t result, uint32_t api, int frames,
+                          float pos_err, float yaw_err, const std::string& msg) {
+        ack.acked_command_id = req.command_id;
+        ack.acked_command = req.command;
+        ack.result = result;
+        ack.api_used_mask = api;
+        ack.frames_waited = static_cast<uint32_t>(frames);
+        const ac_core::Vec3 cg = ac_core::Vec3{x, y, z} + ac_core::Vec3{std::cos(yaw), std::sin(yaw), 0.0} * cg_fwd +
+                                 ac_core::Vec3{0.0, 0.0, cg_up};
+        const auto cg_ac = ac_core::enu_to_ac(cg);
+        ack.final_pos_ac[0] = cg_ac.x;
+        ack.final_pos_ac[1] = cg_ac.y;
+        ack.final_pos_ac[2] = cg_ac.z;
+        ack.pos_error_m = pos_err;
+        ack.yaw_error_deg = yaw_err;
+        ack.elapsed_ms = static_cast<float>(frames * dt * 1000.0);
+        std::memset(ack.message, 0, sizeof(ack.message));
+        std::strncpy(ack.message, msg.c_str(), sizeof(ack.message) - 1);
+        std::cout << "[mock_ac] sim command " << req.command_id << " " << ac_core::sim_command_name(req.command)
+                  << " -> " << ac_core::sim_result_name(result) << " " << msg << "\n";
+    };
+    auto set_pose = [&](double nx, double ny, double nyaw) {
+        x = nx;
+        y = ny;
+        yaw = nyaw;
+        v = 0.0;
+        if (has_track) {
+            double best = 1e18;
+            for (const auto& cp : track.centerline) {
+                const double d2 = (cp.pos_enu.x - nx) * (cp.pos_enu.x - nx) + (cp.pos_enu.y - ny) * (cp.pos_enu.y - ny);
+                if (d2 < best) {
+                    best = d2;
+                    z = cp.pos_enu.z;  // "aligned on track surface"
+                }
+            }
+        }
+    };
+
     while (!g_stop) {
-        if (duration_s > 0.0) {
-            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_wall).count();
-            if (elapsed >= duration_s) break;
+        const double wall_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_wall).count();
+        if (opt.duration_s > 0.0 && wall_elapsed >= opt.duration_s) break;
+        if (opt.freeze_after_s >= 0.0 && wall_elapsed >= opt.freeze_after_s) {
+            // Simulated hang: process alive, no new frames, no acks.
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+        const uint64_t now_ns = ac_win::now_qpc_ns();
+        const double sim_s = static_cast<double>(sim_us) * 1e-6;
+
+        // ---- Sim commands (before drive processing, like the Lua app) ----
+        if (auto* shm = simcmd_shm.get()) {
+            bool dirty = (now_ns - last_ack_write_ns) > 500000000ULL;  // ~2 Hz probe refresh
+            if (active_cmd) {
+                ActiveCmd& ac = *active_cmd;
+                ac.frames += 1;
+                if (ac.frames >= 3) {  // verification window: a few frames like the Lua side
+                    const auto& rq = ac.req;
+                    const auto cmd = static_cast<ac_ipc::SimCommand>(rq.command);
+                    if (cmd == ac_ipc::SimCommand::Teleport) {
+                        const ac_core::Vec3 cg = ac_core::Vec3{x, y, z} +
+                                                 ac_core::Vec3{std::cos(yaw), std::sin(yaw), 0.0} * cg_fwd;
+                        const auto tgt = ac_core::ac_to_enu(rq.target_pos_ac);
+                        const double pe = std::hypot(cg.x - tgt.x, cg.y - tgt.y);
+                        const double ye = std::abs(wrap_pi(yaw - ac_core::yaw_from_ac_dir(rq.target_dir_ac))) *
+                                          ac_core::kRadToDeg;
+                        const bool ok = pe <= rq.pos_tolerance_m && ye <= rq.yaw_tolerance_deg;
+                        uint32_t res = static_cast<uint32_t>(ok ? ac_ipc::SimCommandResult::Ok
+                                                                : ac_ipc::SimCommandResult::NotVerified);
+                        std::string msg = ok ? "verified" : "target not reached";
+                        if (!ok && opt.physics_not_allowed) {
+                            res = static_cast<uint32_t>(ac_ipc::SimCommandResult::NotAvailable);
+                            msg = "physics.allowed()=false; target not reached";
+                        }
+                        finish_cmd(rq, res, ac.api, ac.frames, static_cast<float>(pe), static_cast<float>(ye), msg);
+                    } else {
+                        finish_cmd(rq, static_cast<uint32_t>(ac_ipc::SimCommandResult::Ok), ac.api, ac.frames, 0.0f,
+                                   0.0f, "onCarJumped");
+                    }
+                    active_cmd.reset();
+                    dirty = true;
+                }
+            } else {
+                ac_ipc::AcSimCmdShm rq{};
+                if (ac_win::read_simcmd_request(shm, rq) && rq.command_id != 0 && rq.command_id != received_id &&
+                    rq.command != static_cast<uint32_t>(ac_ipc::SimCommand::None)) {
+                    received_id = rq.command_id;
+                    dirty = true;
+                    const double age_ms = now_ns > rq.sent_qpc_ns ? (now_ns - rq.sent_qpc_ns) * 1e-6 : 0.0;
+                    const auto cmd = static_cast<ac_ipc::SimCommand>(rq.command);
+                    const uint32_t avail = all_api & ~opt.missing_api;
+                    auto reject = [&](uint32_t res, uint32_t api, const std::string& msg) {
+                        finish_cmd(rq, res, api, 0, 0.0f, 0.0f, msg);
+                    };
+                    if (age_ms > 2000.0) {
+                        reject(static_cast<uint32_t>(ac_ipc::SimCommandResult::Rejected), 0, "stale request");
+                    } else {
+                        // Release the drive override and require a new epoch afterwards.
+                        const uint64_t he = host_epoch();
+                        if (latched_epoch && *latched_epoch == he) release(latched_reason);
+                        else latch(static_cast<uint32_t>(ac_ipc::DisarmReason::SimCommand), he);
+
+                        const auto na = static_cast<uint32_t>(ac_ipc::SimCommandResult::NotAvailable);
+                        uint32_t api = 0;
+                        bool started = false;
+                        switch (cmd) {
+                            case ac_ipc::SimCommand::Teleport:
+                                if (!(avail & ac_ipc::kSimApiSetCarPosition)) {
+                                    reject(na, 0, "physics.setCarPosition missing");
+                                    break;
+                                }
+                                api = ac_ipc::kSimApiSetCarPosition | ac_ipc::kSimApiSetCarVelocity |
+                                      ac_ipc::kSimApiResetCarState;
+                                if (!opt.teleport_noop && !opt.physics_not_allowed) {
+                                    const auto tgt = ac_core::ac_to_enu(rq.target_pos_ac);
+                                    const double ty = ac_core::yaw_from_ac_dir(rq.target_dir_ac);
+                                    set_pose(tgt.x - std::cos(ty) * cg_fwd, tgt.y - std::sin(ty) * cg_fwd, ty);
+                                }
+                                started = true;
+                                break;
+                            case ac_ipc::SimCommand::ResetToTrack:
+                                if (!(avail & ac_ipc::kSimApiResetCar)) {
+                                    reject(na, 0, "ac.resetCar missing");
+                                    break;
+                                }
+                                api = ac_ipc::kSimApiIsCarResetAllowed;
+                                if (opt.reset_not_allowed) {
+                                    reject(na, api, "ac.isCarResetAllowed()=false");
+                                    break;
+                                }
+                                api |= ac_ipc::kSimApiResetCar;
+                                if (has_track) {
+                                    size_t best_i = 0;
+                                    double best = 1e18;
+                                    for (size_t i = 0; i < track.centerline.size(); ++i) {
+                                        const auto& p = track.centerline[i].pos_enu;
+                                        const double d2 = (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y);
+                                        if (d2 < best) {
+                                            best = d2;
+                                            best_i = i;
+                                        }
+                                    }
+                                    const size_t j = std::min(best_i + 1, track.centerline.size() - 1);
+                                    const size_t i0 = (j == best_i) ? best_i - 1 : best_i;
+                                    const auto& p0 = track.centerline[i0].pos_enu;
+                                    const auto& p1 = track.centerline[j].pos_enu;
+                                    set_pose(track.centerline[best_i].pos_enu.x, track.centerline[best_i].pos_enu.y,
+                                             std::atan2(p1.y - p0.y, p1.x - p0.x));
+                                } else {
+                                    v = 0.0;
+                                }
+                                started = true;
+                                break;
+                            case ac_ipc::SimCommand::RestartSession:
+                            case ac_ipc::SimCommand::TeleportToPits: {
+                                const uint32_t bit = (cmd == ac_ipc::SimCommand::RestartSession)
+                                                         ? ac_ipc::kSimApiTryToRestartSession
+                                                         : ac_ipc::kSimApiTryToTeleportToPits;
+                                if (!(avail & bit)) {
+                                    reject(na, 0, std::string(ac_core::sim_api_names(bit)) + " missing");
+                                    break;
+                                }
+                                api = bit;
+                                set_pose(start_x, start_y, start_yaw);
+                                z = start_z;
+                                started = true;
+                                break;
+                            }
+                            default:
+                                reject(static_cast<uint32_t>(ac_ipc::SimCommandResult::Rejected), 0, "unknown command");
+                                break;
+                        }
+                        if (started) active_cmd = ActiveCmd{rq, 0, api};
+                    }
+                }
+            }
+            if (dirty) {
+                ack.producer_pid = pid;
+                ack.capability_mask = all_api & ~opt.missing_api;
+                ack.session_id = session_id;
+                ack.heartbeat_qpc_ns = now_ns;
+                ack.physics_allowed = opt.physics_not_allowed ? 0 : 1;
+                ack.reset_allowed = opt.reset_not_allowed ? 0 : 1;
+                ack.received_command_id = received_id;
+                ac_win::write_simcmd_ack(shm, ack, ack_seq);
+                last_ack_write_ns = now_ns;
+            }
         }
 
-        // Read latest drive command from AcControlShm
-        bool armed = false;
-        double cmd_steer_norm = 0.0;
-        double cmd_throttle = 0.0;
-        double cmd_brake = 0.0;
-        uint64_t active_epoch = 0;
-        uint64_t last_cmd_seq = 0;
-        uint32_t disarm_reason = 0;
-
-        if (const auto* ctl = control_shm.get()) {
+        // ---- Drive commands (mirrors the Lua bridge) ----
+        if (opt.takeover_at_s >= 0.0 && !takeover_injected && armed && sim_s >= opt.takeover_at_s) {
+            takeover_injected = true;
+            latch(static_cast<uint32_t>(ac_ipc::DisarmReason::UserBrake), active_epoch);
+            std::cout << "[mock_ac] injected USER_BRAKE takeover at t=" << sim_s << "s (epoch " << active_epoch << ")\n";
+        } else if (active_cmd) {
+            if (armed) release(static_cast<uint32_t>(ac_ipc::DisarmReason::SimCommand));
+        } else if (const auto* ctl = control_shm.get()) {
             const uint64_t s1 = ctl->cmd_seq_begin;
             std::atomic_thread_fence(std::memory_order_acquire);
+            ac_ipc::AcControlShm copy{};
+            bool consistent = false;
             if (s1 > 0 && (s1 & 1u) == 0 && ctl->magic == ac_ipc::kMagicControl) {
-                ac_ipc::AcControlShm copy{};
                 std::memcpy(&copy, ctl, sizeof(copy));
                 std::atomic_thread_fence(std::memory_order_acquire);
-                if (s1 == ctl->cmd_seq_end && s1 == ctl->cmd_seq_begin && copy.arm_requested != 0) {
-                    const uint64_t now_ns = ac_win::now_qpc_ns();
-                    const double age_ms = (now_ns > copy.sent_qpc_ns)
-                        ? static_cast<double>(now_ns - copy.sent_qpc_ns) * 1e-6
-                        : 0.0;
-                    if (age_ms <= std::max<uint32_t>(50, copy.lease_timeout_ms)) {
-                        armed = true;
-                        cmd_steer_norm = std::clamp(static_cast<double>(copy.steer_norm), -1.0, 1.0);
-                        cmd_throttle = std::clamp(static_cast<double>(copy.throttle), 0.0, 1.0);
-                        cmd_brake = std::clamp(static_cast<double>(copy.brake), 0.0, 1.0);
+                consistent = (s1 == ctl->cmd_seq_end && s1 == ctl->cmd_seq_begin);
+            }
+            if (consistent) {
+                if (copy.arm_requested == 0) {
+                    if (armed) release(static_cast<uint32_t>(ac_ipc::DisarmReason::HostDisarm));
+                } else {
+                    if (copy.epoch != active_epoch) {
                         active_epoch = copy.epoch;
                         last_cmd_seq = copy.sequence;
-                        if (copy.requested_gear >= 1 && copy.requested_gear <= 6) {
-                            gear = copy.requested_gear;
+                        last_cmd_recv_ns = now_ns;
+                        disarm_reason = 0;
+                    } else if (copy.sequence > last_cmd_seq) {
+                        last_cmd_seq = copy.sequence;
+                        last_cmd_recv_ns = now_ns;
+                    }
+                    bool latched_now = false;
+                    if (latched_epoch) {
+                        if (copy.epoch == *latched_epoch) {
+                            release(latched_reason);
+                            latched_now = true;
+                        } else {
+                            latched_epoch.reset();
                         }
-                    } else {
-                        disarm_reason = static_cast<uint32_t>(ac_ipc::DisarmReason::LeaseTimeout);
+                    }
+                    if (!latched_now) {
+                        double age_ms = static_cast<double>(now_ns - last_cmd_recv_ns) * 1e-6;
+                        if (copy.sent_qpc_ns > 0 && now_ns > copy.sent_qpc_ns) {
+                            age_ms = std::max(age_ms, static_cast<double>(now_ns - copy.sent_qpc_ns) * 1e-6);
+                        }
+                        if (age_ms > std::max<uint32_t>(50, copy.lease_timeout_ms)) {
+                            release(static_cast<uint32_t>(ac_ipc::DisarmReason::LeaseTimeout));
+                        } else {
+                            armed = true;
+                            disarm_reason = 0;
+                            cmd_steer_norm = (copy.axes_mask & ac_ipc::kAxisSteer)
+                                                 ? std::clamp(static_cast<double>(copy.steer_norm), -1.0, 1.0)
+                                                 : 0.0;
+                            if (copy.axes_mask & ac_ipc::kAxisPedals) {
+                                cmd_throttle = std::clamp(static_cast<double>(copy.throttle), 0.0, 1.0);
+                                cmd_brake = std::clamp(static_cast<double>(copy.brake), 0.0, 1.0);
+                            } else {
+                                cmd_throttle = cmd_brake = 0.0;
+                            }
+                            if ((copy.axes_mask & ac_ipc::kAxisGear) && copy.requested_gear >= 1 &&
+                                copy.requested_gear <= 6) {
+                                gear = copy.requested_gear;
+                            }
+                        }
                     }
                 }
             }
@@ -131,7 +454,7 @@ int main(int argc, char** argv) {
         const double mid_yaw = yaw + 0.5 * wz * dt;
         x += v * std::cos(mid_yaw) * dt;
         y += v * std::sin(mid_yaw) * dt;
-        yaw += wz * dt;
+        yaw = wrap_pi(yaw + wz * dt);
         sim_us += static_cast<uint64_t>(dt * 1e6);
         ++frame_idx;
 
@@ -139,7 +462,7 @@ int main(int argc, char** argv) {
         const ac_core::Vec3 left_enu{-std::sin(yaw), std::cos(yaw), 0.0};
         const ac_core::Vec3 up_enu{0.0, 0.0, 1.0};
         const ac_core::Vec3 base_enu{x, y, z};
-        const ac_core::Vec3 cg_enu = base_enu + fwd_enu * (wheelbase * 0.6) + up_enu * 0.28;
+        const ac_core::Vec3 cg_enu = base_enu + fwd_enu * cg_fwd + up_enu * cg_up;
         const ac_core::Vec3 vel_enu = fwd_enu * v;
 
         const auto cg_ac = ac_core::enu_to_ac(cg_enu);
@@ -162,8 +485,8 @@ int main(int argc, char** argv) {
         st.last_cmd_seq = last_cmd_seq;
         st.disarm_reason = disarm_reason;
 
-        std::strncpy(st.car_id, car_id.c_str(), sizeof(st.car_id) - 1);
-        std::strncpy(st.track_id, track_id.c_str(), sizeof(st.track_id) - 1);
+        std::strncpy(st.car_id, opt.car_id.c_str(), sizeof(st.car_id) - 1);
+        std::strncpy(st.track_id, opt.track_id.c_str(), sizeof(st.track_id) - 1);
         st.mass_kg = 275.0f;
         st.steer_lock_deg = 120.0f;
         st.cg_height_m = 0.28f;

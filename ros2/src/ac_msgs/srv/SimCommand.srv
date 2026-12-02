@@ -1,0 +1,20 @@
+# Unattended-experiment sim command, executed by the in-game CSP bridge over Local\AC_Autonomy_SimCmd.
+# The call only queues the command; the outcome arrives on /ac/sim/command_result (same command_id).
+uint8 TELEPORT=1           # physics.setCarPosition + setCarVelocity(0) + resetCarState, position verified in-game
+uint8 RESET_TO_TRACK=2     # ac.resetCar()
+uint8 RESTART_SESSION=3    # ac.tryToRestartSession()
+uint8 TELEPORT_TO_PITS=4   # ac.tryToTeleportToPits()
+
+uint8 command
+# TELEPORT target: base_link pose (rear-axle ground point) in the ROS world frame (ENU, yaw from +x/East, CCW)
+float64 x
+float64 y
+float64 yaw
+float32 pos_tolerance_m    # <= 0: 1.0 m
+float32 yaw_tolerance_deg  # <= 0: 10 deg
+uint32 verify_timeout_ms   # 0: 1500 ms (8000 ms for RESTART_SESSION)
+float32 fuel_mult          # physics.resetCarState fuelMult; <= 0: CSP default
+---
+bool accepted
+uint64 command_id
+string message

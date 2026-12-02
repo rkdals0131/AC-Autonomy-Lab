@@ -6,15 +6,19 @@
 #include "depth_lidar.hpp"
 #include "gpu_texture_reader.hpp"
 #include "sensor_synthesizer.hpp"
+#include "sim_cmd_shm.hpp"
+#include "sim_command_util.hpp"
 #include "track_loader.hpp"
 #include "win_shm.hpp"
 
 #include <ac_msgs/msg/cone_array.hpp>
 #include <ac_msgs/msg/drive_command.hpp>
 #include <ac_msgs/msg/drive_state.hpp>
+#include <ac_msgs/msg/sim_command_result.hpp>
 #include <ac_msgs/msg/vehicle_state.hpp>
 #include <ac_msgs/msg/wheel_state.hpp>
 #include <ac_msgs/srv/drive_control.hpp>
+#include <ac_msgs/srv/sim_command.hpp>
 
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -42,9 +46,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -158,6 +165,12 @@ public:
             !overlay_shm_.open_or_create(ac_ipc::kShmNameOverlay, &err)) {
             throw std::runtime_error("Failed to open AC shared memory: " + err);
         }
+        // Sim-command channel is optional: without it the relay still bridges sensors and driving.
+        if (!simcmd_shm_.open_or_create(ac_ipc::kShmNameSimCmd, &err)) {
+            RCLCPP_WARN(get_logger(), "Sim-command channel unavailable (%s); /ac/sim/command disabled", err.c_str());
+        } else {
+            seed_sim_command_ids();
+        }
 
         // Standard QoS profiles
         auto qos_rel = rclcpp::QoS(10).reliable();
@@ -184,6 +197,9 @@ public:
         pub_drive_state_ = create_publisher<ac_msgs::msg::DriveState>("/ac/drive/state", qos_rel);
         pub_sensors_cfg_ = create_publisher<std_msgs::msg::String>("/ac/sensors/config", qos_tl);
         pub_diag_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", qos_rel);
+        pub_sim_result_ = create_publisher<ac_msgs::msg::SimCommandResult>(
+            "/ac/sim/command_result", rclcpp::QoS(20).reliable());
+        pub_sim_caps_ = create_publisher<std_msgs::msg::String>("/ac/sim/capabilities", qos_tl);
 
         // Camera & LiDAR publishers based on active preset
         setup_sensor_publishers();
@@ -202,6 +218,14 @@ public:
                 const std::shared_ptr<ac_msgs::srv::DriveControl::Request> req,
                 std::shared_ptr<ac_msgs::srv::DriveControl::Response> res) {
                 on_drive_control(req, res);
+            });
+
+        srv_sim_cmd_ = create_service<ac_msgs::srv::SimCommand>(
+            "/ac/sim/command",
+            [this](
+                const std::shared_ptr<ac_msgs::srv::SimCommand::Request> req,
+                std::shared_ptr<ac_msgs::srv::SimCommand::Response> res) {
+                on_sim_command(*req, *res);
             });
 
         publish_static_tf();
@@ -764,8 +788,221 @@ private:
         ov->seq_begin = overlay_seq_;
     }
 
+    // ----- Sim-command channel (Local\AC_Autonomy_SimCmd) -----------------------------------------
+    // The service only writes the request block and returns; the ack is polled in on_tick, so the
+    // relay loop never blocks on the game.
+    struct PendingSimCommand {
+        uint64_t id = 0;
+        uint32_t command = 0;
+        uint64_t sent_ns = 0;
+        uint64_t deadline_ns = 0;
+    };
+
+    void seed_sim_command_ids() {
+        // Ids are wall-clock seeded and strictly increasing, also across relay restarts while AC keeps
+        // running (the in-game app keys "already executed" on the id).
+        sim_next_id_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::system_clock::now().time_since_epoch())
+                                                 .count());
+        const auto* shm = simcmd_shm_.get();
+        if (!shm) return;
+        ac_ipc::AcSimCmdShm ack{};
+        if (ac_win::read_simcmd_ack(shm, ack)) {
+            sim_next_id_ = std::max({sim_next_id_, ack.received_command_id + 1, ack.acked_command_id + 1});
+        }
+        sim_next_id_ = std::max(sim_next_id_, shm->command_id + 1);
+        sim_req_seq_ = std::max(shm->req_seq_begin, shm->req_seq_end);
+        if (sim_req_seq_ & 1u) ++sim_req_seq_;
+    }
+
+    bool sim_channel_alive(uint64_t now_ns) const {
+        return sim_ack_alive_ && (now_ns - sim_last_ack_change_ns_) < 3000000000ULL;
+    }
+
+    double nearest_centerline_z(double x, double y) const {
+        if (!has_track_ || track_.centerline.empty()) return std::numeric_limits<double>::quiet_NaN();
+        double best_d2 = 15.0 * 15.0;
+        double z = std::numeric_limits<double>::quiet_NaN();
+        for (const auto& cp : track_.centerline) {
+            const double dx = cp.pos_enu.x - x;
+            const double dy = cp.pos_enu.y - y;
+            const double d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                z = cp.pos_enu.z;
+            }
+        }
+        return z;
+    }
+
+    void on_sim_command(const ac_msgs::srv::SimCommand::Request& req, ac_msgs::srv::SimCommand::Response& res) {
+        res.accepted = false;
+        res.command_id = 0;
+        auto* shm = simcmd_shm_.get();
+        if (!shm) {
+            res.message = "sim-command shared memory unavailable";
+            return;
+        }
+        const uint64_t now_ns = ac_win::now_qpc_ns();
+        poll_sim_command(now_ns);
+        if (req.command < ac_msgs::srv::SimCommand::Request::TELEPORT ||
+            req.command > ac_msgs::srv::SimCommand::Request::TELEPORT_TO_PITS) {
+            res.message = "unknown command " + std::to_string(req.command);
+            return;
+        }
+        if (!sim_channel_alive(now_ns)) {
+            res.message =
+                "in-game sim-command channel not detected (AC not running, or the installed ac_autonomy_bridge "
+                "app predates the sim-command channel: run scripts/install_ac_app.py)";
+            return;
+        }
+        if (sim_pending_) {
+            res.message = "busy: command " + std::to_string(sim_pending_->id) + " (" +
+                          ac_core::sim_command_name(sim_pending_->command) + ") still pending";
+            return;
+        }
+
+        ac_ipc::AcSimCmdShm r{};
+        r.command = req.command;
+        r.pos_tolerance_m = req.pos_tolerance_m > 0.0f ? req.pos_tolerance_m : 1.0f;
+        r.yaw_tolerance_deg = req.yaw_tolerance_deg > 0.0f ? req.yaw_tolerance_deg : 10.0f;
+        const bool restart = req.command == ac_msgs::srv::SimCommand::Request::RESTART_SESSION;
+        const uint32_t default_verify_ms = restart ? 8000u : 1500u;
+        r.verify_timeout_ms = req.verify_timeout_ms > 0 ? std::clamp(req.verify_timeout_ms, 200u, 30000u) : default_verify_ms;
+        r.fuel_mult = req.fuel_mult;
+
+        if (req.command == ac_msgs::srv::SimCommand::Request::TELEPORT) {
+            if (!std::isfinite(req.x) || !std::isfinite(req.y) || !std::isfinite(req.yaw)) {
+                res.message = "non-finite teleport target";
+                return;
+            }
+            if (!has_last_state_ || (now_ns - last_state_ns_) > 1000000000ULL) {
+                res.message = "no fresh vehicle state to compute the teleport target";
+                return;
+            }
+            const auto t = ac_core::compute_teleport_target(
+                last_state_, req.x, req.y, req.yaw, nearest_centerline_z(req.x, req.y));
+            r.target_pos_ac[0] = t.pos_ac.x;
+            r.target_pos_ac[1] = t.pos_ac.y;
+            r.target_pos_ac[2] = t.pos_ac.z;
+            r.target_dir_ac[0] = t.dir_ac.x;
+            r.target_dir_ac[1] = t.dir_ac.y;
+            r.target_dir_ac[2] = t.dir_ac.z;
+        }
+
+        const uint64_t id = sim_next_id_++;
+        r.command_id = id;
+        r.sent_qpc_ns = now_ns;
+        ac_win::write_simcmd_request(shm, r, sim_req_seq_);
+
+        const uint64_t grace_ms = restart ? 15000u : 5000u;
+        sim_pending_ = PendingSimCommand{id, r.command, now_ns, now_ns + (r.verify_timeout_ms + grace_ms) * 1000000ULL};
+        res.accepted = true;
+        res.command_id = id;
+        res.message = std::string("queued ") + ac_core::sim_command_name(r.command);
+        RCLCPP_INFO(get_logger(), "Sim command %llu %s queued (x=%.2f y=%.2f yaw=%.1fdeg)",
+                    static_cast<unsigned long long>(id), ac_core::sim_command_name(r.command),
+                    req.x, req.y, req.yaw * ac_core::kRadToDeg);
+    }
+
+    void clear_sim_request(uint64_t id) {
+        // Mark the slot consumed so a reloaded in-game script can never pick the command up again.
+        ac_ipc::AcSimCmdShm r{};
+        r.command_id = id;
+        r.command = static_cast<uint32_t>(ac_ipc::SimCommand::None);
+        r.sent_qpc_ns = ac_win::now_qpc_ns();
+        ac_win::write_simcmd_request(simcmd_shm_.get(), r, sim_req_seq_);
+    }
+
+    void publish_sim_result(const ac_ipc::AcSimCmdShm& ack, uint32_t result, const std::string& host_message) {
+        ac_msgs::msg::SimCommandResult m{};
+        m.header.stamp = stamp_from_us(last_sim_us_);
+        m.header.frame_id = "world";
+        m.command_id = sim_pending_->id;
+        m.command = static_cast<uint8_t>(sim_pending_->command);
+        m.command_name = ac_core::sim_command_name(sim_pending_->command);
+        m.result = static_cast<uint8_t>(result);
+        m.result_name = ac_core::sim_result_name(result);
+        m.api_used_mask = ack.api_used_mask;
+        m.api_used = ac_core::sim_api_names(ack.api_used_mask);
+        m.message = host_message.empty() ? read_cstr(ack.message, sizeof(ack.message)) : host_message;
+        const auto p = ac_core::ac_to_enu(ack.final_pos_ac);
+        m.final_position.x = p.x;
+        m.final_position.y = p.y;
+        m.final_position.z = p.z;
+        m.pos_error_m = ack.pos_error_m;
+        m.yaw_error_deg = ack.yaw_error_deg;
+        m.frames_waited = ack.frames_waited;
+        m.elapsed_ms = ack.elapsed_ms;
+        pub_sim_result_->publish(m);
+        RCLCPP_INFO(get_logger(), "Sim command %llu %s -> %s [%s] %s",
+                    static_cast<unsigned long long>(m.command_id), m.command_name.c_str(), m.result_name.c_str(),
+                    m.api_used.c_str(), m.message.c_str());
+    }
+
+    void maybe_publish_sim_capabilities(const ac_ipc::AcSimCmdShm& ack, bool alive) {
+        const auto key = std::make_tuple(ack.capability_mask, ack.physics_allowed, ack.reset_allowed,
+                                         ack.session_id, ack.producer_pid, alive);
+        if (sim_caps_published_ && key == sim_caps_key_) return;
+        sim_caps_published_ = true;
+        sim_caps_key_ = key;
+        nlohmann::json j;
+        j["present"] = alive;
+        j["session_id"] = ack.session_id;
+        j["producer_pid"] = ack.producer_pid;
+        j["capability_mask"] = ack.capability_mask;
+        j["functions"] = ac_core::sim_api_names(ack.capability_mask);
+        j["physics_allowed"] = ack.physics_allowed;
+        j["reset_allowed"] = ack.reset_allowed;
+        std_msgs::msg::String msg{};
+        msg.data = j.dump();
+        pub_sim_caps_->publish(msg);
+        RCLCPP_INFO(get_logger(), "Sim-command capabilities: %s", msg.data.c_str());
+    }
+
+    void poll_sim_command(uint64_t now_ns) {
+        auto* shm = simcmd_shm_.get();
+        if (!shm) return;
+        ac_ipc::AcSimCmdShm ack{};
+        uint64_t seq = 0;
+        const bool have_ack = ac_win::read_simcmd_ack(shm, ack, &seq);
+        if (have_ack) {
+            // Alive only after the ack section changed while we watched (the probe refreshes ~1 Hz), so a
+            // block left behind by a dead game is never mistaken for a live bridge.
+            if (!sim_ack_initialized_) {
+                sim_ack_initialized_ = true;
+                sim_last_ack_seq_ = seq;
+            } else if (seq != sim_last_ack_seq_) {
+                sim_last_ack_seq_ = seq;
+                sim_last_ack_change_ns_ = now_ns;
+                sim_ack_alive_ = true;
+            }
+            maybe_publish_sim_capabilities(ack, sim_channel_alive(now_ns));
+        } else if (sim_caps_published_ && std::get<5>(sim_caps_key_) && !sim_channel_alive(now_ns)) {
+            maybe_publish_sim_capabilities(ack, false);
+        }
+        if (!sim_pending_) return;
+        if (have_ack && ack.acked_command_id == sim_pending_->id &&
+            ack.result != static_cast<uint32_t>(ac_ipc::SimCommandResult::Pending)) {
+            publish_sim_result(ack, ack.result, "");
+            clear_sim_request(sim_pending_->id);
+            sim_pending_.reset();
+            return;
+        }
+        if (now_ns > sim_pending_->deadline_ns) {
+            const bool received = have_ack && ack.received_command_id == sim_pending_->id;
+            ac_ipc::AcSimCmdShm none{};
+            publish_sim_result(none, ac_core::kSimResultTimeout,
+                               received ? "in-game bridge took the command but reported no result in time"
+                                        : "no acknowledgement from the in-game bridge");
+            clear_sim_request(sim_pending_->id);
+            sim_pending_.reset();
+        }
+    }
+
     void on_tick() {
         push_sensor_rig_to_shm(false);
+        poll_sim_command(ac_win::now_qpc_ns());
 
         ac_ipc::AcStateShm st{};
         if (!ac_win::read_state_seqlock(state_shm_.get(), st)) {
@@ -782,6 +1019,9 @@ private:
         if (st.frame_index == last_frame_index_) return;
         last_frame_index_ = st.frame_index;
         last_sim_us_ = st.paused_sim_time_us;
+        last_state_ = st;
+        has_last_state_ = true;
+        last_state_ns_ = ac_win::now_qpc_ns();
 
         maybe_switch_car_and_track(st);
 
@@ -1048,7 +1288,22 @@ private:
     ac_win::SharedMemory<ac_ipc::AcStateShm> state_shm_;
     ac_win::SharedMemory<ac_ipc::AcControlShm> control_shm_;
     ac_win::SharedMemory<ac_ipc::AcOverlayShm> overlay_shm_;
+    ac_win::SharedMemory<ac_ipc::AcSimCmdShm> simcmd_shm_;
     ac_win::GpuTextureReader gpu_reader_;
+
+    ac_ipc::AcStateShm last_state_{};
+    bool has_last_state_ = false;
+    uint64_t last_state_ns_ = 0;
+
+    uint64_t sim_next_id_ = 1;
+    uint64_t sim_req_seq_ = 0;
+    std::optional<PendingSimCommand> sim_pending_;
+    bool sim_ack_initialized_ = false;
+    bool sim_ack_alive_ = false;
+    uint64_t sim_last_ack_seq_ = 0;
+    uint64_t sim_last_ack_change_ns_ = 0;
+    bool sim_caps_published_ = false;
+    std::tuple<uint32_t, int32_t, int32_t, uint64_t, uint32_t, bool> sim_caps_key_{};
 
     uint64_t cfg_seq_ = 0;
     uint64_t cmd_seq_ = 0;
@@ -1095,6 +1350,9 @@ private:
     rclcpp::Subscription<ac_msgs::msg::DriveCommand>::SharedPtr sub_cmd_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr sub_overlay_;
     rclcpp::Service<ac_msgs::srv::DriveControl>::SharedPtr srv_drive_ctrl_;
+    rclcpp::Service<ac_msgs::srv::SimCommand>::SharedPtr srv_sim_cmd_;
+    rclcpp::Publisher<ac_msgs::msg::SimCommandResult>::SharedPtr pub_sim_result_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_sim_caps_;
     rclcpp::TimerBase::SharedPtr timer_;
 };
 

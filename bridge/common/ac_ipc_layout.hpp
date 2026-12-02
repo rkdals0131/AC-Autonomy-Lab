@@ -43,7 +43,18 @@ enum class DisarmReason : uint32_t {
     GamePaused = 5,
     HostDisarm = 6,
     ReplayMode = 7,
+    // The in-game bridge executed a sim command (teleport/reset/restart) and released the drive override.
+    // Latched against the epoch that was streaming at that moment, like takeover/panic, so a new arm
+    // (new epoch) is required afterwards. Not a human takeover.
+    SimCommand = 8,
 };
+
+// Human takeover / panic reasons: someone is at the PC. Unattended tooling must pause, not reset.
+constexpr bool is_human_takeover(uint32_t reason) {
+    return reason == static_cast<uint32_t>(DisarmReason::UserBrake) ||
+           reason == static_cast<uint32_t>(DisarmReason::UserSteer) ||
+           reason == static_cast<uint32_t>(DisarmReason::PanicKeyF11);
+}
 
 struct AcWheelSample {
     double pos_ac[3];
@@ -228,5 +239,100 @@ static_assert(offsetof(AcOverlayShm, path_points_ac) == 32, "AcOverlayShm.path_p
 static_assert(offsetof(AcOverlayShm, markers_ac) == 4128, "AcOverlayShm.markers_ac offset mismatch");
 static_assert(offsetof(AcOverlayShm, seq_end) == 8224, "AcOverlayShm.seq_end offset mismatch");
 static_assert(sizeof(AcOverlayShm) == 8232, "AcOverlayShm total size mismatch");
+
+// ---------------------------------------------------------------------------------------------
+// Sim-command channel: Local\AC_Autonomy_SimCmd (separate mapping with its own magic/ABI so the
+// three structs above stay untouched). Two independent seqlock sections in one mapping:
+//   * request section: written only by the host (ac_relay / mock tooling), read by the Lua app;
+//   * ack section:     written only by the in-game Lua app (or mock_ac), read by the host.
+// The Lua app also publishes a capability probe (which CSP functions exist) in the ack section.
+// ---------------------------------------------------------------------------------------------
+
+constexpr uint32_t kMagicSimCmdRequest = 0x41435351u;  // 'ACSQ'
+constexpr uint32_t kMagicSimCmdAck = 0x41435341u;      // 'ACSA'
+constexpr uint32_t kSimCmdAbiVersion = 1u;
+constexpr size_t kSimCmdMessageLen = 96;
+constexpr const wchar_t* kShmNameSimCmd = L"Local\\AC_Autonomy_SimCmd";
+
+enum class SimCommand : uint32_t {
+    None = 0,            // request slot consumed / nothing to do
+    Teleport = 1,        // physics.setCarPosition + setCarVelocity(0) + resetCarState, verified
+    ResetToTrack = 2,    // ac.resetCar()
+    RestartSession = 3,  // ac.tryToRestartSession()
+    TeleportToPits = 4,  // ac.tryToTeleportToPits()
+};
+
+enum class SimCommandResult : uint32_t {
+    Pending = 0,       // received, still executing / verifying
+    Ok = 1,            // executed and verified
+    NotAvailable = 2,  // function missing, not allowed in this session, or returned false
+    Error = 3,         // a call raised an error (see message)
+    NotVerified = 4,   // calls succeeded but the effect could not be confirmed in time
+    Rejected = 5,      // not executed (paused, replay, stale request, unknown command)
+};
+
+// Capability / API bitmask (capability_mask = function exists; api_used_mask = function was called)
+constexpr uint32_t kSimApiSetCarPosition = 1u << 0;
+constexpr uint32_t kSimApiSetCarVelocity = 1u << 1;
+constexpr uint32_t kSimApiResetCarState = 1u << 2;
+constexpr uint32_t kSimApiResetCar = 1u << 3;
+constexpr uint32_t kSimApiTryToRestartSession = 1u << 4;
+constexpr uint32_t kSimApiTryToTeleportToPits = 1u << 5;
+constexpr uint32_t kSimApiIsCarResetAllowed = 1u << 6;
+constexpr uint32_t kSimApiPhysicsAllowed = 1u << 7;
+constexpr uint32_t kSimApiOnCarJumped = 1u << 8;
+constexpr uint32_t kSimApiOnSessionStart = 1u << 9;
+constexpr uint32_t kSimApiRestartAssettoCorsa = 1u << 10;
+
+struct AcSimCmdShm {
+    // Host -> Lua request section (seqlock, host-written)
+    uint64_t req_seq_begin;
+    uint32_t req_magic;
+    uint32_t req_abi_version;
+    uint64_t command_id;          // unique, strictly increasing (wall-clock seeded); 0 = none
+    uint64_t sent_qpc_ns;         // host QPC at write time (stale-request guard)
+    uint32_t command;             // SimCommand
+    uint32_t req_flags;           // reserved, 0
+    double target_pos_ac[3];      // TELEPORT: target for car.position (AC world, X=East Y=Up Z=South)
+    double target_dir_ac[3];      // TELEPORT: target forward direction (AC world, unit)
+    float pos_tolerance_m;        // TELEPORT verification: horizontal position tolerance
+    float yaw_tolerance_deg;      // TELEPORT verification: heading tolerance
+    uint32_t verify_timeout_ms;   // verification window
+    float fuel_mult;              // physics.resetCarState fuelMult (<= 0: CSP default)
+    uint64_t req_seq_end;
+
+    // Lua -> host ack section (seqlock, Lua-written)
+    uint64_t ack_seq_begin;
+    uint32_t ack_magic;
+    uint32_t ack_abi_version;
+    uint32_t producer_pid;
+    uint32_t capability_mask;     // kSimApi* bits of functions that exist
+    uint64_t session_id;          // same value as AcStateShm.session_id
+    uint64_t heartbeat_qpc_ns;    // refreshed with every ack-section write (probe refresh ~1 Hz)
+    int32_t physics_allowed;      // physics.allowed(): -1 unknown/missing, 0 false, 1 true
+    int32_t reset_allowed;        // ac.isCarResetAllowed(): -1 unknown/missing, 0 false, 1 true
+    uint64_t received_command_id; // last request id taken (executing or done); persists across script reloads
+    uint64_t acked_command_id;    // id the result fields below belong to
+    uint32_t acked_command;       // SimCommand of acked_command_id
+    uint32_t result;              // SimCommandResult
+    uint32_t api_used_mask;       // kSimApi* bits actually called for acked_command_id
+    uint32_t frames_waited;       // frames spent verifying
+    double final_pos_ac[3];       // car.position when the result was decided
+    float pos_error_m;            // TELEPORT: horizontal error to target (else 0)
+    float yaw_error_deg;          // TELEPORT: heading error to target (else 0)
+    float elapsed_ms;             // execution + verification time
+    uint32_t ack_reserved;
+    char message[kSimCmdMessageLen];  // short human-readable detail (error text, probe notes)
+    uint64_t ack_seq_end;
+};
+static_assert(offsetof(AcSimCmdShm, command_id) == 16, "AcSimCmdShm.command_id offset mismatch");
+static_assert(offsetof(AcSimCmdShm, target_pos_ac) == 40, "AcSimCmdShm.target_pos_ac offset mismatch");
+static_assert(offsetof(AcSimCmdShm, req_seq_end) == 104, "AcSimCmdShm.req_seq_end offset mismatch");
+static_assert(offsetof(AcSimCmdShm, ack_seq_begin) == 112, "AcSimCmdShm.ack_seq_begin offset mismatch");
+static_assert(offsetof(AcSimCmdShm, received_command_id) == 160, "AcSimCmdShm.received_command_id offset mismatch");
+static_assert(offsetof(AcSimCmdShm, final_pos_ac) == 192, "AcSimCmdShm.final_pos_ac offset mismatch");
+static_assert(offsetof(AcSimCmdShm, message) == 232, "AcSimCmdShm.message offset mismatch");
+static_assert(offsetof(AcSimCmdShm, ack_seq_end) == 328, "AcSimCmdShm.ack_seq_end offset mismatch");
+static_assert(sizeof(AcSimCmdShm) == 336, "AcSimCmdShm total size mismatch");
 
 }  // namespace ac_ipc
