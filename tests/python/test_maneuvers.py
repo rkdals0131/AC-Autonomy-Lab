@@ -56,5 +56,25 @@ class ManeuverTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
 
 
+class LabelTests(unittest.TestCase):
+    def test_dynfit_episode_kinds_from_maneuver_labels(self):
+        import numpy as np
+        import dynfit
+        n_seg = (600, 900, 1200)                      # 10 s launch run, 15 s circle run, 20 s unlabelled lap
+        n = sum(n_seg)
+        t = np.arange(n) / 60.0
+        epoch = np.repeat([1, 2, 3], n_seg)
+        lab = np.repeat(np.array(["launch", "circle", ""], dtype="<U16"), n_seg)
+        z4 = np.zeros((n, 4))
+        d = {"t": t, "x": t, "y": np.zeros(n), "armed": np.ones(n, bool), "paused": np.zeros(n, bool),
+             "cmd_steer": np.zeros(n), "cmd_throttle": np.zeros(n), "cmd_brake": np.zeros(n), "acc": np.zeros((n, 3)),
+             "epoch": epoch, "w_fx": z4, "w_fy": z4, "w_slip_angle_deg": z4, "w_slip_ratio": z4, "man_kind": lab}
+        d = dynfit.prepare(d)
+        self.assertEqual(list(d["seg_kind"]), ["launch", "maneuver", "skidpad"])
+        d["src"] = "x.npz"
+        dynfit.split([d], 0.5, set())
+        self.assertTrue(d["train"].any())
+
+
 if __name__ == "__main__":
     unittest.main()

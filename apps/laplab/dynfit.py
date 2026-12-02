@@ -36,6 +36,9 @@ from dynenv import (FORMAT, DynEnv, DynModel, State, TyreVec, default_params, mf
 
 REPO = Path(__file__).resolve().parents[2]
 FRAME = 1.0 / 60.0
+# episode kinds: tuning runs longer than 12 s ("skidpad": also circuits), short sprints ("launch"), and the
+# identification maneuvers of maneuvers.py ("maneuver", from bagdata.py --runs labels)
+EPISODE_KINDS = ("skidpad", "launch", "maneuver")
 
 
 # ============================================================================ data
@@ -78,7 +81,14 @@ def prepare(d: dict) -> dict:
     for s in range(nseg):
         idx = np.nonzero(seg == s)[0]
         dur = t[idx[-1]] - t[idx[0]]
-        kinds.append("launch" if dur < 12.0 else "skidpad")
+        kind = "launch" if dur < 12.0 else "skidpad"
+        if "man_kind" in d:            # maneuvers.py runs (bagdata.py --runs): launches stay launches
+            labs = d["man_kind"][idx]
+            labs = labs[labs != ""]
+            if len(labs):
+                vals, cnt = np.unique(labs, return_counts=True)
+                kind = "launch" if vals[np.argmax(cnt)] == "launch" else "maneuver"
+        kinds.append(kind)
         t0s.append(t[idx[0]])
         durs.append(dur)
     d["seg_kind"] = np.array(kinds)
@@ -95,7 +105,7 @@ def split(datas: list[dict], tail: float, holdout_srcs: set[str]) -> None:
         if d["src"] in holdout_srcs:
             test_seg[:] = True
         else:
-            for kind in ("skidpad", "launch"):
+            for kind in EPISODE_KINDS:
                 ids = [s for s in range(nseg) if d["seg_kind"][s] == kind and d["seg_dur"][s] > 1.0]
                 ids.sort(key=lambda s: d["seg_t0"][s])
                 k = int(math.ceil(tail * len(ids))) if len(ids) >= 2 else 0
@@ -119,7 +129,8 @@ def summary(datas: list[dict]) -> dict:
             kinds = d["seg_kind"][segs] if len(segs) else np.array([])
             out.append({"file": d["src"], "part": part, "frames": int(d[part].sum()),
                         "episodes_skidpad": int((kinds == "skidpad").sum()),
-                        "episodes_launch": int((kinds == "launch").sum())})
+                        "episodes_launch": int((kinds == "launch").sum()),
+                        "episodes_maneuver": int((kinds == "maneuver").sum())})
     return {"files": out}
 
 
@@ -764,7 +775,7 @@ def validate_loads(params, datas, part="test") -> dict:
 def validate_rollouts(params, datas, part="test", horizon_s=2.0, every_s=0.5, max_n=1500) -> dict:
     H = int(round(horizon_s / FRAME))
     out = {}
-    for kind in ("skidpad", "launch", "all"):
+    for kind in (*EPISODE_KINDS, "all"):
         starts = rollout_starts(datas, part, H, every_f=int(round(every_s / FRAME)), max_n=0, min_speed=0.0)
         if kind != "all":
             starts = [(di, i) for di, i in starts if datas[di]["seg_kind"][datas[di]["seg"][i]] == kind]
@@ -913,13 +924,14 @@ def _cl_trial(job) -> dict:
     from episode import EpisodeConfig, run_episode
     params_json, meta, tr = job
     key = (params_json, meta.get("track_id"), meta.get("event"), meta.get("timed_length_m"), meta.get("driver"),
-           meta.get("scoring"))
+           meta.get("scoring"), meta.get("transitions"), meta.get("laps"), meta.get("objective"))
     if key not in _CL_CACHE:
         _CL_CACHE.clear()
         vehicle = VehicleInfo()
         course = make_course(meta["track_id"], vehicle, event=meta.get("event", "auto"),
                              accel_length_m=meta.get("timed_length_m"), driver=meta.get("driver", "path"),
-                             scoring=meta.get("scoring", "fs"))
+                             scoring=meta.get("scoring", "fs"), transitions=meta.get("transitions", "tangent"),
+                             laps=meta.get("laps", 1), objective=meta.get("objective", "sum"))
         _CL_CACHE[key] = (vehicle, course, DynEnv(json.loads(params_json), vehicle))
     vehicle, course, env = _CL_CACHE[key]
     p = {**drv_defaults(), **tr["params"]}
@@ -1101,7 +1113,7 @@ def main(argv=None) -> int:
     data_summary = summary(datas)
     for row in data_summary["files"]:
         log(f"data {row['file']} {row['part']}: {row['frames']} frames, {row['episodes_skidpad']} skidpad + "
-            f"{row['episodes_launch']} launch episodes")
+            f"{row['episodes_launch']} launch + {row.get('episodes_maneuver', 0)} maneuver episodes")
 
     if args.validate_only:
         params = json.loads(Path(args.validate_only).read_text(encoding="utf-8"))

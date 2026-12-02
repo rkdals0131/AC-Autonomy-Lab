@@ -1,11 +1,13 @@
 """Convert a ros2 bag (sqlite3) of the relay's topics into frame-aligned numpy arrays for dynamics identification.
 
-  pixi run python apps/laplab/bagdata.py bridge/recordings/bags/<bag> [-o out.npz]
+  pixi run python apps/laplab/bagdata.py bridge/recordings/bags/<bag> [-o out.npz] [--runs <runs.jsonl> ...]
 
 One row per ground-truth frame (/ac/ground_truth/ego/odom), joined by header stamp with /ac/vehicle/state and
 /ac/wheels/state. The last /ac/drive/command and /ac/drive/state received before the frame are attached (the
 command that was being applied). The bag is opened read-only, so a bag that is still being recorded can be read.
 Needs the ROS environment (message deserialization); the output .npz does not.
+--runs (maneuvers.py runs.jsonl files) adds `man_kind`: the maneuver kind of each frame inside a run's sim-time
+window ('' elsewhere); dynfit.py uses it to tell maneuvers from tuning laps.
 """
 from __future__ import annotations
 
@@ -102,17 +104,34 @@ def read_bag(path: Path) -> dict[str, np.ndarray]:
     return out
 
 
+def label_runs(t: np.ndarray, runs_files: list[str]) -> np.ndarray:
+    """Per-frame maneuver kind from maneuvers.py runs.jsonl (sim-time windows t0..t_stopped)."""
+    import json
+    lab = np.full(len(t), "", dtype="<U16")
+    for f in runs_files:
+        for line in Path(f).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            lab[(t >= r["t0"] - 1e-3) & (t <= r.get("t_stopped", r["t_end"]) + 1e-3)] = r["kind"]
+    return lab
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("bag", help="bag directory or .db3 file")
     ap.add_argument("-o", "--output", default="", help="output .npz (default: <bag>.npz next to the bag)")
+    ap.add_argument("--runs", nargs="*", default=[], help="maneuvers.py runs.jsonl files: adds man_kind")
     a = ap.parse_args(argv)
     d = read_bag(Path(a.bag))
+    if a.runs:
+        d["man_kind"] = label_runs(d["t"], a.runs)
     out = Path(a.output) if a.output else Path(a.bag).with_suffix(".npz")
     np.savez_compressed(out, **d)
     dt = np.diff(d["t"])
     print(f"{out}: {len(d['t'])} frames, {d['t'][-1] - d['t'][0]:.0f} s sim, armed {d['armed'].mean():.0%}, "
-          f"frame dt median {np.median(dt) * 1000:.1f} ms (p95 {np.percentile(dt, 95) * 1000:.1f})")
+          f"frame dt median {np.median(dt) * 1000:.1f} ms (p95 {np.percentile(dt, 95) * 1000:.1f})"
+          + (f", maneuver frames {int((d['man_kind'] != '').sum())}" if "man_kind" in d else ""))
     return 0
 
 
