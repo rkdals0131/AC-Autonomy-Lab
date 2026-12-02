@@ -9,6 +9,9 @@ ros2/log*/
 # Portable C++ test builds
 tests/build*/
 
+# Generated AC track (kn5 models, textures, images) from tools/trackgen
+/tools/trackgen/build/
+
 # Local machine config and recordings
 bridge/config/bridge.local.json
 bridge/recordings/
