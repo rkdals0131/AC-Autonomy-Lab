@@ -308,16 +308,15 @@ def export_policy(net, mean, std, name: str, ds: Dataset, rep: dict, out_dir: Pa
     idx = rng.choice(len(ds), size=min(4096, len(ds)), replace=False)
     act_mode = rep["config"].get("act_mode", "abs")
     rate = float(rep["config"].get("steer_rate", 0.0) or 0.0)
-    if act_mode != "abs" or rate > 0:
+    if groups or act_mode != "abs":                 # experimental contract ac-drive-policy-x (features.py)
         ex.update({"act_mode": act_mode, "act_steer_rate": repr(rate)})
-    if groups or act_mode != "abs" or rate > 0:
         from policy.features import export_x, parity_x
         export_x(net, path, mean, std, meta["obs_source"], groups, extra=ex)
         par = parity_x(net, path, mean, std, inputs_of(ds, groups)[idx])
         if verbose:
             print(f"parity (x): max {par['max_abs']:.2e}: {'PASS' if par['ok'] else 'FAIL'}", flush=True)
         return path, par
-    export(net, path, mean, std, obs_source=meta["obs_source"], extra=ex)
+    export(net, path, mean, std, obs_source=meta["obs_source"], extra=ex, act_steer_rate=rate)   # contract v2
     par = parity(net, path, mean, std, extra_obs=ds.obs[idx], verbose=verbose)
     return path, par
 
@@ -340,7 +339,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--extra", default="", help="research feature groups (policy/features.py), e.g. slip,slipf")
     ap.add_argument("--act-mode", choices=["abs", "rate"], default="abs")
     ap.add_argument("--steer-rate", type=float, default=0.0, help="steering slew limit, normalized steer per s")
+    ap.add_argument("--steer-profile", default="", help="take --steer-rate from this vehicle profile (contract v2)")
     args = ap.parse_args(argv)
+    if args.steer_profile and not args.steer_rate:
+        from policy.driver import profile_steer_rate
+        args.steer_rate = profile_steer_rate(args.steer_profile)
     from lowprio import below_normal
     below_normal()
     cfg = TrainConfig(hidden=tuple(int(h) for h in args.hidden.split(",")), epochs=args.epochs, batch=args.batch,

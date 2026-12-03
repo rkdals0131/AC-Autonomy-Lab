@@ -155,6 +155,15 @@ def parse_layouts(spec: str, split: str = "train", start: int = 0) -> list[str]:
     return out
 
 
+def with_fixed(events, fixed, share: float = 0.125) -> list[str]:
+    """A layout distribution plus fixed events (ACL / FSK courses): each fixed event repeated so that together they
+    are about `share` of the list (at least once each)."""
+    events, fixed = list(events), list(fixed or [])
+    if not fixed:
+        return events
+    return events + fixed * max(1, int(round(share * len(events) / len(fixed))))
+
+
 def val_sets(spec: str, n_train: int = 16, n_heldout: int = 16) -> tuple:
     """Validation sets for a layout distribution: episodes on TRAIN layouts (new episode seeds) and on HELD-OUT
     layouts, per family. Generalization gap = held-out gap - train gap."""

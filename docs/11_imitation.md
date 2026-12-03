@@ -1,6 +1,6 @@
 # 모방 학습: BC → DAgger (`apps/laplab/policy/`)
 
-계획의 작업 B2입니다. 교사 주행기를 DynEnv에서 흉내 내는 작은 MLP 정책을 만들고, 계약 `ac-drive-policy` v1([09_policy_contract.md](09_policy_contract.md))로 ONNX로 내보내고, 벤치에서 교사와 폐루프로 비교합니다. 교사는 지금 trim 주행기(Skidpad set C)입니다. 계획대로 trim은 파이프라인을 세우는 용도이고, 진짜 교사는 NMPC(A1, [10_nmpc.md](10_nmpc.md))입니다. 교사는 벤치 후보 spec 하나라서 바꾸는 것은 설정 변경입니다(6절).
+계획의 작업 B2입니다. 교사 주행기를 DynEnv에서 흉내 내는 작은 MLP 정책을 만들고, 계약 `ac-drive-policy`([09_policy_contract.md](09_policy_contract.md), 2026-12-03부터 v2: 정책 쪽 조향 변화율 제한)로 ONNX로 내보내고, 벤치에서 교사와 폐루프로 비교합니다. 교사는 지금 trim 주행기(Skidpad set C)입니다. 계획대로 trim은 파이프라인을 세우는 용도이고, 진짜 교사는 NMPC(A1, [10_nmpc.md](10_nmpc.md))입니다. 교사는 벤치 후보 spec 하나라서 바꾸는 것은 설정 변경입니다(6절).
 
 ## 1. 구성
 
@@ -287,10 +287,16 @@ pixi run python apps/laplab/policy/dagger.py --run skid_mpc_dg --bc-data skid_mp
 - **MPC가 견고성에서 trim보다 낫습니다**(콘 1/9, 3/10, 둘 다 더 빠름). 레이아웃 분포의 교사는 MPC로 합니다. 수집 비용은 약 4배입니다.
 - 지금 학생(ACL Skidpad 한 곳에서 학습한 `act_abs_ens3`)의 일반화: ACL Skidpad 16회 gap +0.337 s → 처음 보는 무작위 Skidpad 16회 +0.481 s, DNF 0. **일반화 gap +0.145 s**(검증 1위 `act_abs_it1`은 +0.298 → +0.503, +0.204 s). 한 레이아웃에서만 배웠어도 Skidpad 모양의 작은 변화에는 무너지지 않지만 콘이 늘어납니다.
 
-**다음 실행 (아직 안 함).** MPC 교사(`--sync exec`, 6절)로 `--layouts skid=40,endu=40` BC 200 에피소드 → DAgger 3–4회, 앙상블 3, 회차는 검증 집합(학습 레이아웃 + held-out)으로 고르고 일반화 gap을 족마다 보고. trim 대비 라벨 잡음 비교(6절 계획)를 같은 데이터로. 타이어 그립은 게임 세션 사이 차이(차가운 v3 ↔ 따뜻한 v3c, 최대 마찰 +10–18 %, docs/12 7–9절)를 덮도록 `--models v3,v3c`로 넓힙니다(필요하면 `--grip`으로 범위도). G2 예측의 명목 모델은 v3c입니다. 액추에이터 무작위화(`--act-profile`)는 MPC가 `actuator.mpc_limits`로 그 액추에이터를 알 때 넣습니다(8.4: trim은 예시 프로필에서 실패).
+## 10. 본 학습: MPC 교사 + 레이아웃 분포 + 그립·액추에이터 무작위화 (계약 v2)
 
-**다음.**
+coordinator 결정(2026-12-03 밤): 행동 의미는 v2(절대값 + 차량 프로필의 조향 변화율 제한), 교사는 A4 MPC(`--sync exec`), 레이아웃 분포에 ACL·FSK 코스를 더하고, 그립은 v3 ↔ v3c로, 액추에이터 무작위화는 일부 에피소드에만 MPC 교사를 통해 넣습니다.
 
-- 레이아웃 분포 + MPC 교사로 BC → DAgger(9절). 일반화 gap을 주 지표로.
-- 계약 v2(행동 쪽 변화율 제한) 결정은 조정자에게(docs/09 11절).
-- v2 모델이 나오면 `--est st+act=1`로 다시 수집(6절).
+**도구 (이번에 더한 것).**
+- `--layouts skid=40,endu=40 --event <고정 코스> ...`: 고정 코스(ACL KSAE Skidpad, FSK Skidpad, ACL 회로)를 분포에 섞습니다(`layouts.with_fixed`, 합쳐서 약 1/8). `dagger.py`에서는 고정 코스마다 검증 집합도 생깁니다(ACL·FSK Skidpad는 예전 `acl`/`fsk` 집합 그대로, 그 밖은 8회).
+- `--act-profile <프로필> --act-frac 0.3`: 에피소드 시드로 고른 약 30 %에만 플랜트 액추에이터를 뽑아 넣습니다(`collect.act_pick`). 그 에피소드에서 교사는 뽑힌 프로필을 알고(`actuator.notify_actuator` → MPC `set_actuator`: 입력 변화율 한계, 지연 상태, trim 폴백의 조향 속도), 추정기 지연은 1 + 액추에이터 조향 지연 프레임입니다(A4의 EPS `est_delay` 2와 같은 규칙). 학생은 프로필을 모르고 v2 제한만 갖습니다.
+- `dagger.py`에 `--act-profile`을 레이아웃과 함께 주면 검증은 액추에이터 없이 하고, held-out 레이아웃을 프로필과 함께 한 번 더 돌립니다(`<족>_heldout_act`, 8회씩). `<족>_heldout_act_gap`은 그 gap에서 같은 족 held-out gap을 뺀 값, 즉 액추에이터가 학생에게 주는 추가 비용입니다.
+- `--steer-profile <프로필>`(`dagger.py`, `train.py`): v2 `act_steer_rate`를 프로필에서 가져옵니다(`policy.driver.profile_steer_rate`, 예시 EPS 1.9 /s). 내보낸 모델은 `contract_version` 2입니다.
+- 검증 에피소드도 수집과 같은 `--models`, `--grip`을 씁니다(`evaluate.validate(models=, grip=)`).
+
+**실행.** 게임이 다른 에이전트와 번갈아 쓰이므로 처음부터 끝까지 2 worker, 낮은 우선순위, CPU만 씁니다. 코드는 origin/main의 고정 worktree에서 돌립니다(공유 작업 트리에는 다른 에이전트의 MPC 수정이 진행 중). 결과는 10.1절에 적습니다.
+

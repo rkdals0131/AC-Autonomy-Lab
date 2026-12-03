@@ -183,8 +183,8 @@ def dataset_problems(meta: dict) -> list[str]:
         p.append(f"format '{meta.get('format')}' != '{FORMAT}'")
     if meta.get("contract") != C.CONTRACT:
         p.append(f"contract '{meta.get('contract')}' != '{C.CONTRACT}'")
-    if meta.get("contract_version") != C.CONTRACT_VERSION:
-        p.append(f"contract_version {meta.get('contract_version')} != {C.CONTRACT_VERSION}")
+    if meta.get("contract_version") not in C.SUPPORTED_VERSIONS:      # v1 / v2: the same observation and labels
+        p.append(f"contract_version {meta.get('contract_version')} not in {C.SUPPORTED_VERSIONS}")
     if meta.get("obs_size") != C.OBS_SIZE or meta.get("act_size") != C.ACT_SIZE:
         p.append(f"sizes {meta.get('obs_size')}/{meta.get('act_size')} != {C.OBS_SIZE}/{C.ACT_SIZE}")
     if meta.get("obs_layout") != C.obs_layout_hash():

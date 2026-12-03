@@ -398,6 +398,11 @@ def student_spec(onnx: str, teacher_spec, est: str = "st", name: str = "student"
     return s
 
 
+def act_pick(seed: int, frac: float) -> bool:
+    """Whether an episode (by its seed) gets the actuator DR when only a fraction of the episodes does."""
+    return frac >= 1.0 or (frac > 0.0 and float(np.random.default_rng([int(seed), 0xAC7]).random()) < frac)
+
+
 def run_job(job: dict) -> dict:
     """One episode (top level for worker processes). job: spec (EpisodeSpec dict), teacher (spec), student (spec
     or None), est, root, prefix, beta, hold, sync, teacher_obs, twin, dart."""
@@ -424,6 +429,7 @@ def run_job(job: dict) -> dict:
         prof = actuator.sample_profile(actuator.load_profile(job["act_profile"]), r_act)
         act_draw = prof.get("sampled_from", {}).get("draw")
         m = actuator.attach(m, prof)
+        act_info = actuator.mpc_limits(prof, base)
     env = DynEnv(m)
     veh = env.vehicle
     cond = bench.CONDITIONS[sp.cond]
@@ -436,10 +442,19 @@ def run_job(job: dict) -> dict:
     tap = TrueTap(env, trace=bool(job.get("student_only")) or not job.get("root"))
 
     tc = bench.as_candidate(teacher_for(job["teacher"], sp.event))
+    if act_draw is not None and tc.estimator and tc.est_delay is None:
+        # privileged teacher: its estimator predicts over the drawn actuator's dead time too (A4: est_delay 2 for
+        # the example EPS = 1 frame of the plant + the actuator's)
+        from dataclasses import replace as _replace
+        tc = _replace(tc, est_delay=1 + int(act_info["steer_delay_frames"]))
     tpar = {**default_params(), **tc.params}
     course = make_course(ev["track"], veh, event=ev["kind"], scoring=ev["scoring"], **bench.course_options(tc))
     tpath = course.path(tpar)
     teacher, _ = bench.driver_stack(tc, tpath, veh, tpar, course, base, external_commit=True)
+    if act_draw is not None:
+        # the teacher knows the drawn actuator (MPC: input-rate bounds, lag state, trim fallback slew; docs/14)
+        import actuator
+        actuator.notify_actuator(teacher, prof)
     twin = None
     if job.get("twin"):
         twin, _ = bench.driver_stack(tc, tpath, veh, tpar, course, base, external_commit=True)
@@ -493,7 +508,7 @@ def run_job(job: dict) -> dict:
 def collect(name: str, specs: list[EpisodeSpec], teacher: str = DEFAULT_TEACHER, student: str | None = None,
             est: str = "st", beta: float = 1.0, hold: int = 30, sync: str = "own", teacher_obs: str = "true",
             twin: bool = False, dart=(0.0, 0.0), workers: int = 4, root: Path | None = None, prefix: str = "e",
-            overwrite: bool = False, verbose: bool = True, act_profile: str = "") -> dict:
+            overwrite: bool = False, verbose: bool = True, act_profile: str = "", act_frac: float = 1.0) -> dict:
     """Runs the episodes (worker processes at below-normal priority), indexes the dataset, writes episodes.jsonl
     and returns {"dataset": dataset.json, "episodes": rows, "summary": ...}."""
     from lowprio import below_normal, low_priority_pool
@@ -509,7 +524,9 @@ def collect(name: str, specs: list[EpisodeSpec], teacher: str = DEFAULT_TEACHER,
     root.mkdir(parents=True, exist_ok=True)
     jobs = [{"spec": asdict(s), "teacher": teacher, "student": student, "est": est, "root": str(root),
              "prefix": prefix, "beta": beta, "hold": hold, "sync": sync, "teacher_obs": teacher_obs, "twin": twin,
-             "dart": list(dart), "act_profile": resolve(act_profile) if act_profile else ""} for s in specs]
+             "dart": list(dart),
+             "act_profile": resolve(act_profile) if act_profile and act_pick(s.seed, act_frac) else ""}
+            for s in specs]
     t0 = time.time()
     rows = []
 
@@ -539,7 +556,7 @@ def collect(name: str, specs: list[EpisodeSpec], teacher: str = DEFAULT_TEACHER,
     ecfg = estimator_config(est)
     meta = index_dataset(root, teacher=bench_spec(teacher), extra={
         "student": student, "beta": beta, "hold": hold, "sync": sync, "teacher_obs": teacher_obs, "dart": list(dart),
-        "act_profile": act_profile,
+        "act_profile": act_profile, "act_frac": act_frac,
         "estimator": est, "estimator_label": ecfg.label if ecfg is not None else "none",
         "est_delay_frames": {k: _delay_frames(k, est) for k in sorted({s.model for s in specs})},
         "events": sorted({s.event for s in specs}), "summary": summ, "wall_s": round(time.time() - t0, 1)})
@@ -591,8 +608,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0, help="randomization seed (training data: 10000 + 1000*seed + i)")
     ap.add_argument("--teacher", default=DEFAULT_TEACHER, help="bench.py candidate spec of the teacher, or a "
                     "teacher set per event kind: trim | mpc (policy/layouts.py TEACHERS)")
-    ap.add_argument("--layouts", default="", help="layout distribution instead of --event: skid=40,endu=40 = the "
-                    "first 40 TRAIN layouts of each family (policy/layouts.py)")
+    ap.add_argument("--layouts", default="", help="layout distribution: skid=40,endu=40 = the first 40 TRAIN layouts "
+                    "of each family (policy/layouts.py); --event adds fixed events to it (layouts.with_fixed)")
     ap.add_argument("--student", default="", help="student ONNX (DAgger) or a full bench spec")
     ap.add_argument("--beta", type=float, default=1.0, help="P(teacher drives a segment); 1 = BC")
     ap.add_argument("--hold", type=int, default=30, help="segment length of the beta mixture (frames)")
@@ -601,6 +618,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--teacher-obs", choices=["true", "seen"], default="true")
     ap.add_argument("--act-profile", default="", help="vehicle profile (laplab-vehicle-profile/1): actuator "
                     "dynamics in the plant, one draw of its dr ranges per episode (docs/14)")
+    ap.add_argument("--act-frac", type=float, default=1.0, help="share of the episodes with the actuator DR")
     ap.add_argument("--dart", default="0,0", help="AR(1) noise std on the teacher's executed steer,long")
     ap.add_argument("--est", default="st", help="estimator spec of the observations (obs_source)")
     ap.add_argument("--models", default="v0,v1")
@@ -619,9 +637,9 @@ def main(argv: list[str] | None = None) -> int:
         for kv in args.conds.split(","):
             k, _, v = kv.partition(":")
             conds[k.strip()] = float(v or 1.0)
-    from policy.layouts import parse_layouts, resolve_teacher
+    from policy.layouts import parse_layouts, resolve_teacher, with_fixed
     args.teacher = resolve_teacher(args.teacher)
-    events = parse_layouts(args.layouts) if args.layouts else (args.event or [DEFAULT_EVENT])
+    events = with_fixed(parse_layouts(args.layouts), args.event) if args.layouts else (args.event or [DEFAULT_EVENT])
     specs = sample_specs(args.episodes, args.seed, models=tuple(args.models.split(",")), conds=conds,
                          events=tuple(events), grip=tuple(float(x) for x in args.grip.split(",")))
     student = None
@@ -630,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
     collect(args.name, specs, teacher=args.teacher, student=student, est=args.est, beta=args.beta, hold=args.hold,
             sync=args.sync, teacher_obs=args.teacher_obs, twin=args.twin,
             dart=tuple(float(x) for x in args.dart.split(",")), workers=workers, overwrite=args.overwrite,
-            act_profile=args.act_profile)
+            act_profile=args.act_profile, act_frac=args.act_frac)
     return 0
 
 

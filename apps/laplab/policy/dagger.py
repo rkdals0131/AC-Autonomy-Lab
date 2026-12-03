@@ -30,10 +30,24 @@ if str(LAPLAB) not in sys.path:
 
 from policy.collect import DEFAULT_EVENT, DEFAULT_TEACHER, budget, collect, sample_specs, student_spec  # noqa: E402
 from policy.evaluate import GAP_HEADER, VAL_SETS, evaluate, gap_lines, validate  # noqa: E402
-from policy.layouts import parse_layouts, resolve_teacher, val_sets  # noqa: E402
+from policy.layouts import parse_layouts, resolve_teacher, val_sets, with_fixed  # noqa: E402
 from policy.train import TrainConfig, export_policy, load_many, train_full  # noqa: E402
 
 OUT = REPO / "bridge" / "recordings" / "imitation"
+
+
+def fixed_val_sets(events) -> tuple:
+    """Validation sets of fixed events: the ACL KSAE and FSK skidpads keep their streams (VAL_SETS), others get
+    8 episodes on streams 930+."""
+    known = {e: (n, e, s, k) for n, e, s, k in VAL_SETS}
+    out = []
+    for i, e in enumerate(events):
+        if e in known:
+            out.append(known[e])
+        else:
+            track = e.split(":")[1] if ":" in e else e
+            out.append((f"{e.split(':')[0][:4]}_{track.split('-')[0][:12]}", e, 930 + i, 8))
+    return tuple(out)
 
 
 def _phase(msg: str, max_workers: int) -> int:
@@ -66,7 +80,9 @@ def train_eval(name: str, data: list[str], cfg: TrainConfig, args, teacher: str)
     if args.val:
         w = _phase(f"validate {name} ({len(cands)} checkpoint(s): epochs {sorted(cands)})", args.workers)
         for e in sorted(cands):
-            vals[e] = validate(str(paths[e]), teacher, w, act_profile=args.act_profile, sets=args.val_sets)
+            vals[e] = validate(str(paths[e]), teacher, w, act_profile=args.val_act_profile, sets=args.val_sets,
+                               models=tuple(args.models.split(",")),
+                               grip=tuple(float(x) for x in args.grip.split(",")))
             print(f"  epoch {e}: val {vals[e]['all']}", flush=True)
         chosen = min(vals, key=lambda e: (vals[e]["all"]["dnf"], vals[e]["all"]["score"]))
         if chosen != ep:                      # the chosen checkpoint becomes <name>.onnx
@@ -121,10 +137,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="rate: the student outputs a steering rate (policy/features.py, experimental)")
     ap.add_argument("--steer-rate", type=float, default=0.0,
                     help="steering slew limit of the student (normalized steer per s; train = deploy)")
+    ap.add_argument("--steer-profile", default="", help="take --steer-rate from this vehicle profile "
+                    "(policy.driver.profile_steer_rate; contract v2 act_steer_rate)")
     ap.add_argument("--act-profile", default="", help="vehicle profile: actuator DR in the plant while collecting "
-                    "and validating (collect.py --act-profile)")
+                    "(collect.py --act-profile) and validating (all sets; with --layouts: only the extra *_act sets)")
+    ap.add_argument("--act-frac", type=float, default=1.0, help="share of the collected episodes with the actuator "
+                    "DR (by episode seed)")
     ap.add_argument("--grip", default="0.92,1.08", help="front tyre friction factor range of the collection")
-    ap.add_argument("--layouts", default="", help="a layout distribution instead of --event, e.g. skid=40,endu=40 "
+    ap.add_argument("--layouts", default="", help="a layout distribution (with --event: added to it), e.g. skid=40,endu=40 "
                     "(policy/layouts.py; validation on train and held-out layouts). --teacher trim|mpc picks the "
                     "per-event-kind teacher set")
     ap.add_argument("--no-val", dest="val", action="store_false", help="skip the validation set")
@@ -133,6 +153,9 @@ def main(argv: list[str] | None = None) -> int:
                     "dagger.json (their datasets and models must exist)")
     args = ap.parse_args(argv)
     args.frames0 = None
+    if args.steer_profile and not args.steer_rate:
+        from policy.driver import profile_steer_rate
+        args.steer_rate = profile_steer_rate(args.steer_profile)
     from lowprio import below_normal
     below_normal()
     cfg = TrainConfig(hidden=tuple(int(h) for h in args.hidden.split(",")), epochs=args.epochs,
@@ -145,6 +168,20 @@ def main(argv: list[str] | None = None) -> int:
     args.teacher = resolve_teacher(args.teacher)
     args.events = tuple(parse_layouts(args.layouts) if args.layouts else (args.event or [DEFAULT_EVENT]))
     args.val_sets = val_sets(args.layouts) if args.layouts else VAL_SETS
+    args.val_act_profile = args.act_profile
+    if args.layouts:
+        # fixed events (--event) join the layout distribution and get validation sets of their own; with an
+        # actuator profile, the held-out layouts are validated once more with it (*_heldout_act; the other sets
+        # without: the actuator's cost is <fam>_heldout_act_gap)
+        fixed = list(args.event)
+        if fixed:
+            args.events = tuple(with_fixed(args.events, fixed))
+            args.val_sets = tuple(args.val_sets) + fixed_val_sets(fixed)
+        if args.act_profile:
+            args.val_sets = tuple(args.val_sets) + tuple(
+                (s[0] + "_act", s[1], s[2] + 20, 8, args.act_profile) for s in val_sets(args.layouts)
+                if s[0].endswith("_heldout"))
+            args.val_act_profile = ""
     log = {"run": args.run, "teacher": args.teacher, "args": {k: v for k, v in vars(args).items() if k != "events"},
            "iters": []}
     if args.start_iter > 0 and log_path.exists():
@@ -169,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
                                  events=args.events, grip=tuple(float(x) for x in args.grip.split(",")))
             col = collect(dname, specs, teacher=args.teacher, student=student_spec(prev, args.teacher, args.est),
                           est=args.est, beta=beta, hold=args.hold, sync=args.sync, twin=args.twin, workers=w,
-                          overwrite=True, verbose=False, act_profile=args.act_profile)
+                          overwrite=True, verbose=False, act_profile=args.act_profile, act_frac=args.act_frac)
             print(f"  {dname}: {col['summary']}", flush=True)
             data.append(dname)
             entry.update({"dataset": dname, "beta": beta, "collect": col["summary"],

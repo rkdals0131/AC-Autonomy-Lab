@@ -143,7 +143,7 @@ class ContractTests(unittest.TestCase):
         m = C.onnx_metadata(C.obs_source("st"), np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE))
         self.assertEqual(C.metadata_problems(m), [])
         self.assertEqual(C.estimator_spec_of(m), "st")
-        for k, v in (("contract_version", "2"), ("obs_size", "75"), ("preview_m", "0,5,10"), ("dt", "0.01"),
+        for k, v in (("contract_version", "3"), ("obs_size", "75"), ("preview_m", "0,5,10"), ("dt", "0.01"),
                      ("obs_layout", "deadbeef0000"), ("obs_source", "gt"), ("contract", "x")):
             with self.assertRaises(C.ContractError):
                 C.check_metadata({**m, k: v})
@@ -151,6 +151,28 @@ class ContractTests(unittest.TestCase):
             C.check_metadata({k: v for k, v in m.items() if k != "obs_mean"})
         with self.assertRaises(ValueError):
             C.obs_source("st+bogus")
+
+    def test_v2_slew_metadata(self):
+        z, o = np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE)
+        v2 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.2)
+        v1 = C.onnx_metadata(C.obs_source("st"), z, o, version=1)
+        self.assertEqual((C.version_of(v2), C.act_steer_rate_of(v2)), (2, 1.2))
+        self.assertEqual((C.version_of(v1), C.act_steer_rate_of(v1)), (1, 0.0))
+        self.assertNotIn(C.ACT_STEER_RATE_KEY, v1)
+        self.assertEqual(C.metadata_problems(v1), [])                 # v1 models stay loadable
+        self.assertEqual(C.metadata_problems(v2, expect_version=2, expect_steer_rate=1.2), [])
+        self.assertEqual(C.metadata_problems(v1, expect_steer_rate=math.inf), [])   # a car without a limit
+        for meta, kw in ((v1, {"expect_version": 2}), (v2, {"expect_version": 1}), (v1, {"expect_steer_rate": 1.2}),
+                         (v2, {"expect_steer_rate": 2.0}), (v2, {"expect_steer_rate": 0.0}),
+                         ({k: v for k, v in v2.items() if k != C.ACT_STEER_RATE_KEY}, {}),
+                         ({**v2, C.ACT_STEER_RATE_KEY: "-1"}, {})):
+            with self.assertRaises(C.ContractError):
+                C.check_metadata(meta, **kw)
+        with self.assertRaises(ValueError):
+            C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.0, version=1)
+        self.assertAlmostEqual(C.slew_steer(0.9, 0.0, 1.2), 1.2 * C.DT)
+        self.assertAlmostEqual(C.slew_steer(-0.9, 0.1, 6.0), 0.0)
+        self.assertEqual(C.slew_steer(0.9, 0.0, 0.0), 0.9)
 
 
 @unittest.skipUnless(HAVE_ORT, "torch / onnxruntime missing")
@@ -195,6 +217,77 @@ class OnnxTests(unittest.TestCase):
         onnx.save(m, str(bare))
         with self.assertRaises(C.ContractError):
             PolicyDriver(bare, oval_track(), VehicleInfo())
+
+    def test_v2_slew_and_v1_compat(self):
+        trk = oval_track()
+        p2 = X.export(self.net, Path(self.tmp.name) / "v2.onnx", self.mean, self.std, C.obs_source("none"),
+                      act_steer_rate=1.2)
+        m1 = C.onnx_metadata(C.obs_source("none"), self.mean, self.std, version=1)
+        import onnx
+        m = onnx.load(str(self.path))
+        del m.metadata_props[:]
+        for k, v in m1.items():
+            e = m.metadata_props.add()
+            e.key, e.value = k, v
+        p1 = Path(self.tmp.name) / "v1.onnx"
+        onnx.save(m, str(p1))
+        d1 = PolicyDriver(p1, trk, VehicleInfo())
+        self.assertEqual((d1.contract_version, d1.steer_rate), (1, 0.0))
+        with self.assertRaises(C.ContractError):
+            PolicyDriver(p1, trk, VehicleInfo(), expect_version=2)
+        with self.assertRaises(C.ContractError):
+            PolicyDriver(p1, trk, VehicleInfo(), expect_steer_rate=1.2)
+        with self.assertRaises(C.ContractError):
+            PolicyDriver(p2, trk, VehicleInfo(), expect_steer_rate=2.0)
+        d2 = PolicyDriver(p2, trk, VehicleInfo(), expect_version=2, expect_steer_rate=1.2)
+        self.assertEqual((d2.contract_version, d2.steer_rate), (2, 1.2))
+        x0, y0 = trk.point_at(0.0)
+        prev = 0.0
+        for k in range(60):
+            seen = Obs(t=k * C.DT, x=x0, y=y0 + 0.5 * math.sin(k / 5.0), yaw=0.3 * math.cos(k / 7.0), vx=8.0)
+            cmd, a, _ = d2.propose(seen)
+            self.assertLessEqual(abs(cmd.steer - prev), 1.2 * C.DT + 1e-6)
+            d2.executed(cmd)
+            prev = cmd.steer
+            self.assertAlmostEqual(d2.hist.actions[0][0], cmd.steer, places=6)
+        # shadow use (drive.py): the executed command replaces the policy's own in the history
+        self.assertTrue(d2.external_commit)
+        d2.act(Obs(t=2.0, x=x0, y=y0, yaw=0.0, vx=8.0))
+        d2.commit_executed(Command(steer=-0.4, throttle=0.0, brake=0.3))
+        np.testing.assert_allclose(d2.hist.actions[0], (-0.4, -0.3), atol=1e-6)
+
+    def test_gated_driver(self):
+        """policy.gate: the reference takes over on a failed check, holds >= hold frames, returns after ret passes;
+        the executed command goes into the policy's action history."""
+        from dynenv import default_params as dyn_defaults
+        from policy.gate import GateConfig, GatedDriver
+        trk = oval_track()
+        env = DynEnv()
+        pol = PolicyDriver(self.path, trk, env.vehicle)
+        ref = PathDriver(trk, env.vehicle, default_params())
+        g = GatedDriver(pol, ref, dyn_defaults(), GateConfig(hold=5, ret=3))
+        x0, y0 = trk.point_at(0.0)
+        o = env.reset(x0, y0, float(trk.seg_heading[0]))
+        g.reset()
+        verdict = iter([True] * 3 + [False] + [True] * 20)
+        g.check = lambda seen, cp, cr: (next(verdict), "test", {})
+        used = []
+        for _ in range(24):
+            c = g.act(o)
+            used.append(g.log["gate_policy"])
+            self.assertAlmostEqual(pol.hist.actions[0][0], c.steer, places=6)
+            o = env.step(c)
+        self.assertEqual(used[:3], [1.0] * 3)
+        self.assertEqual(used[3:8], [0.0] * 5)             # trip + hold 5 (passes 1..4 still on the reference)
+        self.assertEqual(used[8], 1.0)
+        s = g.summary()["gate"]
+        self.assertEqual((s["frames"], s["trips"]), (24, 1))
+        g2 = GatedDriver(PolicyDriver(self.path, trk, env.vehicle), PathDriver(trk, env.vehicle, default_params()),
+                         dyn_defaults())
+        ok, reason, info = g2.check(o, Command(steer=0.0, throttle=0.2), Command(steer=0.9, throttle=0.2))
+        self.assertEqual((ok, reason), (False, "steer_dev"))
+        ok, reason, info = g2.check(o, Command(steer=0.0, throttle=0.2), Command(steer=0.0, throttle=0.2))
+        self.assertIn("margin_min_m", info)
 
     def test_inference_timing(self):
         trk = oval_track()

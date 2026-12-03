@@ -1,6 +1,9 @@
 """The driving policy's inputs and outputs in one place: contract `ac-drive-policy`, docs/09_policy_contract.md.
 Change that document first, then this file, and bump CONTRACT_VERSION on ANY change of the observation, the
 action, the timing or the ONNX interface (a model with another version is rejected, never adapted).
+Loadable versions: SUPPORTED_VERSIONS (v1: the same observation, no steering slew limit; v2: the policy-side
+steering slew limit act_steer_rate from the vehicle profile, docs/09 section 11). A deployment that states the
+version or the slew limit it runs (expect_version / expect_steer_rate) refuses a model that differs.
 
     hist = ObsHistory(event="skidpad")
     seen = est.update(obs)                          # ALWAYS the estimator output (train = deploy)
@@ -28,7 +31,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 CONTRACT = "ac-drive-policy"
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2
+SUPPORTED_VERSIONS = (1, 2)           # metadata / datasets of these versions load; exports write CONTRACT_VERSION
 DT = 1.0 / 60.0                       # one decision per sim frame
 
 # ---------------------------------------------------------------------------------------------- observation
@@ -59,6 +63,10 @@ FRAME_GAP_MAX = 12                    # a longer gap between frames (s > 0.2) re
 # ---------------------------------------------------------------------------------------------- action
 ACT_NAMES = ("steer", "long")         # steer + left; long > 0 throttle, < 0 brake; both in [-1, 1]
 ACT_SIZE = len(ACT_NAMES)
+# v2: the driver moves the steering at most act_steer_rate x DT (normalized steer per frame) from the steering it
+# EXECUTED last frame (the newest action-history entry; the history holds the limited command). 0: no limit.
+# The labels stay the teacher's absolute steering; long is not limited.
+ACT_STEER_RATE_KEY = "act_steer_rate"
 
 # ---------------------------------------------------------------------------------------------- ONNX
 ONNX_OBS = "obs"                      # float32 [N, OBS_SIZE], raw (normalization is inside the graph)
@@ -215,6 +223,15 @@ def build_obs(seen, path, corridor, hist: ObsHistory) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------------------------- action <-> Command
+def slew_steer(steer: float, prev_steer: float, rate: float, dt: float = DT) -> float:
+    """The steering after the v2 slew limit (rate in normalized steer / s; <= 0 or non-finite: no limit)."""
+    st = _clip(_fin(float(steer)), -1.0, 1.0)
+    if rate > 0.0 and math.isfinite(rate):
+        step = rate * dt
+        st = _clip(st, float(prev_steer) - step, float(prev_steer) + step)
+    return _clip(st, -1.0, 1.0)
+
+
 def command_to_action(cmd) -> np.ndarray:
     """[steer, long] of a Command: long = throttle - brake (clipped)."""
     st = _clip(_fin(float(cmd.steer)), -1.0, 1.0)
@@ -265,20 +282,32 @@ def obs_source(estimator_spec) -> str:
     return OBS_SOURCE_PREFIX + estimator_spec.strip()
 
 
-def onnx_metadata(source: str, mean, std, extra: dict | None = None) -> dict[str, str]:
-    """metadata_props of an exported model (all strings). source: obs_source(...)."""
+def onnx_metadata(source: str, mean, std, extra: dict | None = None, act_steer_rate: float = 0.0,
+                  version: int = CONTRACT_VERSION) -> dict[str, str]:
+    """metadata_props of an exported model (all strings). source: obs_source(...). act_steer_rate: the v2 steering
+    slew limit (normalized steer / s, 0: none; from the vehicle profile, actuator.steer_rate). version=1 writes a
+    v1 model (no slew limit; kept for tests and comparisons)."""
+    if version not in SUPPORTED_VERSIONS:
+        raise ValueError(f"contract version {version} not in {SUPPORTED_VERSIONS}")
     mean = np.asarray(mean, dtype=np.float64).reshape(-1)
     std = np.asarray(std, dtype=np.float64).reshape(-1)
     if mean.shape != (OBS_SIZE,) or std.shape != (OBS_SIZE,):
         raise ValueError(f"mean/std must have {OBS_SIZE} values")
     if not source.startswith(OBS_SOURCE_PREFIX):
         raise ValueError(f"obs_source must start with '{OBS_SOURCE_PREFIX}' (the observation is the estimator's)")
-    m = {"contract": CONTRACT, "contract_version": str(CONTRACT_VERSION), "obs_size": str(OBS_SIZE),
+    m = {"contract": CONTRACT, "contract_version": str(version), "obs_size": str(OBS_SIZE),
          "act_size": str(ACT_SIZE), "act_names": ",".join(ACT_NAMES), "dt": f"{DT:.9f}",
          "preview_m": ",".join(f"{d:g}" for d in PREVIEW_M), "events": ",".join(EVENTS),
          "obs_layout": obs_layout_hash(), "obs_source": source, "obs_norm": "in_graph",
          "obs_mean": json.dumps([float(f"{v:.7g}") for v in mean]),
          "obs_std": json.dumps([float(f"{v:.7g}") for v in std])}
+    if version >= 2:
+        r = float(act_steer_rate)
+        if not (math.isfinite(r) and r >= 0.0):
+            raise ValueError(f"act_steer_rate must be finite and >= 0 (0: no limit), got {act_steer_rate}")
+        m[ACT_STEER_RATE_KEY] = f"{r:.6g}"
+    elif act_steer_rate:
+        raise ValueError("a v1 model has no steering slew limit")
     for k, v in (extra or {}).items():
         if k in m:
             raise ValueError(f"extra metadata key '{k}' is a contract key")
@@ -286,16 +315,57 @@ def onnx_metadata(source: str, mean, std, extra: dict | None = None) -> dict[str
     return m
 
 
-def metadata_problems(meta: dict) -> list[str]:
-    """Why a model's metadata does not match this contract (empty: it matches)."""
+def version_of(meta: dict) -> int:
+    """The model's contract version (0 when missing or not a number)."""
+    try:
+        return int(meta.get("contract_version", "0"))
+    except (TypeError, ValueError):
+        return 0
+
+
+def act_steer_rate_of(meta: dict) -> float:
+    """The model's steering slew limit (normalized steer / s); 0 for none and for v1 models."""
+    if version_of(meta) < 2:
+        return 0.0
+    return float(meta[ACT_STEER_RATE_KEY])
+
+
+def metadata_problems(meta: dict, expect_version: int | None = None,
+                      expect_steer_rate: float | None = None) -> list[str]:
+    """Why a model's metadata does not match this contract (empty: it matches). expect_version: the version the
+    deployment runs (another one is refused); expect_steer_rate: the deploying car's slew limit (normalized steer
+    / s from its vehicle profile; 0 or inf: none): a model with another limit is refused, a v1 model too when the
+    car has one."""
     p = []
     missing = [k for k in REQUIRED_META if k not in meta]
     if missing:
         p.append(f"missing keys {missing}")
     if meta.get("contract", CONTRACT) != CONTRACT:
         p.append(f"contract '{meta.get('contract')}' != '{CONTRACT}'")
-    if meta.get("contract_version", str(CONTRACT_VERSION)) != str(CONTRACT_VERSION):
-        p.append(f"contract_version {meta.get('contract_version')} != {CONTRACT_VERSION}")
+    ver = version_of(meta)
+    if "contract_version" in meta and ver not in SUPPORTED_VERSIONS:
+        p.append(f"contract_version {meta.get('contract_version')} not in {SUPPORTED_VERSIONS}")
+    if expect_version is not None and "contract_version" in meta and ver != int(expect_version):
+        p.append(f"contract_version {meta.get('contract_version')} != expected {int(expect_version)}")
+    rate = None
+    if ver >= 2:
+        if ACT_STEER_RATE_KEY not in meta:
+            p.append(f"v{ver} model without {ACT_STEER_RATE_KEY}")
+        else:
+            try:
+                rate = float(meta[ACT_STEER_RATE_KEY])
+                if not (math.isfinite(rate) and rate >= 0.0):
+                    p.append(f"{ACT_STEER_RATE_KEY} {meta[ACT_STEER_RATE_KEY]} is not finite >= 0")
+                    rate = None
+            except ValueError:
+                p.append(f"{ACT_STEER_RATE_KEY} '{meta[ACT_STEER_RATE_KEY]}' is not a number")
+    elif ver == 1:
+        rate = 0.0
+    if expect_steer_rate is not None and rate is not None:
+        want = float(expect_steer_rate)
+        want = 0.0 if not math.isfinite(want) or want <= 0.0 else want
+        if abs(rate - want) > 1e-3 * max(1.0, want):
+            p.append(f"steering slew limit {rate:g} /s (v{ver}) != the car's {want:g} /s")
     for k, want in (("obs_size", OBS_SIZE), ("act_size", ACT_SIZE)):
         if k in meta and meta[k] != str(want):
             p.append(f"{k} {meta[k]} != {want}")
@@ -331,9 +401,10 @@ def metadata_problems(meta: dict) -> list[str]:
     return p
 
 
-def check_metadata(meta: dict, what: str = "model") -> dict:
+def check_metadata(meta: dict, what: str = "model", expect_version: int | None = None,
+                   expect_steer_rate: float | None = None) -> dict:
     """meta itself when it matches, else ContractError (reject on mismatch: never adapt a model)."""
-    p = metadata_problems(meta)
+    p = metadata_problems(meta, expect_version, expect_steer_rate)
     if p:
         raise ContractError(p, what)
     return meta

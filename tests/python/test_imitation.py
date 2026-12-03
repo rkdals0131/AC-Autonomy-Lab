@@ -330,6 +330,25 @@ class TestStabilizers(unittest.TestCase):
             np.testing.assert_allclose(drv.shape_action([0.21, 0.3]), [0.21, 0.3])
 
 
+    def test_v2_export_slew_limit(self):
+        """abs + steer_rate exports a contract v2 model (act_steer_rate) that PolicyDriver runs; profile rate."""
+        with tempfile.TemporaryDirectory() as d:
+            root = synthetic_dataset(Path(d) / "a", episodes=4, frames=40)
+            ds = T.load_many([str(root)])
+            cfg = T.TrainConfig(hidden=(8,), epochs=1, device="cpu", threads=1, steer_rate=1.9)
+            net, mean, std, rep = T.train(ds, cfg, verbose=False)
+            path, par = T.export_policy(net, mean, std, "v2", ds, rep, out_dir=Path(d) / "m", verbose=False)
+            self.assertTrue(par["ok"])
+            meta = C.read_onnx_metadata(path)
+            self.assertEqual((meta["contract"], meta["contract_version"], meta[C.ACT_STEER_RATE_KEY]),
+                             (C.CONTRACT, "2", "1.9"))
+            self.assertIn("policy.driver:make", K.student_spec(str(path), "name=t,driver=trim"))
+        prof = REPO / "docs" / "profiles" / "fs_eps_example.json"
+        if prof.exists():
+            from policy.driver import profile_steer_rate
+            self.assertAlmostEqual(profile_steer_rate(prof), 1.9)
+
+
 class TestActuatorDR(unittest.TestCase):
     PROFILE = REPO / "docs" / "profiles" / "fs_eps_example.json"
 
@@ -347,6 +366,27 @@ class TestActuatorDR(unittest.TestCase):
             D.index_dataset(Path(d) / "a")
             hdr = json.loads(str(np.load(next((Path(d) / "a").glob("shard_*.npz")))["meta"]))
             self.assertIn("steer.rate_max", hdr["act_draw"])
+
+
+    def test_actuator_subset_and_validation_sets(self):
+        share = np.mean([K.act_pick(K.SEED0 + i, 0.3) for i in range(2000)])
+        self.assertTrue(0.25 < share < 0.35, share)
+        self.assertTrue(K.act_pick(5, 1.0))
+        self.assertFalse(K.act_pick(5, 0.0))
+        from policy import evaluate as E
+        from policy.dagger import fixed_val_sets
+        sets = (("a", "x", 1, 2), ("b", "y", 2, 1, str(self.PROFILE)), ("c", "z", 3, 2, "-"))
+        aps = E.set_act_profiles(sets, "")
+        self.assertEqual([bool(a) for a in aps], [False, False, True, False, False])
+        self.assertEqual([bool(a) for a in E.set_act_profiles(sets, str(self.PROFILE))],
+                         [True, True, True, False, False])
+        fx = fixed_val_sets([K.DEFAULT_EVENT, "circuit:acl_proving_ground-all"])
+        self.assertEqual(fx[0], E.VAL_SETS[0])
+        self.assertEqual(fx[1][1:], ("circuit:acl_proving_ground-all", 931, 8))
+        sp = E.val_specs(fx, models=("v3", "v3c"), grip=(1.0, 1.1))
+        self.assertEqual(len(sp), 24)
+        self.assertEqual({s.model for s in sp}, {"v3", "v3c"})
+        self.assertTrue(all(1.0 <= s.front <= 1.1 for s in sp))
 
 
 class TestLayouts(unittest.TestCase):
@@ -368,6 +408,9 @@ class TestLayouts(unittest.TestCase):
         with self.assertRaises(KeyError):
             LY.teacher_for({"skidpad": "x"}, "circuit:gen-endu-1")
         self.assertEqual(set(K.student_spec("m.onnx", t)), {"skidpad", "circuit"})
+        mixed = LY.with_fixed(LY.parse_layouts("skid=40,endu=40"), ["a", "b"])
+        self.assertEqual((len(mixed), mixed.count("a"), mixed.count("b")), (90, 5, 5))
+        self.assertEqual(LY.with_fixed(["x"], []), ["x"])
 
     @unittest.skipUnless((REPO / "tools" / "trackgen" / "layouts.py").exists(), "tools/trackgen missing")
     def test_generated_courses(self):

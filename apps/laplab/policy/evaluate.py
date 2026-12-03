@@ -45,14 +45,26 @@ NOISE_CONDS = ("loc mid", "loc high", "latency 3f")
 VAL_SETS = (("acl", DEFAULT_EVENT, 900, 16), ("fsk", "skidpad:FSK-2026-Skidpad:ksae", 901, 8))
 
 
-def val_specs(sets=VAL_SETS):
-    """Episodes of validation sets (name, event spec or tuple of them, seed stream, n)."""
+def val_specs(sets=VAL_SETS, models=("v0", "v1"), grip=(0.92, 1.08)):
+    """Episodes of validation sets (name, event spec or tuple of them, seed stream, n[, act_profile])."""
     from policy.collect import sample_specs
     out, ep0 = [], 0
-    for _, event, seed, n in sets:
+    for st in sets:
+        _, event, seed, n = st[:4]
         out += sample_specs(n, seed=seed, events=tuple(event) if isinstance(event, (tuple, list)) else (event,),
-                            ep0=ep0)
+                            ep0=ep0, models=tuple(models), grip=tuple(grip))
         ep0 += n
+    return out
+
+
+def set_act_profiles(sets, act_profile: str = "") -> list[str]:
+    """The actuator profile of every validation episode: the set's own 5th field, else act_profile ('' = none;
+    a set may say '-' for none)."""
+    out = []
+    for st in sets:
+        own = st[4] if len(st) > 4 else None
+        prof = act_profile if own is None else ("" if own == "-" else own)
+        out += [resolve(prof) if prof else ""] * int(st[3])
     return out
 
 
@@ -66,7 +78,8 @@ def _run_jobs(jobs, workers):
 
 
 def validate(onnx: str, teacher: str = DEFAULT_TEACHER, workers: int = 4, est: str | None = None,
-             refresh_teacher: bool = False, act_profile: str = "", sets=VAL_SETS) -> dict:
+             refresh_teacher: bool = False, act_profile: str = "", sets=VAL_SETS, models=("v0", "v1"),
+             grip=(0.92, 1.08)) -> dict:
     """Student-alone runs on the validation episodes; returns {"score", "dnf", "cones", "gap", per track, rows}."""
     from dataclasses import asdict
     from policy import contract as C
@@ -74,21 +87,21 @@ def validate(onnx: str, teacher: str = DEFAULT_TEACHER, workers: int = 4, est: s
     from policy.layouts import resolve_teacher
     teacher = abs_spec(resolve_teacher(teacher))
     stud = student_spec(onnx, teacher, est=spec_est)
-    specs = val_specs(sets)
+    specs = val_specs(sets, models, grip)
     t0 = time.time()
-    ap_ = resolve(act_profile) if act_profile else ""
-    key = hashlib.sha1(json.dumps([teacher, [asdict(s) for s in specs], "smooth"] + ([ap_] if ap_ else []))
-                       .encode()).hexdigest()[:12]
+    aps = set_act_profiles(sets, act_profile)
+    key = hashlib.sha1(json.dumps([teacher, [asdict(s) for s in specs], "smooth"] + (
+        [aps[0]] if len(set(aps)) == 1 and aps[0] else [aps] if any(aps) else [])).encode()).hexdigest()[:12]
     cpath = CACHE / f"val_teacher_{key}.json"
     if cpath.exists() and not refresh_teacher:
         trows = json.loads(cpath.read_text(encoding="utf-8"))
     else:
         trows = _run_jobs([{"spec": asdict(s), "teacher": teacher, "beta": 1.0, "root": None, "est": spec_est,
-                            "act_profile": ap_} for s in specs], workers)
+                            "act_profile": a} for s, a in zip(specs, aps)], workers)
         CACHE.mkdir(parents=True, exist_ok=True)
         cpath.write_text(json.dumps(trows, indent=1), encoding="utf-8")
     srows = _run_jobs([{"spec": asdict(s), "teacher": teacher, "student": stud, "student_only": True, "root": None,
-                        "est": spec_est, "act_profile": ap_} for s in specs], workers)
+                        "est": spec_est, "act_profile": a} for s, a in zip(specs, aps)], workers)
     tmap = {r["ep"]: r for r in trows}
 
     def summ(rows):
@@ -112,11 +125,15 @@ def validate(onnx: str, teacher: str = DEFAULT_TEACHER, workers: int = 4, est: s
            "wall_s": round(time.time() - t0, 1),
            "rows": [{k: r.get(k) for k in ("ep", "tag", "status", "cost", "cones", "smooth")} for r in srows]}
     ep0 = 0
-    for name, _, _, n in sets:
+    for st in sets:
+        name, n = st[0], st[3]
         out[name] = summ([r for r in srows if ep0 <= r["ep"] < ep0 + n])
         ep0 += n
     out["sets"] = [x[0] for x in sets]
     hs = [x[0] for x in sets if x[0].endswith("_heldout")]
+    for h in [x[0] for x in sets if x[0].endswith("_heldout_act")]:   # actuator penalty on held-out layouts
+        if out.get(h) and out.get(h[:-4]):
+            out[h + "_gap"] = round(out[h]["gap"] - out[h[:-4]]["gap"], 4)
     for h in hs:                    # generalization gap per family: held-out gap - train gap
         tr = h[:-len("_heldout")] + "_train"
         if out.get(h) and out.get(tr):

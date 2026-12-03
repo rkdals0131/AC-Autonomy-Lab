@@ -61,9 +61,11 @@ def _cpu(net: nn.Module) -> nn.Module:
     return net if on_cpu else copy.deepcopy(net).cpu()
 
 
-def export(net: nn.Module, path, mean, std, obs_source: str, extra: dict | None = None) -> Path:
-    """Writes the ONNX file with the contract metadata; returns its path."""
-    meta = C.onnx_metadata(obs_source, mean, std, extra)
+def export(net: nn.Module, path, mean, std, obs_source: str, extra: dict | None = None,
+           act_steer_rate: float = 0.0) -> Path:
+    """Writes the ONNX file with the contract metadata (v2: act_steer_rate, the steering slew limit the driver
+    applies, normalized steer / s, 0: none); returns its path."""
+    meta = C.onnx_metadata(obs_source, mean, std, extra, act_steer_rate=act_steer_rate)
     wrapper = Normalized(_cpu(net), mean, std).eval()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

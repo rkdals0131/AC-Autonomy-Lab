@@ -1,10 +1,11 @@
-# 주행 정책 계약 `ac-drive-policy` v1 (`apps/laplab/policy/`)
+# 주행 정책 계약 `ac-drive-policy` v2 (`apps/laplab/policy/`)
 
 2026-12-03에 정한 규격입니다. 학습 쪽(데이터 수집, BC·DAgger, 내보내기)과 쓰는 쪽(벤치, 섀도, 게임 주행)이 따로 일할 수 있도록 먼저 고정합니다. 자매 프로젝트 ETS2의 계약 C2(`docs/38_policy_contract.md`, `apps/learn/contract.py`)에서 문서를 먼저 쓰는 방식, 한 곳에서 정의하는 `contract.py`, 버전 올림과 불일치 거절, 섀도 기록과 일치 수를 가져왔습니다. 따로 쓰는 `.venv`, 이산·마스크 행동, ONNX를 저장소에 넣는 것은 가져오지 않았습니다.
 
 - 규격을 바꾸려면 **이 문서를 먼저 고치고**, `apps/laplab/policy/contract.py`를 고치고, `CONTRACT_VERSION`을 올립니다.
 - 관측, 행동, 시간 간격, ONNX 이름·모양, 정규화 방식 중 **무엇이든** 바뀌면 버전을 올립니다. 숫자 하나(예: 미리보기 거리 하나)도 마찬가지입니다.
 - 버전이 다른 모델과 데이터셋은 **거절합니다.** 변환하거나 맞춰 쓰지 않습니다.
+- **v2 (2026-12-03, 11절).** 관측은 v1과 같고, 행동에 정책 쪽 조향 변화율 제한(`act_steer_rate`)이 붙었습니다. 읽을 수 있는 버전은 `SUPPORTED_VERSIONS` = (1, 2)입니다. v1 모델은 제한 없이 그대로 돌고, v1 데이터셋은 v2 학습에 그대로 씁니다. 배포 쪽이 버전이나 차의 제한값을 밝히면(4절, 7절) 다른 모델은 `obs_source`처럼 거절합니다.
 
 ## 1. 정책이 하는 일
 
@@ -81,6 +82,9 @@ est.commit(executed)
 - 둘 다 [−1, 1]로 자릅니다. 유한하지 않은 출력이 나오면 `[0, −1]`(직진 제동)입니다.
 - 명령 → 행동(라벨, 기록): `long` = throttle − brake를 자른 값.
 - 기어: 기어가 0 이하이고 스로틀 > 0.05면 1단. 자동 변속 차량은 rpm으로 올리고 내립니다(`PathDriver`와 같은 규칙).
+- **v2 조향 변화율 제한.** 주행기는 네트워크의 절대 조향을 직전 프레임에 **실행된** 조향(행동 기록 맨 앞)에서 `act_steer_rate` × `DT` 안으로 자릅니다(`contract.slew_steer`). 행동 기록과 추정기 commit에는 제한된(실행된) 명령이 들어갑니다. `long`은 제한하지 않습니다. 0이면 제한이 없습니다.
+  - 값은 차량 프로필(`laplab-vehicle-profile/1`)에서 옵니다. `policy.driver.profile_steer_rate(profile)`은 액추에이터가 낼 수 있는 가장 빠른 조향 속도(속도 0–40 m/s, 횡가속 0에서 `actuator.steer_rate`의 최댓값, 유효숫자 3자리)입니다. 정책은 액추에이터가 못 내는 속도를 요구하지 않고, 하중에 따른 감소는 플랜트 몫입니다. 예시 프로필 `docs/profiles/fs_eps_example.json`에서 1.9 /s입니다. 학습(`dagger.py`/`train.py --steer-profile`)과 배포가 같은 함수를 씁니다.
+  - 라벨은 교사의 절대 조향(제한 전)입니다. 같은 제한이 DAgger 수집의 학생 실행, 검증, 배포에 들어갑니다(train = deploy).
 
 ## 5. 모델 파일 (ONNX)
 
@@ -95,7 +99,7 @@ est.commit(executed)
 | 키 | 값 |
 |---|---|
 | `contract` | `ac-drive-policy` |
-| `contract_version` | `1` |
+| `contract_version` | `2` (v1 모델은 `1`) |
 | `obs_size`, `act_size` | `74`, `2` |
 | `act_names` | `steer,long` |
 | `dt` | `0.016666667` |
@@ -105,10 +109,12 @@ est.commit(executed)
 | `obs_source` | `estimator:<spec>` |
 | `obs_norm` | `in_graph` |
 | `obs_mean`, `obs_std` | JSON 목록 74개 |
+| `act_steer_rate` | v2만, 필수: 조향 변화율 제한 (정규화 조향/s, `0` = 제한 없음) |
 
 - 그 밖의 키(학습 실행 이름, 교사, 데이터셋)는 자유롭게 더할 수 있습니다. 계약 키와 이름이 겹치면 안 됩니다.
 - **거절 규칙.** `PolicyDriver`는 읽을 때 위 키를 모두 확인합니다. 키가 없거나 하나라도 다르면(`dt`는 1e-6, 미리보기 거리는 1e-9 안) `ContractError`로 거절하고 이유를 모두 적습니다. 입력·출력 이름과 모양도 확인합니다.
 - `obs_source`는 거절 사유가 아닙니다(추정기 비교는 실험일 수 있음). 대신 벤치에서 `LAPLAB_POLICY_EST`를 주면 같아야 합니다(7절).
+- 버전과 제한값도 같은 방식입니다. `PolicyDriver(..., expect_version=, expect_steer_rate=, profile=)`(벤치: `LAPLAB_POLICY_CONTRACT`, `LAPLAB_POLICY_STEER_RATE`, `LAPLAB_POLICY_PROFILE`)를 주면, 버전이 다르거나 모델의 `act_steer_rate`가 차의 제한과 다를 때 거절합니다. 제한이 있는 차에서는 v1 모델(제한 0)도 거절합니다.
 - 모델 파일은 `bridge/recordings/models/policy/`(git 제외)에 둡니다. 저장소에 넣지 않습니다.
 
 ## 6. 데이터셋
@@ -133,7 +139,7 @@ bridge/recordings/datasets/<name>/
 
 - `dataset.json`: `format` = `laplab-dataset/1`, `contract`, `contract_version`, `obs_size`, `act_size`, `obs_layout`, `obs_source`, `teacher`(교사 spec, 예: `trim:<params.json>` 또는 `mpc.driver:make`), `conds`, `frames`, `episodes`, `shards`(파일, 프레임, 에피소드 수), `created`.
 - 에피소드는 shard 하나 안에 있습니다(에피소드가 끝날 때만 shard를 씁니다). 작업 프로세스마다 다른 prefix로 자기 shard를 쓰고, 모두 끝나면 부모가 `index_dataset()`으로 `dataset.json`을 만듭니다. shard끼리 계약·버전·배치·`obs_source`가 다르면 색인을 거절합니다.
-- `load_dataset()`은 `format`, 계약, 버전, 크기, 배치가 다르면 거절합니다.
+- `load_dataset()`은 `format`, 계약, 크기, 배치가 다르거나 버전이 `SUPPORTED_VERSIONS` 밖이면 거절합니다. v1과 v2 데이터셋은 관측과 라벨이 같아 함께 씁니다.
 - **기록기.** `DatasetRecorder`는 `run_episode(..., recorder=)`의 `on_frame(t, obs_true, obs_seen, cmd, shadows, driver_log)`를 구현합니다. **자기 추정기**(데이터셋의 `obs_source`와 같은 spec, 공칭 모델)를 `obs_seen`으로 돌리고 실행된 명령을 commit하므로, 주행기가 안에서 무엇을 하든 관측은 배포 때의 추정기 출력과 같습니다(테스트로 확인). `teacher="exec"`이면 실행된 명령이 라벨이고, 섀도 이름을 주면 그 섀도 주행기의 명령이 라벨입니다(DAgger). `driver_log["stop_mode"]`가 참인 프레임은 기본으로 기록하지 않습니다.
 
 ## 7. 벤치와 Python에서 쓰기
@@ -141,6 +147,8 @@ bridge/recordings/datasets/<name>/
 ```powershell
 $env:LAPLAB_POLICY_ONNX = "bridge/recordings/models/policy/<name>.onnx"
 $env:LAPLAB_POLICY_EST = "st"            # 선택: 모델의 obs_source와 다르면 거절
+$env:LAPLAB_POLICY_CONTRACT = "2"        # 선택: 모델 버전이 다르면 거절
+$env:LAPLAB_POLICY_PROFILE = "docs/profiles/fs_eps_example.json"   # 선택: 차의 조향 제한과 다르면 거절
 pixi run python apps/laplab/bench.py --suite smoke --cand "name=pol,driver=policy.driver:make,est=st,events=skidpad" ...
 ```
 
@@ -197,9 +205,9 @@ pixi run python apps/laplab/bench.py --suite smoke --cand "name=pol,driver=polic
   - 정책 출력의 속도 목표나 시간 계획은 없습니다. 속도는 정책이 직접 정합니다.
   - 슬립각, 바퀴 신호는 관측에 없습니다(게임의 `privileged: false` 조건과 맞추려고). 필요하면 추정기의 슬립각을 칸으로 더하고 버전을 올립니다.
   - Skidpad의 바퀴 수·구간(어느 원의 몇 번째 바퀴)은 관측에 없고 경로 미리보기로만 압니다.
-  - 섀도 래퍼와 게이트는 이 문서의 규칙만 있고 코드는 G2 전에 만듭니다.
+  - 섀도와 게이트 코드(2026-12-03 밤): 섀도는 `drive.py --shadow`가 그대로 맡습니다. `PolicyDriver.commit_executed`가 행동 기록 맨 앞을 실행된 명령으로 바꿉니다(`external_commit`). 게이트는 `policy/gate.py`의 `GatedDriver`이고, 후보로는 `driver=policy.gate:make,est=st,model=<onnx>,params=<참조 params>`처럼 씁니다. 참조는 trim이고, `LAPLAB_GATE_REF=mpc`이면 MPC입니다. 예측 모델은 `LAPLAB_GATE_MODEL`(기본 v3c)이고, 결과 `driver.gate`에 정책 비율·트립·사유가 남습니다. 8절과 다른 점은 두 가지입니다. 슬립 한계는 앞·뒤 모두 그 모델의 `alpha_pk` + 1°이고, 예측 상태는 3프레임마다 확인합니다.
 
-## 11. v2 제안 (초안, 2026-12-03; 버전은 아직 v1)
+## 11. v2 근거 (2026-12-03 제안, 같은 날 채택)
 
 근거는 [11_imitation.md](11_imitation.md) 8절입니다. 실험용 모델은 `ac-drive-policy-x`(`policy/features.py`)로 돌렸고 v1 모델과 `PolicyDriver`는 바뀌지 않았습니다.
 
@@ -214,4 +222,4 @@ pixi run python apps/laplab/bench.py --suite smoke --cand "name=pol,driver=polic
 
 **데이터 쪽 규칙 (계약 밖, 함께 바꿀 것).** 액추에이터 동역학은 플랜트(DynEnv 모델의 `actuator` 블록)에서 프로필 `dr` 범위로 에피소드마다 무작위화합니다(`collect.py --act-profile`). 교사는 그 액추에이터를 알아야 합니다(NMPC + `actuator.mpc_limits`); 예시 프로필에서 trim set C는 24회 중 19회 DNF였습니다.
 
-**버전.** 도입할 때 `CONTRACT_VERSION` 2: 메타데이터 `act_steer_rate`가 필수, 관측 배치는 v1과 같음. v1 모델은 제한 없이 계속 돌고, v2 주행기는 v1 모델을 `act_steer_rate` = 0(제한 없음)으로 받을지 거절할지를 정해야 합니다(제안: 차량 프로필에 제한이 있으면 거절).
+**버전.** coordinator가 채택했습니다(2026-12-03). `CONTRACT_VERSION` = 2: 메타데이터 `act_steer_rate`가 필수이고 관측 배치는 v1과 같습니다. v1 모델은 제한 없이 계속 돕니다. 배포 쪽이 버전이나 제한값을 밝히면 다른 모델은 거절하고, 제한이 있는 차에서는 v1 모델도 거절합니다(4절, 5절).
