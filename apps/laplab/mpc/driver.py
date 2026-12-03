@@ -101,6 +101,11 @@ DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance"
             # mpc_grip_session a number (or a string); the car is LAPLAB_CAR or mpc_grip_car
             "mpc_grip_store": 0.0, "mpc_grip_car": "", "mpc_grip_session": 0.0, "mpc_grip_forget_h": 0.01,
             "mpc_grip_forget_session": 0.1,
+            # the grip measurement's lateral acceleration: 1 = measured (vx r + dvy/dt of the state, low-passed
+            # mpc_grip_ay_tau s, the model's the same), 0 = the model at the grip in use + the observer's lateral
+            # disturbance (before 13.11: the observer lags and clips at 2 m/s^2, so the measurement followed the grip
+            # in use, which is mean - k sd: the store ratcheted down run over run)
+            "mpc_grip_ay": 1.0, "mpc_grip_ay_tau": 0.1,
             # traction control on the executed throttle (0 = off): cut when the largest wheel slip ratio passes
             # mpc_tc_slip (the car drives all four wheels; at low grip a full-throttle launch spins them for
             # seconds and the front loses its lateral force - the unknown-grip study's x0.7 DNFs)
@@ -171,12 +176,21 @@ def grip_store_path(p: dict) -> str:
     return str(os.environ.get("LAPLAB_GRIP_STORE") or GRIP_STORE) if float(v or 0.0) > 0 else ""
 
 
+def course_kind(course) -> str:
+    """'skidpad' / 'circuit' / 'accel' from the course object ('' when unknown)."""
+    name = type(course).__name__.lower() if course is not None else ""
+    for k in ("skidpad", "circuit", "accel"):
+        if k in name:
+            return k
+    return str(getattr(course, "kind", "") or "")
+
+
 def grip_key(car: str, track: str, session: str) -> str:
     return f"{car}|{track}|{session}"
 
 
 def load_grip(path: str, parts: tuple[str, str, str], now: float, sd_per_sqrt_h: float, sd_session: float,
-              var_max: float) -> tuple[float, float, dict] | None:
+              var_max: float, legacy: tuple[str, str, str] | None = None) -> tuple[float, float, dict] | None:
     """(mean, variance, info) from a grip store, or None. The entry of this car | track | session if there is
     one, else the newest of this car | track from another session (variance + sd_session^2). Forgetting: the
     variance grows by sd_per_sqrt_h^2 per hour since the entry was written; never above var_max (the prior)."""
@@ -184,6 +198,24 @@ def load_grip(path: str, parts: tuple[str, str, str], now: float, sd_per_sqrt_h:
         store = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    got = _grip_entry(store, parts)
+    if got is None and legacy is not None:
+        # nothing under the key with the event kind (13.11): a store written before, keyed car | track | session
+        got = _grip_entry(store, legacy)
+        if got is not None:
+            got[2]["legacy_key"] = True
+    if got is None:
+        return None
+    e, other, info = got
+    hours = max(0.0, now - float(e.get("t_wall", now))) / 3600.0
+    var = float(e["var"]) + sd_per_sqrt_h ** 2 * hours + (sd_session ** 2 if other else 0.0)
+    info.update({"mu": float(e["mu"]), "sd_stored": round(math.sqrt(float(e["var"])), 4), "hours": round(hours, 3),
+                 "other_session": other, "session": e.get("session", ""), "runs": int(e.get("runs", 0))})
+    return float(e["mu"]), float(min(var, var_max)), info
+
+
+def _grip_entry(store: dict, parts: tuple[str, str, str]) -> tuple[dict, bool, dict] | None:
+    """(entry, from another session, info) of car | track | session, else the newest of car | track; None."""
     car, track, session = parts
     e = store.get(grip_key(car, track, session))
     other = e is None
@@ -192,11 +224,7 @@ def load_grip(path: str, parts: tuple[str, str, str], now: float, sd_per_sqrt_h:
         if not same:
             return None
         e = max(same, key=lambda v: float(v.get("t_wall", 0.0)))
-    hours = max(0.0, now - float(e.get("t_wall", now))) / 3600.0
-    var = float(e["var"]) + sd_per_sqrt_h ** 2 * hours + (sd_session ** 2 if other else 0.0)
-    info = {"mu": float(e["mu"]), "sd_stored": round(math.sqrt(float(e["var"])), 4), "hours": round(hours, 3),
-            "other_session": other, "session": e.get("session", ""), "runs": int(e.get("runs", 0))}
-    return float(e["mu"]), float(min(var, var_max)), info
+    return e, other, {}
 
 
 def save_grip(path: str, parts: tuple[str, str, str], mu: float, var: float, now: float) -> None:
@@ -381,7 +409,7 @@ class MpcDriver:
         if float(p["mpc_grip_bayes"]) > 0 and grip_store_path(p):
             got = load_grip(grip_store_path(p), self._grip_key_parts(), time.time(),
                             float(p["mpc_grip_forget_h"]), float(p["mpc_grip_forget_session"]),
-                            float(p["mpc_grip_sigma0"]) ** 2)
+                            float(p["mpc_grip_sigma0"]) ** 2, legacy=self._grip_key_parts(kind=False))
             if got is not None:
                 mu, var, self.grip_loaded = got
                 self.post = [mu, var, 0.0]   # the unsaturated bound is a fact of one run: not carried
@@ -465,6 +493,7 @@ class MpcDriver:
         self.t_mpc0 = None
         self.grip_saved = False
         self.tc_cut = 0.0
+        self.ay_f = None                  # (t, vy, a_meas low-passed, a_model low-passed) for mpc_grip_ay
         self.t_sure = None                # time into the run when the grip sd first reached mpc_grip_sigma_done
         self.grip = self._mu_cmd(0.0) if float(p["mpc_grip_bayes"]) > 0 else float(p["mpc_grip0"])
         self.frames: list[dict] = []
@@ -575,9 +604,13 @@ class MpcDriver:
         if v:                              # past the finish: what this run learned about the grip is kept
             self.save_grip()
 
-    def _grip_key_parts(self) -> tuple[str, str, str]:
+    def _grip_key_parts(self, kind: bool = True) -> tuple[str, str, str]:
+        """(car, track, session) of the grip store; the track part carries the event kind (track:skidpad, 13.11:
+        skidpad and circuit on one map are different surfaces / loads); kind=False: the key before 13.11."""
         p = self.params
         track = getattr(self.course, "track_id", "") or getattr(getattr(self.course, "geo", None), "track_id", "")
+        k = course_kind(self.course) if kind else ""
+        track = f"{track or 'unknown'}:{k}" if k else track
         car = str(p.get("mpc_grip_car") or os.environ.get("LAPLAB_CAR", "") or "car")
         ses = p.get("mpc_grip_session", "")
         ses = ses if isinstance(ses, str) else f"{float(ses):g}"
@@ -944,23 +977,46 @@ class MpcDriver:
             d = float(T["delta_t"])
             a_lat = float((T["fy_r"] + T["fx_f"] * math.sin(d) + T["fy_f"] * math.cos(d)) / P["m"])
             a_meas = a_lat + float(self.dist[1])
+            if float(p["mpc_grip_ay"]) > 0:
+                a_meas, a_lat = self._ay_measured(x0, t, a_lat)
             ell = max(float(T["ell_f"]), float(T["ell_r"]))
             w = min(max((ell - 0.7) / 0.25, 0.0), 1.0)
-            if w > 0.0 and abs(a_lat) >= 3.0:
+            if a_meas is None:
+                w = 0.0
+            elif w > 0.0 and abs(a_lat) >= 3.0:
                 z = self.grip * a_meas / a_lat
                 R = (float(p["mpc_grip_r"]) / w) ** 2
                 mu, var = grip_measure(mu, var, z, R)
             af = abs(d - math.atan((x0[IX["vy"]] + self.st.lf * x0[IX["r"]]) / vx))
             ar = abs(math.atan((x0[IX["vy"]] - self.st.lr * x0[IX["r"]]) / vx))
-            if af < 0.85 * self.st.apk_f and ar < 0.85 * self.st.apk_r and abs(a_meas) >= 3.0:
+            if a_meas is not None and af < 0.85 * self.st.apk_f and ar < 0.85 * self.st.apk_r and abs(a_meas) >= 3.0:
                 L = 0.95 * abs(a_meas) / float(np.interp(vx, self.ay_cap1[0], self.ay_cap1[1]))
                 if L > low + 0.005:
                     low = L
                     mu, var = grip_at_least(mu, var, L)
+        else:
+            self.ay_f = None
         self.post = [float(np.clip(mu, MU_MIN, MU_MAX)), float(min(var, 1.0)), float(low)]
         if self.t_sure is None and var <= float(p["mpc_grip_sigma_done"]) ** 2 and self.t_mpc0 is not None:
             self.t_sure = t - self.t_mpc0
         self.grip = self._mu_cmd(0.0 if self.t_mpc0 is None else t - self.t_mpc0)
+
+    def _ay_measured(self, x0: np.ndarray, t: float, a_model: float) -> tuple[float | None, float]:
+        """The lateral acceleration of the state (vx r + dvy/dt, the frame difference of vy) and the model's, both
+        low-passed with mpc_grip_ay_tau (the same phase). (None, model) on the first frame of a stretch."""
+        vx, vy, r = float(x0[IX["vx"]]), float(x0[IX["vy"]]), float(x0[IX["r"]])
+        prev = self.ay_f
+        if prev is not None and t <= prev[0]:        # the same frame again (the game's clock): no new information
+            return None, prev[3]
+        if prev is None or t - prev[0] > 0.1:
+            self.ay_f = (t, vy, None, a_model)
+            return None, a_model
+        a_now = vx * r + (vy - prev[1]) / (t - prev[0])
+        k = 1.0 - math.exp(-(t - prev[0]) / max(float(self.params["mpc_grip_ay_tau"]), 1e-3))
+        a_f = a_now if prev[2] is None else prev[2] + k * (a_now - prev[2])
+        m_f = prev[3] + k * (a_model - prev[3])
+        self.ay_f = (t, vy, a_f, m_f)
+        return (a_f if prev[2] is not None else None), m_f
 
     def _early_slack(self, horizon_s: float = 0.4) -> float:
         """Largest slack of the vehicle constraints (bounds, friction, slip, power; normalized, the Fx bound in kN)

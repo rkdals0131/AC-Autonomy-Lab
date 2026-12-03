@@ -154,6 +154,60 @@ class TestGripStore(unittest.TestCase):
             _, _, _, new = _driver(**{**kw, "mpc_grip_session": "s2"})   # a new day: less trusted
             self.assertAlmostEqual(new.post[1], 0.021 ** 2 + 0.1 ** 2, places=5)
 
+    def test_key_has_event_kind_with_legacy_fallback(self):
+        """13.11: the key carries the event kind (skidpad and circuit on one map); a store written before (car |
+        track | session) is still read when there is no entry with the kind."""
+        import json
+        import tempfile
+
+        from mpc.driver import course_kind, load_grip, save_grip
+        _, course, _, drv = _driver()
+        self.assertEqual(course_kind(course), "circuit")
+        self.assertEqual(course_kind(None), "")
+        car, track, ses = drv._grip_key_parts()
+        self.assertTrue(track.endswith(":circuit"))
+        self.assertEqual(drv._grip_key_parts(kind=False)[1] + ":circuit", track)
+        with tempfile.TemporaryDirectory() as d:
+            f = str(Path(d) / "grip.json")
+            save_grip(f, ("car", "acl", "s1"), 1.07, 0.02 ** 2, 1000.0)                    # the old key
+            self.assertIsNone(load_grip(f, ("car", "acl:circuit", "s1"), 1000.0, 0.01, 0.1, 0.04))
+            mu, _, info = load_grip(f, ("car", "acl:circuit", "s1"), 1000.0, 0.01, 0.1, 0.04,
+                                    legacy=("car", "acl", "s1"))
+            self.assertEqual((mu, info["legacy_key"]), (1.07, True))
+            save_grip(f, ("car", "acl:skidpad", "s1"), 1.10, 0.02 ** 2, 1100.0)
+            save_grip(f, ("car", "acl:circuit", "s1"), 0.95, 0.02 ** 2, 1200.0)
+            mu, _, info = load_grip(f, ("car", "acl:circuit", "s1"), 1200.0, 0.01, 0.1, 0.04,
+                                    legacy=("car", "acl", "s1"))
+            self.assertEqual((mu, info.get("legacy_key", False)), (0.95, False))
+            mu, _, info = load_grip(f, ("car", "acl:skidpad", "s2"), 1200.0, 0.01, 0.1, 0.04,
+                                    legacy=("car", "acl", "s2"))
+            self.assertEqual((mu, info["other_session"]), (1.10, True))           # never the circuit's
+            self.assertEqual(len(json.loads(Path(f).read_text())), 3)
+
+
+class TestGripMeasurement(unittest.TestCase):
+    def test_measured_lateral_acceleration(self):
+        """13.11: mpc_grip_ay measures vx r + dvy/dt of the state (low-passed, the model's the same), so the
+        measurement does not follow the grip the MPC plans with (the observer's lag made it ratchet down)."""
+        from mpc.ocp import IX, NX
+        _, _, _, drv = _driver(mpc_grip_ay=1.0, mpc_grip_ay_tau=0.1)
+        drv.reset()
+        x0 = np.zeros(NX)
+        x0[IX["vx"]], x0[IX["r"]] = 15.0, 0.8
+        a, m = drv._ay_measured(x0, 0.0, 10.0)
+        self.assertIsNone(a)                                  # the first frame: no difference yet
+        self.assertEqual(m, 10.0)
+        for k in range(1, 120):                               # vy grows 0.6 m/s^2: a_y = 12 + 0.6
+            x0[IX["vy"]] = 0.6 * k / 60.0
+            a, m = drv._ay_measured(x0, k / 60.0, 11.0)
+        self.assertAlmostEqual(a, 12.6, places=6)
+        self.assertAlmostEqual(m, 11.0, places=3)
+        self.assertEqual(drv._ay_measured(x0, (k) / 60.0, 11.0)[0], None)   # the same frame again: nothing new
+        a, _ = drv._ay_measured(x0, 5.0, 11.0)               # a gap (> 0.1 s): starts again
+        self.assertIsNone(a)
+        drv.reset()
+        self.assertIsNone(drv.ay_f)
+
 
 class TestTractionControl(unittest.TestCase):
     def test_cut_on_wheel_spin(self):
