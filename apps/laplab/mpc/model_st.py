@@ -84,8 +84,13 @@ def mf(M, s, B, C, E):
 # ----------------------------------------------------------------------------------------------- the model
 def st_terms(x, u, P, kappa, M=NP) -> dict:
     """All model terms. x, u: indexable (8,) / (2,) (numpy arrays of any trailing batch shape, or casadi);
-    P: name -> value (floats or casadi symbols); kappa: path curvature at s (+ left)."""
-    s, n, mu, vx, vy, r, delta, Fx = (x[i] for i in range(8))
+    P: name -> value (floats or casadi symbols); kappa: path curvature at s (+ left).
+    Steering lag (A4, the OCP): with "w_lag" in P, x has a 9th state delta_a, the actual wheel angle, which follows
+    the commanded delta at rate k_lag (1 / time constant); the tyres see delta + w_lag (delta_a - delta), so
+    w_lag = 0 is the model without the lag (delta_a then only integrates, unused)."""
+    s, n, mu, vx, vy, r, delta_cmd, Fx = (x[i] for i in range(8))
+    lag = "w_lag" in P
+    delta = delta_cmd + P["w_lag"] * (x[8] - delta_cmd) if lag else delta_cmd
     m, iz, lf, lr = P["m"], P["iz"], P["lf"], P["lr"]
     vxs = smax(M, vx, 1.0, 0.1)
     drag = P["c_drag"] * vx * vx + P["f_res"]
@@ -127,6 +132,9 @@ def st_terms(x, u, P, kappa, M=NP) -> dict:
         u[0],
         u[1],
     ]
+    if lag:
+        out["xdot"].append(P["k_lag"] * (delta_cmd - x[8]))
+    out["delta_t"] = delta
     return out
 
 

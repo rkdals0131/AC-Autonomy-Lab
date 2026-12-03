@@ -9,6 +9,10 @@ else a local stand-in (path half widths). The MPC keeps its centre of gravity in
 the cone lines are the tightest over the body's length around each point.
 Speed target: the path driver's profile (driver.PathDriver._profile: a_lat / a_acc / a_brake / v_max, the course's
 ramp windows and friction-circle flag) from the candidate's params, with mpc_* overrides (mpc_a_lat, ...).
+Steering-rate cap (A4, `steer_rate`): the wheel angle the path asks for, delta ~ (L + k_us v^2) kappa, changes at
+v (L + k_us v^2) |dkappa/ds| (rad/s); where that exceeds rate_frac x the steering rate limit at that speed the speed
+is capped (v_max per point of the profile, then the usual braking / acceleration passes), so a slalom is entered at
+a speed the steering can reverse at.
 """
 from __future__ import annotations
 
@@ -57,9 +61,11 @@ class PathRef:
 
     @staticmethod
     def build(path, vehicle, params: dict, course=None, lr: float = 0.75, clearance: float | None = None,
-              v_scale: float | None = None, ay_table: np.ndarray | None = None) -> "PathRef":
+              v_scale: float | None = None, ay_table: np.ndarray | None = None, steer_rate=None,
+              rate_frac: float = 0.0) -> "PathRef":
         """ay_table: (2, k) speed -> lateral acceleration limit; the profile's a_lat is capped at it (a fixed
-        point over the profile speeds)."""
+        point over the profile speeds). steer_rate: wheel-angle rate limit (rad/s), a float or v -> rad/s;
+        with rate_frac > 0 the speed is capped where the path's steering would need more than rate_frac of it."""
         from driver import PathDriver
         p = dict(params)
         for k in ("a_lat", "a_acc", "a_brake", "v_max"):
@@ -70,6 +76,11 @@ class PathRef:
             a0 = float(p["a_lat"])
             for _ in range(3):
                 p["a_lat"] = np.minimum(a0, np.interp(prof, ay_table[0], ay_table[1]))
+                prof = PathDriver._profile(path, p)
+        if steer_rate is not None and rate_frac > 0.0:
+            cap = rate_cap(path, steer_rate, rate_frac, vehicle.wheelbase_m, float(p.get("k_us", 0.0)), prof)
+            if np.isfinite(cap).any():
+                p["v_max"] = np.minimum(float(np.max(np.atleast_1d(p["v_max"]))), cap)
                 prof = PathDriver._profile(path, p)
         prof = prof * float(v_scale if v_scale is not None else p.get("mpc_v_scale", 1.0))
         left, right, src = course_corridor(course, path)
@@ -121,6 +132,31 @@ class PathRef:
 
     def v_at(self, s: float) -> float:
         return float(self._interp(self.v_ref, np.array([s]))[0])
+
+
+def rate_cap(path, steer_rate, rate_frac: float, wheelbase: float, k_us: float, prof: np.ndarray,
+             window_m: float = 2.0) -> np.ndarray:
+    """Speed cap per path point (inf where none): v (L + k_us v^2) |dkappa/ds| <= rate_frac x steer_rate(v).
+    dkappa/ds of the curvature smoothed over window_m (a car length: the steering follows the path's curvature
+    over the body, not point by point). steer_rate(v) is evaluated at the profile speed (the cap only lowers it)."""
+    s = np.asarray(path.s, float)
+    k = np.asarray(path.curvature, float)
+    ds = float(np.mean(np.diff(s))) if len(s) > 1 else 1.0
+    w = max(1, int(round(window_m / max(ds, 1e-3))))
+    closed = not hasattr(path, "closed") or bool(getattr(path, "closed", True))
+    if w > 1:
+        ker = np.ones(w) / w
+        k = np.convolve(np.concatenate([k[-w:], k, k[:w]]), ker, "same")[w:-w] if closed and len(k) > 2 * w             else np.convolve(k, ker, "same")
+    dk = np.abs(np.gradient(k, s))
+    rate = np.array([float(steer_rate(float(v))) for v in prof]) if callable(steer_rate)         else np.full(len(s), float(steer_rate))
+    budget = rate_frac * rate
+    # largest v with v (L + k_us v^2) dk <= budget: bisection on [0, 60] m/s (monotonic in v)
+    lo, hi = np.zeros(len(s)), np.full(len(s), 60.0)
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        ok = mid * (wheelbase + k_us * mid * mid) * dk <= budget
+        lo, hi = np.where(ok, mid, lo), np.where(ok, hi, mid)
+    return np.where(dk * (wheelbase + k_us * 3600.0) * 60.0 <= budget, np.inf, np.maximum(lo, 3.0))
 
 
 def _body_window(s: np.ndarray, left: np.ndarray, right: np.ndarray, ahead: float, back: float, closed: bool,

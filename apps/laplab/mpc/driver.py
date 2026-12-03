@@ -39,7 +39,10 @@ overrides), mpc_ay_frac (factor on the steady-state lateral limit that caps the 
 mpc_slack_max, mpc_est_act, mpc_dist_k (disturbance observer speed), mpc_grip_tau / mpc_grip_vref_max (online grip
 estimate), mpc_slide_deg, mpc_deadline_s (solver watchdog), mpc_fb_slew (steering rate on the fallback to trim, x
 ddelta_max), mpc_speed_grip (1: the single-track tyres carry the model's speed-dependent grip, a separate fit; default
-0, docs/10 section 10), and runtime cost weights mpc_w_n / mpc_w_chi / mpc_w_v / mpc_w_r / mpc_w_ddelta /
+0, docs/10 section 10), mpc_steer_tau (steering lag state time constant, s; < 0 auto: actuator profile / model
+compliance, 0 off), mpc_rate_frac (speed cap where the path's steering needs more than this share of the rate limit,
+0 off), mpc_vref_reach (speed target capped at the speed reachable at full throttle + this, m/s; 0 off) (A4,
+docs/10 section 11), and runtime cost weights mpc_w_n / mpc_w_chi / mpc_w_v / mpc_w_r / mpc_w_ddelta /
 mpc_w_dfx / mpc_w_term / mpc_ddelta_max / mpc_dfx_max (same compiled solver).
 """
 from __future__ import annotations
@@ -67,7 +70,7 @@ import numpy as np  # noqa: E402
 from driver import Command, Obs, VehicleInfo, default_params  # noqa: E402
 from mpc import model_st  # noqa: E402
 from mpc.model_st import NP, Pedals, StParams, st_terms  # noqa: E402
-from mpc.ocp import IX, NU, NX, STATUS_HUNG, MpcConfig, MpcLimits, MpcSolver  # noqa: E402
+from mpc.ocp import IX, LAG_OFF, NU, NX, STATUS_HUNG, MpcConfig, MpcLimits, MpcSolver  # noqa: E402
 from mpc.refs import PathRef, wrap_pi  # noqa: E402
 
 MODELS_DIR = REPO / "bridge" / "recordings" / "models"
@@ -77,7 +80,8 @@ CACHE_DIR = MODELS_DIR / "mpc"
 DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance": 0.10, "mpc_v_scale": 1.0,
             "mpc_ay_frac": 1.08, "mpc_budget_ms": 12.0, "mpc_slack_max": 0.6, "mpc_est_act": -1.0,
             "mpc_dist_k": 0.3, "mpc_grip_tau": 1.0, "mpc_grip_vref_max": 1.0, "mpc_slide_deg": 3.0,
-            "mpc_deadline_s": 0.25, "mpc_fb_slew": 1.0, "mpc_speed_grip": 0.0}
+            "mpc_deadline_s": 0.25, "mpc_fb_slew": 1.0, "mpc_speed_grip": 0.0,
+            "mpc_vref_reach": 1.0, "mpc_rate_frac": 0.7, "mpc_steer_tau": -1.0}
 _DEFAULT_CFG: MpcConfig | None = None    # process-wide override of MpcConfig() (experiments)
 GRIP_MIN, GRIP_MAX = 0.80, 1.15
 STATUS_SLIDE = -5                        # not solved: the car slides far beyond the rear slip limit
@@ -209,7 +213,10 @@ class MpcDriver:
         # speed target: the driver profile with its lateral acceleration capped at the smallest steady-state limit
         # of the limit models at that speed (min(v0, v1)), within the slip and friction limits
         self.ay_tab = self._ay_table()
-        self.ref = PathRef.build(path, vehicle, p, course, lr=st.lr, ay_table=self.ay_tab)
+        self.steer_rate = None             # wheel-angle rate limit v -> rad/s (set_actuator); None: cfg.ddelta_max
+        self.act_tau = 0.0                 # the actuator profile's steering lag (set_actuator), s
+        self.lag = self._lag()
+        self.ref = self._build_ref()
         self.trim = TrimDriver(path, vehicle, p)
         # optional internal state estimator (when no estimator wraps the driver): mpc_est_act = actuator transport
         # delay in frames to predict over (the game: 1 frame + compute time; DynEnv models: their delay_frames)
@@ -255,6 +262,7 @@ class MpcDriver:
         self.last = Command(steer=0.0, throttle=0.0, brake=1.0)
         self.first = True
         self.dist = np.zeros(3)
+        self.delta_a = None               # actual wheel angle estimate (steering lag, A4)
         self.grip = 1.0
         self.frames: list[dict] = []
         self.log: dict = {}
@@ -268,8 +276,10 @@ class MpcDriver:
           every solve with the current speed and lateral acceleration (the EPS rate drops with load);
         - the actuator's dead times are added to the internal estimator's prediction (mpc_est_act); an estimator
           that wraps this driver (bench est=...) does not learn them here (see self.actp["delay_unmodelled"]);
-        - the trim fallback slews its steering at actuator.trim_steer_rate, from the executed steer.
-        The actuator's position dynamics (lag / 2nd order) are not in the OCP model (docs/10 section 10)."""
+        - the trim fallback slews its steering at actuator.trim_steer_rate, from the executed steer;
+        - the steering position lag (first order tau_s, second order ~ 2 zeta / wn) is the OCP's delta_a state
+          time constant (mpc_steer_tau < 0, auto), and the speed target respects the steering rate (mpc_rate_frac)
+          (A4, docs/10 section 11)."""
         import actuator as A
         # actuator.mpc_limits on a (v, ay) grid once (it costs ~1 ms a call); bilinear lookup per solve
         vg, ag = np.arange(0.0, 37.0, 3.0), np.array([0.0, 5.0, 10.0, 15.0, 20.0])
@@ -283,6 +293,13 @@ class MpcDriver:
                         tab[k][i, j] = float(lim[k])
                 tab["trim"][i, j] = float(A.trim_steer_rate(profile, float(v), float(ay)))
         d_s, d_p = int(lim.get("steer_delay_frames", 0)), int(lim.get("pedal_delay_frames", 0))
+        # steering position lag for the OCP's delta_a state: first order tau_s, second order ~ 2 zeta / wn
+        sb = A.as_block(profile).get("steer") or {}
+        m = sb.get("model", "none")
+        self.act_tau = (float(sb.get("tau_s", 0.0) or 0.0) if m == "first_order" else
+                        2.0 * float(sb.get("zeta", 0.0) or 0.0) / max(float(sb.get("wn_rad_s", 0.0) or 0.0), 1e-6)
+                        if m == "second_order" else 0.0)
+        self.lag = self._lag()
         unmodelled = 0
         if self.est is not None and (d_s or d_p):
             from estimator import EstimatorConfig, StateEstimator
@@ -304,6 +321,9 @@ class MpcDriver:
                  + fv * fa * t[i + 1, j + 1])
             return float(q) if math.isfinite(q) else None
 
+        if not np.isnan(tab["ddelta_max"]).all():    # the speed target respects the actuator's steering rate
+            self.steer_rate = lambda v: min(look("ddelta_max", v, 0.0) or self.cfg0.ddelta_max, self.cfg0.ddelta_max)
+            self.ref = self._build_ref()
         self.actp = {"name": profile.get("name", ""), "ddelta": lambda v, ay: look("ddelta_max", v, ay),
                      "dfx": lambda v, ay: look("dfx_max", v, ay), "delay_steer": d_s, "delay_pedal": d_p,
                      "delay_unmodelled": unmodelled, "trim_rate": lambda v, ay: look("trim", v, ay) or 0.0}
@@ -333,7 +353,7 @@ class MpcDriver:
             s_old = float(self.path.s[min(self.hint, len(self.path.s) - 1)])
             self.hint = int(min(np.searchsorted(path.s, s_old), path.n - 1))
         self.path = path
-        self.ref = PathRef.build(path, self.vehicle, self.params, self.course, lr=self.st.lr, ay_table=self.ay_tab)
+        self.ref = self._build_ref()
         self.trim.track = path
         self.trim.profile = self.trim._profile(path, self.trim.params)
 
@@ -419,8 +439,27 @@ class MpcDriver:
         vy = o.vy - o.yaw_rate * (st.obs_ref - st.lr)
         delta = st.steer_delta(self.last.steer)
         fx = self.pedals.force(self.last.throttle, self.last.brake, max(o.vx, 0.0))
-        x0 = np.array([0.0, pr.d, wrap_pi(o.yaw - pr.heading), o.vx, vy, o.yaw_rate, delta, fx])
+        # actual wheel angle: the executed commands through the lag (first order, k_lag), the command itself
+        # without a lag
+        if self.lag[0] <= 0.0 or self.delta_a is None:
+            self.delta_a = delta
+        else:
+            self.delta_a += (1.0 - math.exp(-self.dt_step * self.lag[1])) * (delta - self.delta_a)
+        x0 = np.array([0.0, pr.d, wrap_pi(o.yaw - pr.heading), o.vx, vy, o.yaw_rate, delta, fx, self.delta_a])
         return x0, pr.s
+
+    TAU_MIN_S = 0.025                    # below: no lag state (the OCP's 0.05 s RK4 steps need k_lag h < 2.8)
+
+    def _lag(self) -> np.ndarray:
+        """(w_lag, k_lag) from mpc_steer_tau: > 0 that time constant (s), 0 off, < 0 auto: the actuator profile's
+        (set_actuator: first order tau_s, second order 2 zeta / wn) or the DynEnv model's steering compliance.
+        Time constants below TAU_MIN_S: off (the game's steering is near ideal; v2's compliance is ~1 frame)."""
+        tau = float(self.params["mpc_steer_tau"])
+        if tau < 0.0:
+            tau = self.act_tau or float(self.dyn.get("steering", {}).get("compliance_tau_s", 0.0) or 0.0)
+        if tau < self.TAU_MIN_S:
+            return np.array(LAG_OFF)
+        return np.array([1.0, 1.0 / tau])
 
     def _guess(self, x0: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         N = self.cfg.N
@@ -445,6 +484,27 @@ class MpcDriver:
             Ug[:, j] = np.interp(tu, self.t_nodes[:-1], self.U[:, j])
         return Xg, Ug
 
+    def _build_ref(self) -> PathRef:
+        """References along the path; the speed is capped where the path's steering would need more than
+        mpc_rate_frac of the wheel-angle rate limit (the actuator's, or ddelta_max)."""
+        rate = self.steer_rate if self.steer_rate is not None else float(self.cfg.ddelta_max)
+        return PathRef.build(self.path, self.vehicle, self.params, self.course, lr=self.st.lr, ay_table=self.ay_tab,
+                             steer_rate=rate, rate_frac=float(self.params["mpc_rate_frac"]))
+
+    def _v_reach(self, v0: float) -> np.ndarray:
+        """Speed the car can reach at each node from v0 at full throttle (the model's drive force less drag) plus
+        mpc_vref_reach m/s: the profile is a flying-lap one, so after the standing start (or a slowdown) its target
+        can be far out of reach, and the plan then trades the corridor and the slip limit for speed (A4, the
+        t00080 start: front-slip slack on full-rate steering reversals at 5-15 m/s)."""
+        st, t = self.st, self.t_nodes
+        v = np.empty(len(t))
+        v[0] = max(v0, 0.0)
+        for k in range(1, len(t)):
+            vk = v[k - 1]
+            a = (float(self.pedals.drive(1.0, max(vk, 0.0))[0]) - st.c_drag * vk * vk - st.f_res) / st.m
+            v[k] = vk + max(a, 0.0) * (t[k] - t[k - 1])
+        return v + float(self.params["mpc_vref_reach"])
+
     def _cmd_from(self, delta: float, fx: float, v: float, o: Obs) -> Command:
         thr, brk = self.pedals.invert(fx, max(v, 0.0))
         steer = self.st.steer_cmd(delta)
@@ -464,11 +524,14 @@ class MpcDriver:
         self._observe(x0)
         self._grip_update(x0)
         self.sol.dist = self.dist
+        self.sol.lag = self.lag
         self.sol.grip = self.grip
         Xg, Ug = self._guess(x0)
         stage = self.ref.stage(s_abs, Xg[:, IX["s"]])
         if self.grip != 1.0:              # lateral limit ~ grip: speed target ~ sqrt(grip)
             stage[:, 5] *= math.sqrt(min(self.grip, float(self.params["mpc_grip_vref_max"])))
+        if float(self.params["mpc_vref_reach"]) > 0.0:
+            stage[:, 5] = np.minimum(stage[:, 5], self._v_reach(float(x0[IX["vx"]])))
         iters = 5 if self.first else 1
         alpha_r = abs(math.atan2(x0[IX["vy"]] - self.st.lr * x0[IX["r"]], max(x0[IX["vx"]], 1.0)))
         if alpha_r > self.limits.alim_r + math.radians(float(self.params["mpc_slide_deg"])):
@@ -558,8 +621,9 @@ class MpcDriver:
         P = self.st.as_dict()
         for k in ("mu_y_f", "mu_y_r", "mu_x_f", "mu_x_r"):
             P[k] = P[k] * self.grip
+        P["w_lag"], P["k_lag"] = float(self.lag[0]), float(self.lag[1])
         T = st_terms(x0, (0.0, 0.0), P, 0.0, NP)
-        d = x0[IX["delta"]]
+        d = float(T["delta_t"])
         a_lat = float((T["fy_r"] + T["fx_f"] * math.sin(d) + T["fy_f"] * math.cos(d)) / P["m"])
         ell = max(float(T["ell_f"]), float(T["ell_r"]))
         w = min(max((ell - 0.7) / 0.25, 0.0), 1.0)
@@ -587,7 +651,8 @@ class MpcDriver:
 
     def _alpha_f(self, x: np.ndarray) -> float:
         vx = max(x[IX["vx"]], 1.0)
-        return math.degrees(x[IX["delta"]] - math.atan((x[IX["vy"]] + self.st.lf * x[IX["r"]]) / vx))
+        d = x[IX["delta"]] + self.lag[0] * (x[IX["delta_a"]] - x[IX["delta"]])     # the angle the tyre sees
+        return math.degrees(d - math.atan((x[IX["vy"]] + self.st.lf * x[IX["r"]]) / vx))
 
     # ------------------------------------------------------------------ diagnostics
     def summary(self) -> dict:

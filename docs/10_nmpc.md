@@ -18,7 +18,7 @@ pixi run python apps/laplab/mpc/evaluate.py scen --dyn-model <model.json> --trac
 
 ## 1. 모델: DynEnv 복궤도 모델을 단궤도로 증류
 
-MPC 안의 모델은 축(axle) 단위 Magic Formula 타이어를 가진 단궤도 모델입니다. 상태 8개, 입력 2개입니다.
+MPC 안의 모델은 축(axle) 단위 Magic Formula 타이어를 가진 단궤도 모델입니다. 상태 8개, 입력 2개입니다(A4부터 OCP는 실제 바퀴 각 상태를 더해 9개, 11.1).
 
 - 상태 `x = [s, n, mu, vx, vy, r, delta, Fx]`: 경로 진행거리, 횡오프셋, 경로 대비 헤딩, 차체 속도, 요레이트, 앞바퀴 조향각, 종방향 합력.
 - 입력 `u = [delta_dot, Fx_dot]`: 조향 속도와 힘 변화율. 조향·페달 명령은 상태에 들어 있어 부드럽게 바뀝니다.
@@ -65,9 +65,9 @@ MPC 안의 모델은 축(axle) 단위 Magic Formula 타이어를 가진 단궤�
 
 ### 파라미터는 런타임 데이터
 
-적합값(차량 36개, A3의 속도 그립 2개 포함)과 트랙·한계·외란 값(13개)은 모두 노드별 파라미터 `p`(49개)나 런타임 경계입니다. 입력 변화율 한계(`ddelta_max`, `dfx_max`)도 런타임 경계라 액추에이터 프로파일이 풀이마다 바꿉니다(10절). 생성되는 C 코드는 합성 `dynenv.default_params()` 값을 자리표시로만 담고, 빌드 하나로 어떤 모델·코스·시나리오든 씁니다. 게임에서 얻은 수치는 생성 코드에 들어가지 않습니다.
+적합값(차량 36개, A3의 속도 그립 2개 포함)과 트랙·한계·외란 값(13개), 조향 지연 값(2개, A4)은 모두 노드별 파라미터 `p`(51개)나 런타임 경계입니다. 입력 변화율 한계(`ddelta_max`, `dfx_max`)도 런타임 경계라 액추에이터 프로파일이 풀이마다 바꿉니다(10절). 생성되는 C 코드는 합성 `dynenv.default_params()` 값을 자리표시로만 담고, 빌드 하나로 어떤 모델·코스·시나리오든 씁니다. 게임에서 얻은 수치는 생성 코드에 들어가지 않습니다.
 
-빌드 캐시는 `D:/AC-Autonomy-Lab-data/build/acados/<hash>`입니다(`ACAC_BUILD_ROOT`로 바꿀 수 있고, D:가 없으면 `~/.cache/laplab_acados`). 해시는 정식화 소스, 구조 설정, acados 버전으로 만듭니다. 처음 한 번만 빌드합니다. 빌드는 파일 잠금 아래에서 하고, 컴파일러는 낮은 우선순위로 `-j2`로 돌립니다. 이후에는 `generate=False, build=False`로 불러옵니다. 프로세스마다 솔버를 하나 공유하고, 끝날 때(atexit) DLL을 풀어 줍니다.
+빌드 캐시는 `<저장소>/data/build/acados/<hash>`입니다(`data/`는 git 제외, 358e9d7; `ACAC_BUILD_ROOT`로 바꿀 수 있음). 해시는 정식화 소스, 구조 설정, acados 버전으로 만듭니다. 처음 한 번만 빌드합니다. 빌드는 파일 잠금 아래에서 하고, 컴파일러는 낮은 우선순위로 `-j2`로 돌립니다. 이후에는 `generate=False, build=False`로 불러옵니다. 프로세스마다 솔버를 하나 공유하고, 끝날 때(atexit) DLL을 풀어 줍니다.
 
 ## 3. 주행기
 
@@ -162,12 +162,13 @@ MPC 안의 모델은 축(axle) 단위 Magic Formula 타이어를 가진 단궤�
 - **조향·타이어 이완 동역학이 없음.** DynEnv 모델의 유효 지연 2 프레임이 그 몫을 대신합니다. 게임에서는 전송 1 프레임에 이완을 따로 모델링하는 쪽이 맞습니다. 그러려면 이완 시정수를 모델 적합(dynfit)에서 함께 뽑아야 합니다.
 - ~~외란 관측기 이득이 "프레임당" 값~~: A2에서 시간 기준 이득으로 바꿨습니다.
 - **게임 꺼짐 상태의 시간 측정**과 **게임 안 주행**은 하지 않았습니다(이 작업 범위 밖).
+- **2차 조향 응답의 정확한 모델**: 11.1은 2차 응답(ωn, ζ)을 시정수 2ζ/ωn인 1차 지연으로 근사합니다. 실차 EPS 식별(`actuator.py ident`) 뒤에 2차 상태(NX 10)가 필요한지 다시 봅니다.
 - ~~bench 행에 MPC 요약 노출~~: W0 c20baba에서 들어왔습니다.
 - ~~액추에이터 프로파일~~: A3에서 넣었습니다(`MpcDriver.set_actuator`, 10.3). 남은 것은 아래 두 항목입니다.
-- **조향 지연 상태 (A3에서 필요하다고 확인, 10.4).** EPS의 지연·2차 응답만 있으면 MPC가 trim보다 나쁩니다(콘 23 대 5). 단궤도 모델에 1차 조향 지연 상태(명령 바퀴 각 → 실제 바퀴 각, 시정수는 런타임 파라미터)를 넣습니다(NX 8→9, 빌드 하나 다시). 게임처럼 거의 이상적인 조향이면 시정수를 0에 가깝게 둡니다.
-- **조향 변화율을 반영한 슬라롬 속도 (10.4).** 변화율 한계만 있어도 MPC는 콘 47개, +7 s입니다. 한계를 정확히 알아도 속도 목표(경로 프로파일)가 그 변화율로는 따라갈 수 없는 슬라롬 속도라서입니다. 속도 목표에 `v ≤ ddelta_max / (|dκ/ds| · L)` 꼴의 상한을 넣는 것이 다음 일입니다. t00080 폴백(10.2)도 같은 종류입니다.
+- ~~조향 지연 상태~~: A4에서 넣었습니다(11.1). EPS의 지연+2차만 있을 때 MPC 콘 22 → 2로, trim(5)보다 낫습니다.
+- ~~조향 변화율을 반영한 슬라롬 속도~~: A4에서 넣었습니다(11.2). 변화율 한계만 있을 때 콘 47 → 0입니다.
 - ~~단궤도 모델의 속도 그립 항~~: A3에서 넣었고(`mpc_speed_grip`), DynEnv endurance가 나빠져 기본은 끔입니다(10.1).
-- **t00080 같은 빠른 프로파일에서 MPC 슬랙 폴백** (명목 3.3 %): 원인은 고속 그립이 아니라 출발 직후 5–15 m/s에서 계획이 0.1–0.35 s 뒤 반대 방향 조향 전환을 하며 앞 슬립이 한계의 2–4배가 되는 것입니다(10.2). 슬립 상한·횡가속 상한·속도 그립으로는 줄지 않습니다.
+- ~~t00080 같은 빠른 프로파일에서 MPC 슬랙 폴백~~: 원인은 출발 직후 도달할 수 없는 속도 목표였고, A4의 도달 가능 속도 상한으로 명목 3.3 % → 0.3 %가 됐습니다(11.3). 남은 폴백은 모두 계산 시간(`time`)입니다.
 - ~~하네스 요청(A2)~~: 세 가지 모두 main에 들어왔습니다. `EstimatedDriver.commit_executed`가 안쪽 주행기로 전달(ff5e31e), `OnlineRefit`이 `set_path(path, course)`로 새 지도 course를 넘김(ac6a9ff), `drive.py`가 주행 명령을 먼저 보내고 섀도는 전송 직후 `flush_shadows()`에서 돌림(3fcc410, 프레임 로그 `shadow_ms`, `sh_<name>_wall_ms`).
 
 
@@ -488,3 +489,146 @@ DynEnv v2, `est=st`, seed 100. endurance는 20개 조건(명목, 모델 11개, �
 - skidpad는 MPC가 +0.2 s로 버팁니다. endurance 슬라롬에서는 MPC도 콘 74개, +13 s입니다.
 - 나눠 보면 두 원인이 따로 있습니다. **변화율 한계만**이면 MPC가 trim보다 낫지만(한계를 OCP가 알고 있음) 콘 47개: 속도 목표가 그 변화율로 따라갈 수 없는 슬라롬 속도입니다. **지연 + 2차만**이면 trim이 낫습니다(콘 5 대 23): MPC 모델에 없는 조향 지연이 계획을 어긋나게 합니다. 7.5의 컴플라이언스 3배 민감도와 같은 결과라, **조향 지연 상태가 필요합니다**(6절). 게임의 조향은 거의 이상적이라(9절) G1 구성에는 영향이 없습니다.
 
+
+## 11. A4: 조향 지연 상태, 속도 상한, 무작위 레이아웃 강건성
+
+방향(2026-12-03 저녁, 사용자): 기록 추격은 그만두고, 실차로 옮겨 갈 강건성과 일반화를 봅니다. 그래서 G1의 skidpad 0.41 s를 좇는 속도 격자는 하지 않았습니다. (참고: 그 가설도 틀렸습니다. 원 속도 11 m/s에서 속도 목표 상한은 v2 정상 한계 × 1.08 = 15.41 m/s²로 세트 C의 `a_lat` 15.08보다 높아 걸리지 않습니다. MPC 속도 목표는 11.35 m/s이고, 게임에서 MPC는 그보다 0.13 m/s 느리게 정착했습니다.)
+
+### 11.1 조향 지연 상태 (NX 8 → 9)
+
+- 상태에 실제 바퀴 각 `delta_a`를 더했습니다. 기존 `delta`는 명령 바퀴 각이고(입력 `delta_dot`의 적분, 변화율 한계는 그대로 이 명령에 걸림), `delta_a`는 `k_lag (delta − delta_a)`로 따라갑니다. 타이어는 `delta + w_lag (delta_a − delta)`를 봅니다.
+- `w_lag`, `k_lag`는 런타임 파라미터입니다(`P` 51개, 빌드 하나). `w_lag` 0이면 지연 없는 예전 모델과 같습니다.
+- 시정수는 `mpc_steer_tau`로 정합니다. 기본 −1(자동)이면 액추에이터 프로파일의 1차 `tau_s`나 2차 `2ζ/ωn`을 쓰고, 프로파일이 없으면 DynEnv 모델의 조향 컴플라이언스를 씁니다. 0.025 s 미만이면 끕니다. 0.05 s RK4 단계에서 `k_lag h`가 안정 한계(2.8) 안에 들어야 하기 때문입니다. v2 컴플라이언스(약 1 프레임)와 게임 조향은 이 아래라서, 액추에이터가 없으면 지금까지와 같습니다.
+- 주행기는 실행된 명령을 같은 1차 지연에 통과시켜 `delta_a`를 추정합니다. 프로파일의 순수 지연은 추정기 몫입니다(`mpc_est_act`, bench는 `est_delay`).
+
+### 11.2 속도 상한 두 가지
+
+- **조향 변화율 상한** (`mpc_rate_frac`, 기본 0.7; 0이면 끔). 경로가 요구하는 바퀴 각 `(L + k_us v²) κ`는 `v (L + k_us v²) |dκ/ds|`의 속도로 바뀝니다(곡률은 차 길이 2 m로 평활). 이것이 변화율 한계 × 0.7을 넘는 곳에서는 속도를 잘라(`v_max` 배열), 감속·가속 패스를 다시 돕니다(`refs.rate_cap`). 한계는 액추에이터 프로파일의 바퀴 각 변화율이고, 없으면 `ddelta_max`(3 rad/s)입니다. 3 rad/s일 때 ACL endurance 경로가 요구하는 최대치는 1.1–1.4 rad/s라 상한이 걸리지 않습니다(액추에이터 없는 행은 그대로).
+- **도달 가능 속도 상한** (`mpc_vref_reach`, 기본 1 m/s; 0이면 끔). 경로 속도 프로파일은 플라잉 랩 기준이라, 정지 출발 직후에는 목표가 차가 낼 수 있는 속도보다 훨씬 높습니다(t00080: vx 5–15 m/s에 목표 17–20 m/s). 그러면 계획이 속도를 위해 코리도와 슬립 제약을 버리고, 0.1–0.35 s 뒤에 3 rad/s 반대 조향을 계획해 앞 슬립 슬랙 폴백이 났습니다(10.2). 노드마다 목표를 "현재 속도에서 전개 가속(모델 구동력 − 저항)으로 그 노드 시간에 낼 수 있는 속도 + 1 m/s"로 자릅니다.
+
+### 11.3 결과 (DynEnv v2, `est=st`, 12개 조건 = 명목 + 모델 11개; t00080은 20개 조건)
+
+| 후보 | A3: DNF, 콘, 완주 평균 | **A4** | trim a14 (같은 조건) |
+|---|---|---|---|
+| MPC endurance, 액추에이터 없음 | 0, 3, 32.50 | 0, 3, 32.51 | 0, 0, 31.78 |
+| MPC endurance, EPS 전체 | 0, 74, 45.25 | **0, 0, 34.83** | 10, 62, 72.53 |
+| MPC endurance, 변화율 한계만 | 0, 47, 39.85 | **0, 0, 34.95** | 1, 63, 55.85 |
+| MPC endurance, 지연 + 2차 + 유격만 | 0, 23, 36.47 | **0, 2, 32.35** | 0, 5, 33.13 |
+| 같은 것, 지연 상태 끔 (`mpc_steer_tau` 0) | | 0, 22, 36.31 | |
+| EPS 전체, 변화율 상한 끔 (`mpc_rate_frac` 0) | | 0, 56, 41.31 | |
+| MPC skidpad, 액추에이터 없음 | 0, 0, 19.68 | 0, 0, 19.69 | trim C: 0, 19, 19.74 |
+| MPC skidpad, EPS 전체 | 0, 0, 19.88 | 0, 0, 19.82 | trim C: 2, 95, 21.38 |
+
+- 지연 + 2차만 있을 때 MPC가 이제 trim보다 낫습니다(콘 2 대 5, 32.35 대 33.13 s). 지연 상태를 끄면 A3처럼 콘 22개라, 개선은 지연 상태 몫입니다.
+- 변화율 한계가 있을 때는 속도 상한이 콘을 없앱니다. EPS 전체에서 상한을 끄면 콘 56개입니다.
+- 액추에이터 없는 행은 바뀌지 않습니다(endurance 콘 3, skidpad 콘 0).
+- **t00080 params** (20개 조건): 명목 30.79 s, 콘 1, **폴백 0.3 %**(A3 3.3 %), 평균 0.2 %, 콘 35, DNF 0. 남은 폴백은 모두 `time`(게임 에이전트와 CPU를 나눠 쓴 계산 시간 초과)이고, 슬랙 폴백은 0입니다. a14 params: 콘 4, 평균 32.40, 폴백 0.2 %.
+- 결과: `bridge/recordings/bench/a4_eps_v2/`, `a4_t80_v2/`; params `bridge/recordings/mpc/a4/`.
+
+
+
+### 11.4 무작위 FS 레이아웃에서의 강건성 (`mpc/randeval.py`)
+
+기록이 아니라 분포를 봅니다: DNF 비율, 회차당 콘, 콘이 난 회차 비율, 폴백 비율, 같은 레이아웃 명목 대비 시간.
+
+- 레이아웃: `tools/trackgen`의 합성 레이아웃(저장소의 생성기, 게임 트랙 데이터 아님)을 `bridge/recordings/tracks_rand/`(git 제외)에 씁니다. `tracks/`는 건드리지 않습니다.
+  - endurance 8개(seed 101–108): FS 규정 범위의 무작위 코스(330–480 m, 슬라롬, 헤어핀, 폭 4 m).
+  - skidpad 6개(seed 201–206): 규정 형상은 같고 콘 위치만 다릅니다.
+  - 모든 콘을 축마다 N(0, 0.10 m)로 옮겼습니다. 콘은 정확히 놓이지 않으므로, 경로는 공칭 형상에서 짜고 차는 실제 콘을 피해야 합니다.
+- 실행: `bench.run_job`을 그대로 쓰고, worker 안에서만 `Track.load`·`SkidpadGeometry.load`가 `rand_*` id를 그 폴더에서 읽습니다(bench.py는 건드리지 않음).
+- 조건:
+  - endurance: 명목, 그립 −5 %, 앞 그립 −5 %, 지연 +1 프레임, 위치 잡음 mid, 위치 지연 4 프레임.
+  - skidpad: 명목, 그립 −5 %, 지연 +1, 인지 mid online(콘 검출 → 지도 → 코스 맞춤을 달리면서), real mid, real high(인지 + 위치 잡음 + 바퀴 신호 없음 + 온라인 재적합).
+  - 인지 조건은 bench에서 skidpad·accel만 지원합니다.
+- 차량 변형: 액추에이터 없음 / EPS 예시 프로파일. 그립·지연 변형은 위 조건에 들어 있습니다.
+- 후보와 params(튜닝 없음, ACL용 params 그대로):
+  - MPC: A4 기본값, endurance a14, skidpad 세트 C.
+  - trim: endurance `trim_fc_a14`, skidpad 세트 C.
+  - 모두 `est=st`이고, EPS 회차는 `est_delay=2`입니다.
+- 명령:
+  ```powershell
+  pixi run python apps/laplab/mpc/randeval.py gen --endurance 101-108 --skidpad 201-206 --jitter 0.10
+  pixi run python apps/laplab/mpc/randeval.py run --out a4_rand_endu --layouts endu --conds "nominal,grip x0.95,..." --cand "..." --workers 2
+  pixi run python apps/laplab/mpc/randeval.py report bridge/recordings/bench/a4_rand_endu/results.json --group
+  ```
+  전체 명령은 `data/notes/mpc_a4/rand_runs.sh`(git 제외)에 있습니다.
+
+### 11.5 결과: 무작위 레이아웃 (DynEnv v2, 2 worker, 다른 에이전트와 CPU 공유)
+
+**endurance** (레이아웃 8개 × 조건 6개 = 후보당 48회, `bench/a4_rand_endu/`):
+
+| 후보 | DNF | 회차당 콘 평균 / p90 / 최대 | 콘이 난 회차 | 폴백 최대 | 같은 레이아웃 명목 대비 시간 중앙값 (p90) |
+|---|---|---|---|---|---|
+| MPC | 0 % | 0.25 / 1 / 3 | 19 % | 0.1 % | +0.5 % (+1.5 %) |
+| trim a14 | 0 % | 0.44 / 2 / 3 | 23 % | 0 | +0.2 % (+0.7 %) |
+| MPC + EPS | **0 %** | 1.33 / 4 / 5 | 46 % | 0.1 % | +0.4 % (+1.1 %) |
+| trim a14 + EPS | **62 %** (이탈) | 6.46 / 10 / 15 | 100 % | 0 | |
+
+- 명목 시간은 MPC가 trim보다 레이아웃마다 0.6–2.0 % 느립니다(중앙값 +0.9 %). 기록이 아니라 강건성이 목적이라 이 차이는 그대로 둡니다.
+- EPS를 씌우면 MPC는 이탈 없이 10.1 %(8.4–11.1 %) 느려지고, trim은 48회 중 30회 이탈합니다. ACL에서 본 차이(11.3)가 새 레이아웃에서도 유지됩니다.
+- 다만 ACL에서 EPS MPC는 콘 0이었는데, 무작위 레이아웃에서는 회차당 1.33개입니다. 콘은 레이아웃 106·108(그리고 102·101)에 몰립니다. 이 레이아웃들은 trim도 콘을 치는 곳이라, 좁은 연속 코너에서 EPS 변화율 상한(0.7)이 아직 느슨한지가 다음 점검 대상입니다.
+- MPC 폴백은 슬랙 0회, 계산 시간 초과 8 프레임뿐입니다.
+
+**skidpad** (레이아웃 6개 × 조건 6개 = 후보당 36회, `bench/a4_rand_skid/`):
+
+| 후보 | 명목, 그립 −5 %, 지연 +1 (18회) | 인지 mid online (6회) | real mid (6회) | real high (6회) |
+|---|---|---|---|---|
+| MPC 세트 C | DNF 0, 콘 0 | DNF 0, 콘 0 | DNF 0, 콘 9, 폴백 중앙값 2.7 % (최대 17 %) | DNF 6 (지도 실패 4) |
+| trim C | DNF 0, 콘 0 | DNF 0, 콘 0 | DNF 0, 콘 0 | DNF 4 (모두 지도 실패) |
+| MPC + EPS | DNF 1 (hang 뒤 trim), 콘 5 | DNF 0, 콘 0 | DNF 0, 콘 1, 폴백 ≤ 0.1 % | DNF 4 (모두 지도 실패), 콘 25 |
+| trim C + EPS | DNF 18/18 | DNF 6/6 | DNF 6/6 | DNF 6/6 |
+
+- **real high의 DNF 대부분은 제어가 아니라 인지 문제입니다.** 레이아웃 203–206에서는 온라인 지도가 엉뚱한 원에 맞춰져(중심 오차 11–13 m, 재적합 2회에서 멈춤) 네 후보 모두 이탈했습니다. 제어기 비교에서는 빼야 하고, 인지 쪽(코스 맞춤의 오맞춤 거부)으로 넘길 결과입니다.
+- **MPC는 위치 잡음에 trim보다 약합니다.** real mid(위치 RMS 약 0.6 m, 바퀴 신호 없음)에서 trim C는 콘 0인데, MPC는 레이아웃 201·204에서 슬랙 폴백 17 %와 콘 3·6개를 냈습니다. real high의 201·202에서는 폴백 52–74 %로 이탈했습니다. 흔들리는 상태 추정이 코리도·슬립 제약을 매 프레임 위반하게 만들고, 그때 trim으로 넘어가는 전환이 콘을 칩니다. 같은 조건에서 MPC + EPS(`est_delay` 2, 지연 상태, 변화율 상한)는 real mid 폴백이 0.1 % 이하였습니다. 어느 요소가 효과를 내는지는 아직 나누지 않았습니다.
+- **trim C + EPS는 무작위 skidpad에서 한 번도 완주하지 못했습니다**(ACL에서는 12회 중 2회 이탈). 콘 위치가 0.1 m 흔들린 것만으로 경계를 넘습니다.
+- **hang**: 무작위 skidpad MPC 72회 중 4회에서 한 번의 계산이 hang 기한을 넘었습니다(CPU 97 % 공유 중). 그 뒤로는 설계대로 에피소드 끝까지 trim으로 가는데, EPS가 있으면 trim이 버티지 못해 이탈 1회가 났습니다. 실차의 계산기도 여유가 없을 수 있으므로, hang 뒤 새 솔버로 MPC를 다시 켜는 복귀 경로가 다음 일입니다.
+- 명목 시간: MPC 세트 C가 trim C보다 0.7 % 느리고, EPS는 MPC에 +1.1 %입니다.
+
+정리하면, 액추에이터가 느릴 때(EPS)는 MPC가 trim보다 확실히 강건하고, 위치·인지 잡음이 클 때는 trim이 MPC보다 강건합니다. 실차로 가기 전에 볼 것은 (1) 잡음 상태에서의 MPC 슬랙 폴백(상태 필터나 제약 여유), (2) hang 복귀, (3) 인지 지도의 오맞춤 거부입니다.
+
+### 11.6 G1b: 게임 강건성 확인 (튜닝 격자 없음)
+
+목적은 기록이 아니라 확인입니다. A4 MPC(지연 상태, 속도 상한 두 가지)가 게임에서 G1처럼 안전한지, 가상 액추에이터(EPS 예시 프로파일)를 씌워도 버티는지, t00080 params에서 폴백이 1 % 아래인지 봅니다. 설정은 모두 고정이고 회차 사이에 바꾸지 않습니다.
+
+준비:
+- 게임 잠금(`bridge/recordings/.game.lock`)이 비어 있을 때. relay, ACL Proving Ground `all`, Practice. 다른 오프라인 작업은 2 worker 이하.
+- 솔버 빌드 캐시가 `<저장소>/data/build/acados`로 옮겨졌고 A4는 정식화가 바뀌었으므로(NX 9), 슬롯 전에 한 번 빌드와 적합 캐시를 만듭니다.
+  ```powershell
+  pixi run python -c "import sys; sys.path.insert(0, 'apps/laplab'); from mpc.ocp import MpcConfig, ensure_built; print(ensure_built(MpcConfig()))"
+  pixi run python apps/laplab/mpc/evaluate.py fit --models driver
+  ```
+- params(`bridge/recordings/mpc/g1b/`, git 제외): `skid_mpc.json`, `endu_mpc.json`(a14), `skid_C.json`, `endu_trim.json`(t00080)은 G1 파일 그대로이고, `endu_mpc_t80.json`은 t00080 params + G1 안전 설정입니다. A4 기본값(`mpc_steer_tau` −1, `mpc_rate_frac` 0.7, `mpc_vref_reach` 1)은 코드 기본값이라 파일에 없습니다. 게임 조향은 거의 이상적이라 액추에이터 없이는 지연 상태가 꺼지고(v2 컴플라이언스 < 0.025 s), 변화율 상한도 걸리지 않습니다. 게임에서 바뀌는 것은 도달 가능 속도 상한뿐입니다.
+- EPS 회차는 `act_profile=docs/profiles/fs_eps_example.json`(지어낸 값)입니다. 액추에이터가 드라이버 바깥에서 명령을 늦추고, MPC는 `set_actuator`로 변화율·지연·지연 상태를 받습니다.
+
+회차 (한 줄 = 한 명령, 모두 `--agent g1b`):
+
+```powershell
+# 1. skidpad MPC, 액추에이터 없음, 3회 (G1 19.17-19.18 s, 콘 0과 같은지)
+pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --episodes 3 --cand "name=mpc,driver=mpc.driver:make,params=bridge/recordings/mpc/g1b/skid_mpc.json,transitions=clothoid" --record g1b_skid_mpc --agent g1b
+# 2. skidpad MPC + EPS, 3회
+pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --episodes 3 --cand "name=mpc_eps,driver=mpc.driver:make,params=bridge/recordings/mpc/g1b/skid_mpc.json,transitions=clothoid,act_profile=docs/profiles/fs_eps_example.json" --record g1b_skid_mpc_eps --agent g1b
+# 3. skidpad trim C + EPS, 2회 (같은 액추에이터에서의 기준)
+pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --episodes 2 --cand "name=C_eps,driver=trim,params=bridge/recordings/mpc/g1b/skid_C.json,transitions=clothoid,act_profile=docs/profiles/fs_eps_example.json" --record g1b_skid_trim_eps --agent g1b
+# 4. endurance MPC (a14), 액추에이터 없음, 2회 (G1 31.76-31.77 s, 콘 0)
+pixi run python apps/laplab/drive.py --env ros --event circuit:acl_proving_ground-all --episodes 2 --cand "name=mpc,driver=mpc.driver:make,fc=on,params=bridge/recordings/mpc/g1b/endu_mpc.json" --record g1b_endu_mpc --agent g1b
+# 5. endurance MPC (a14) + EPS, 3회
+pixi run python apps/laplab/drive.py --env ros --event circuit:acl_proving_ground-all --episodes 3 --cand "name=mpc_eps,driver=mpc.driver:make,fc=on,params=bridge/recordings/mpc/g1b/endu_mpc.json,act_profile=docs/profiles/fs_eps_example.json" --record g1b_endu_mpc_eps --agent g1b
+# 6. endurance MPC on t00080 params, 3회 (DynEnv 명목 폴백 0.3 %)
+pixi run python apps/laplab/drive.py --env ros --event circuit:acl_proving_ground-all --episodes 3 --cand "name=mpc_t80,driver=mpc.driver:make,fc=on,params=bridge/recordings/mpc/g1b/endu_mpc_t80.json" --record g1b_endu_mpc_t80 --agent g1b
+# 7. endurance trim t00080 + EPS, 1회 (기준; DynEnv에서는 a14 trim이 EPS로 12회 중 10회 이탈)
+pixi run python apps/laplab/drive.py --env ros --event circuit:acl_proving_ground-all --episodes 1 --cand "name=T_eps,driver=trim,fc=on,params=bridge/recordings/mpc/g1b/endu_trim.json,act_profile=docs/profiles/fs_eps_example.json" --record g1b_endu_trim_eps --agent g1b
+```
+
+그 구성을 멈추는 기준(시뮬레이션이라 안전 문제가 아니라 데이터 가치 기준):
+- DNF가 한 번 나거나, 한 회차 콘이 3개 이상이거나, 폴백이 5 % 이상이면 그 줄의 남은 회차는 돌리지 않습니다. 이 결과 자체가 기록할 결과입니다.
+
+통과 기준 (강건성):
+
+| 항목 | 기준 |
+|---|---|
+| 1, 4 (A4, 액추에이터 없음) | G1과 같음: DNF 0, 콘 0, 시간 차 ±0.2 s 이내, 폴백 < 0.5 % |
+| 2, 5 (MPC + EPS) | DNF 0, 회차당 콘 ≤ 1, 폴백 < 1 %, 시간이 1·4보다 +10 % 이내 (DynEnv: skidpad +0.7 %, endurance +9 %) |
+| 6 (t00080 params) | DNF 0, 폴백 < 1 %, 회차당 콘 ≤ 1 |
+| 3, 7 (trim + EPS) | 기준선이라 통과 기준 없음. MPC + EPS와 DNF·콘·변화율 포화 비율을 나란히 적음 |
+
+기록할 것: 결과 줄(시간, 콘, DNF 이유), 에피소드의 `act`(조향 지연 RMS, 변화율 포화 비율), MPC 프레임 로그(`status`, `why`, `slack`, `solve_ms`, `wall_ms`, `alpha_f_pred`, `v_ref`, `vx`), 프레임 로그의 `log__act_cmd_steer`(드라이버 명령)와 `cmd`(액추에이터를 지난 명령). 슬롯 뒤 같은 7개 줄을 DynEnv v2에서 `drive.py --env dyn:bridge/recordings/models/ucm_2016_dyn_v2.json`으로 한 번씩 돌려 게임과 나란히 둡니다.

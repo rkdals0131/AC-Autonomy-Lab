@@ -260,6 +260,45 @@ class TestDriverTiming(unittest.TestCase):
         self.assertLessEqual(drv.cfg.ddelta_max, drv.cfg0.ddelta_max)
         self.assertEqual(drv.sol.bounds, (drv.cfg.ddelta_max, drv.cfg.dfx_max))
         self.assertGreater(drv.trim.params["tr_steer_rate"], 0.0)
+        # first-order steering lag of the profile -> the OCP's delta_a state; the speed target follows the rate
+        self.assertEqual(drv.lag[0], 1.0)
+        self.assertAlmostEqual(1.0 / drv.lag[1], 0.05)
+        self.assertIsNotNone(drv.steer_rate)
+
+    def test_lag_state_and_speed_caps(self):
+        """A4: delta_a follows the command (model and driver estimate); rate cap; reachable speed target."""
+        from mpc.refs import rate_cap
+        st = initial_st(dyn_defaults())
+        P = {**st.as_dict(), "w_lag": 1.0, "k_lag": 20.0}
+        x = np.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.1, 0.0, 0.0])
+        T = model_st.st_terms(x, [0.0, 0.0], P, 0.0, NP)
+        self.assertAlmostEqual(T["xdot"][8], 2.0)              # k_lag (delta - delta_a)
+        self.assertAlmostEqual(T["delta_t"], 0.0)              # the tyre sees the actual angle
+        P0 = {**P, "w_lag": 0.0}
+        self.assertAlmostEqual(model_st.st_terms(x, [0.0, 0.0], P0, 0.0, NP)["delta_t"], 0.1)
+        env, course, path, drv = self._driver()
+        drv.params["mpc_steer_tau"] = 0.1
+        drv.lag = drv._lag()
+        drv.reset()
+        o = env.reset(*course.start_pose(path))
+        drv.last = Command(steer=0.5, throttle=0.0, brake=0.0)
+        drv.delta_a = 0.0
+        x0, _ = drv.x0_from(o)
+        self.assertGreater(x0[8], 0.0)
+        self.assertLess(x0[8], x0[6])
+        drv.params["mpc_steer_tau"] = 0.01                      # below TAU_MIN_S: no lag
+        self.assertEqual(drv._lag()[0], 0.0)
+        # rate cap: a tighter rate limit caps more; none where the path is straight
+        prof = np.full(path.n, 30.0)
+        c_fast, c_slow = rate_cap(path, 3.0, 0.7, 1.5, 0.0, prof), rate_cap(path, 0.3, 0.7, 1.5, 0.0, prof)
+        fin = np.isfinite(c_slow)
+        self.assertTrue(fin.any())
+        self.assertTrue(np.all(np.where(np.isfinite(c_fast), c_fast, 1e9)[fin] >= c_slow[fin] - 1e-6))
+        # reachable speed: non-decreasing from v0, + the margin
+        v = drv._v_reach(5.0)
+        self.assertAlmostEqual(v[0], 5.0 + drv.params["mpc_vref_reach"])
+        self.assertTrue(np.all(np.diff(v) >= 0.0))
+        self.assertLess(v[-1], 5.0 + 1.0 + 2.05 * 15.0)
 
     def test_shadow_takes_executed_command(self):
         env, course, path, drv = self._driver()
@@ -340,3 +379,30 @@ class TestOcpOval(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRandEval(unittest.TestCase):
+    """randeval (A4): trackgen layouts written to a folder of their own load through make_course; the report
+    counts DNFs and cones per candidate. Synthetic layouts only (tools/trackgen), in a temporary folder."""
+
+    def test_layouts_and_report(self):
+        import tempfile
+
+        from mpc import randeval as RE
+        with tempfile.TemporaryDirectory() as d:
+            old = RE.RAND_DIR
+            RE.RAND_DIR = Path(d)
+            try:
+                tid_e = RE.gen_layout("endu", 7, 0.1, Path(d))
+                tid_s = RE.gen_layout("skid", 7, 0.1, Path(d))
+                RE._patch()
+                env = DynEnv(dyn_defaults())
+                ce = make_course(tid_e, env.vehicle, event="circuit", driver="trim")
+                cs = make_course(tid_s, env.vehicle, event="skidpad", driver="trim")
+                self.assertGreater(ce.path(default_params()).length, 300.0)
+                self.assertGreater(len(cs.path(default_params()).s), 10)
+            finally:
+                RE.RAND_DIR = old
+        rows = [{"candidate": "a", "layout": "x", "condition": "nominal", "status": "ok", "time": 30.0, "cones": 0},
+                {"candidate": "a", "layout": "x", "condition": "grip", "status": "dnf", "reason": "off", "cones": 2}]
+        self.assertIn("1 (50 %)", RE.report(rows))

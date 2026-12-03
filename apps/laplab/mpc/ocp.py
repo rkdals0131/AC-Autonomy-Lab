@@ -7,7 +7,7 @@
     X, U = sol.x, sol.u
     sol.close()                           # unloads the DLL (Windows keeps a loaded DLL locked)
 
-OCP: x = [s, n, mu, vx, vy, r, delta, Fx], u = [delta_dot, Fx_dot]; dynamics model_st.st_terms with the path
+OCP: x = [s, n, mu, vx, vy, r, delta, Fx, delta_a], u = [delta_dot, Fx_dot] (delta: commanded, delta_a: actual wheel angle, A4); dynamics model_st.st_terms with the path
 curvature kappa(s) = kappa0 + dkappa (s - s_hat) per node (linearized around the node's predicted arc length).
 Cost (nonlinear least squares, Gauss-Newton): lateral offset, course angle error mu + atan(vy / vx), speed error
 vs v_ref, yaw rate error vs vx kappa, input rates. Soft constraints (L1 + small L2 slack penalties) at the
@@ -53,9 +53,11 @@ from mpc.model_st import ST_NAMES, StParams, casadi_ops, st_terms  # noqa: E402
 
 STAGE_NAMES = ["kappa0", "dkappa", "s_hat", "c_corr", "hw_corr", "v_ref", "lam", "alim_f", "alim_r", "p_drive"]
 DIST_NAMES = ["dax", "day", "dr"]       # disturbance accelerations (offset-free tracking), constant over the horizon
-P_NAMES = ST_NAMES + STAGE_NAMES + DIST_NAMES
-NX, NU = 8, 2
-IX = {k: i for i, k in enumerate(["s", "n", "mu", "vx", "vy", "r", "delta", "Fx"])}
+LAG_NAMES = ["w_lag", "k_lag"]          # steering lag (A4): weight 0/1 of the lagged wheel angle, 1 / time constant
+P_NAMES = ST_NAMES + STAGE_NAMES + DIST_NAMES + LAG_NAMES
+NX, NU = 9, 2
+IX = {k: i for i, k in enumerate(["s", "n", "mu", "vx", "vy", "r", "delta", "Fx", "delta_a"])}
+LAG_OFF = (0.0, 20.0)                   # w_lag, k_lag without a lag (delta_a integrates harmlessly)
 NH = 6
 STATUS_BAD_INPUT = -3                   # solve() refused: non-finite initial state, parameters or guess
 STATUS_HUNG = -4
@@ -71,7 +73,7 @@ def _build_root() -> Path:
 
 
 BUILD_ROOT = _build_root()
-FORMULATION_VERSION = 1
+FORMULATION_VERSION = 2
 
 
 def default_time_steps() -> tuple:
@@ -137,7 +139,7 @@ def placeholder_params() -> np.ndarray:
     st = model_st.initial_st(default_params())
     stage = {"kappa0": 0.0, "dkappa": 0.0, "s_hat": 0.0, "c_corr": 0.0, "hw_corr": 2.0, "v_ref": 10.0, "lam": 0.9,
              "alim_f": 0.15, "alim_r": 0.15, "p_drive": 60000.0}
-    return np.concatenate([st.vector(), [stage[k] for k in STAGE_NAMES], np.zeros(len(DIST_NAMES))])
+    return np.concatenate([st.vector(), [stage[k] for k in STAGE_NAMES], np.zeros(len(DIST_NAMES)), LAG_OFF])
 
 
 def build_ocp(cfg: MpcConfig, name: str, export_dir: Path):
@@ -148,7 +150,7 @@ def build_ocp(cfg: MpcConfig, name: str, export_dir: Path):
     u = ca.SX.sym("u", NU)
     p = ca.SX.sym("p", len(P_NAMES))
     P = {k: p[i] for i, k in enumerate(P_NAMES)}
-    s, n, mu, vx, vy, r, delta, Fx = (x[i] for i in range(NX))
+    s, n, mu, vx, vy, r, delta, Fx = (x[i] for i in range(8))
     kappa = P["kappa0"] + P["dkappa"] * (s - P["s_hat"])
     T = st_terms(x, u, P, kappa, M)
     model = AcadosModel()
@@ -202,7 +204,7 @@ def build_ocp(cfg: MpcConfig, name: str, export_dir: Path):
     ocp.cost.W_e = cfg.w_term * np.diag([cfg.w_n, cfg.w_chi, cfg.w_v, cfg.w_r])
 
     c = ocp.constraints
-    c.x0 = np.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0])
+    c.x0 = np.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     c.idxbu = np.array([0, 1])
     c.lbu = np.array([-cfg.ddelta_max, -cfg.dfx_max])
     c.ubu = np.array([cfg.ddelta_max, cfg.dfx_max])
@@ -349,6 +351,7 @@ class MpcSolver:
         self.t_nodes = cfg.node_times()
         self.veh = None
         self.dist = np.zeros(len(DIST_NAMES))
+        self.lag = np.array(LAG_OFF)      # (w_lag, k_lag), runtime (driver: mpc_steer_tau)
         self.grip = 1.0                   # friction scale on the fitted model (online grip estimate)
         self.dead = False                 # not usable any more: a guarded solve did not return in time (hung) or a
         self.hung = False                 # NaN QP retired it (the call after one has hung HPIPM)
@@ -408,7 +411,8 @@ class MpcSolver:
         P[:, len(ST_NAMES):len(ST_NAMES) + 6] = stage
         n0 = len(ST_NAMES) + 6
         P[:, n0:n0 + 4] = self._lim_stage
-        P[:, n0 + 4:] = self.dist
+        P[:, n0 + 4:n0 + 4 + len(DIST_NAMES)] = self.dist
+        P[:, n0 + 4 + len(DIST_NAMES):] = self.lag
         return P
 
     # ------------------------------------------------------------------ solve
