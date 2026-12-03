@@ -56,5 +56,72 @@ class CommitExecutedTest(unittest.TestCase):
         self.assertEqual(d.est.cmds[-1][0], 0.2)
 
 
+class _Course:
+    def __init__(self, tag):
+        self.tag = tag
+
+    def path(self, params):
+        return ("path", self.tag)
+
+
+class _Mapper:
+    def __init__(self):
+        self.n = 0
+
+    def cones(self):
+        self.n += 1                   # the map grows every call: every refit_s a refit
+        return [(0.0, 0.0)] * self.n, ["b"] * self.n, None
+
+
+class _Estimator:
+    def __init__(self):
+        self.k = 0
+
+    def build(self, cones, labs, pose0, refine=True):
+        self.k += 1
+        return _Course(self.k), None
+
+
+class _TwoArg:
+    stop_mode = False
+
+    def __init__(self):
+        self.calls = []
+
+    def set_path(self, path, course=None):
+        self.calls.append((path, course))
+
+    def act(self, o):
+        return Command()
+
+
+class _OneArg(_TwoArg):
+    def set_path(self, path):
+        self.calls.append((path,))
+
+
+class RefitSwapTest(unittest.TestCase):
+    def _run(self, inner):
+        from perception import OnlineRefit
+        d = OnlineRefit(inner, _Estimator(), _Mapper(), {}, (0.0, 0.0, 0.0), refit_s=0.5)
+        for k in range(5):
+            d.act(Obs(t=0.5 * k, x=0.0, y=0.0, yaw=0.0, vx=1.0))
+        return d
+
+    def test_set_path_gets_the_new_course(self):
+        inner = _TwoArg()
+        d = self._run(inner)
+        self.assertEqual(d.refits, 4)
+        self.assertEqual([c[0] for c in inner.calls], [("path", k) for k in range(1, 5)])
+        self.assertEqual([c[1].tag for c in inner.calls], [1, 2, 3, 4])
+        self.assertIs(inner.calls[-1][1], d.course)
+
+    def test_one_argument_set_path(self):
+        inner = _OneArg()
+        d = self._run(inner)
+        self.assertEqual(d.refits, 4)
+        self.assertEqual(inner.calls, [(("path", k),) for k in range(1, 5)])
+
+
 if __name__ == "__main__":
     unittest.main()

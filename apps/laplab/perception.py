@@ -488,9 +488,22 @@ class OnlineMapping:
         self.mapper.add(det, lab, est_pose)
 
 
+def _takes_two(fn) -> bool:
+    """True when fn accepts a second positional argument (set_path(path, course) vs set_path(path))."""
+    import inspect
+    try:
+        ps = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind is p.VAR_POSITIONAL for p in ps):
+        return True
+    return len([p for p in ps if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]) >= 2
+
+
 class OnlineRefit:
     """Driver wrapper: every refit_s refits the course on the growing map and swaps the driver's path in place
-    (PathDriver family: track + speed profile; other drivers: set_path(path) if they have it)."""
+    (PathDriver family: track + speed profile; other drivers: set_path(path, course) if they have it, so e.g. an
+    MPC's corridor follows the new cone map; a set_path that takes one argument gets set_path(path))."""
 
     def __init__(self, driver, estimator: CourseEstimator, mapper: ConeMapper, params: dict,
                  pose0: tuple[float, float, float], refit_s: float = 1.0):
@@ -527,17 +540,20 @@ class OnlineRefit:
                 self.n_cones = len(cones)
                 try:
                     course, _ = self.est.build(cones, labs, self.pose0, refine=True)
-                    self._swap(course.path(self.params))
+                    self._swap(course.path(self.params), course)
                     self.course = course
                     self.refits += 1
                 except (ValueError, np.linalg.LinAlgError):
                     self.failures += 1
         return self.inner.act(o)
 
-    def _swap(self, path) -> None:
+    def _swap(self, path, course=None) -> None:
         d = self.inner
         if hasattr(d, "set_path"):
-            d.set_path(path)
+            if course is not None and _takes_two(d.set_path):
+                d.set_path(path, course)
+            else:
+                d.set_path(path)
             return
         d.track = path
         d.profile = d._profile(path, d.params)
