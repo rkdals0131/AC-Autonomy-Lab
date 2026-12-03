@@ -1,0 +1,326 @@
+"""Policy contract (docs/09_policy_contract.md): observation builder, action conversion, ONNX export / metadata /
+PolicyDriver, datasets. Synthetic tracks and the synthetic DynEnv defaults only."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "apps" / "laplab"))
+
+from driver import Command, Obs, PathDriver, VehicleInfo, default_params  # noqa: E402
+from dynenv import DynEnv  # noqa: E402
+from estimator import StateEstimator, estimator_config  # noqa: E402
+from policy import contract as C  # noqa: E402
+from policy import dataset as D  # noqa: E402
+from track import oval_track  # noqa: E402
+
+try:
+    import onnxruntime  # noqa: F401
+    import torch
+    from policy import export as X
+    from policy.driver import PolicyDriver, factory
+    HAVE_ORT = True
+except ImportError:      # pragma: no cover
+    HAVE_ORT = False
+
+
+def game_format(o: Obs, t_offset: float = 1234.5) -> Obs:
+    """The same state as the relay's Obs would carry it: another clock origin, no wheel signals, gear/rpm from
+    the vehicle state, plain floats from the message."""
+    return Obs(t=o.t + t_offset, x=float(np.float64(o.x)), y=float(o.y), yaw=float(o.yaw), vx=float(o.vx),
+               vy=float(o.vy), yaw_rate=float(o.yaw_rate), gear=3, rpm=7000.0, slip_ratio=None, slip_angle_deg=None,
+               wheel_load_n=None, stamp=None)
+
+
+def drive_dyn(frames: int = 240):
+    """A PathDriver on the oval in DynEnv: (track, obs list, command list, env)."""
+    trk = oval_track()
+    env = DynEnv()
+    drv = PathDriver(trk, env.vehicle, default_params())
+    x0, y0 = trk.point_at(0.0)
+    o = env.reset(x0, y0, float(trk.seg_heading[0]))
+    drv.reset()
+    obs, cmds = [], []
+    for _ in range(frames):
+        c = drv.act(o)
+        obs.append(o)
+        cmds.append(c)
+        o = env.step(c)
+    return trk, obs, cmds, env
+
+
+class ContractTests(unittest.TestCase):
+    def test_layout(self):
+        self.assertEqual(C.OBS_SIZE, 74)
+        self.assertEqual(len(C.OBS_NAMES), C.OBS_SIZE)
+        self.assertEqual(C.OBS_NAMES[C.OBS_PREVIEW_AT], "e_y@0")
+        self.assertEqual(C.OBS_NAMES[C.OBS_EVENT_AT], "event_circuit")
+        self.assertEqual(len(C.obs_layout_hash()), 12)
+        self.assertEqual(C.event_index("launch"), C.EVENTS.index("accel"))
+        with self.assertRaises(ValueError):
+            C.event_index("drag")
+
+    def test_dyn_and_game_format_give_identical_vectors(self):
+        trk, obs, cmds, env = drive_dyn(240)
+        for spec in (None, "st"):
+            h1, h2 = C.ObsHistory(event="circuit"), C.ObsHistory(event="circuit")
+            e1 = StateEstimator(env.vehicle, env.params, estimator_config(spec)) if spec else None
+            e2 = StateEstimator(env.vehicle, env.params, estimator_config(spec)) if spec else None
+            for o, c in zip(obs, cmds):
+                s1 = e1.update(o) if e1 else o
+                s2 = e2.update(game_format(o)) if e2 else game_format(o)
+                v1 = C.build_obs(s1, trk, None, h1)
+                v2 = C.build_obs(s2, trk, None, h2)
+                self.assertTrue(np.array_equal(v1, v2), f"{spec}: {np.abs(v1 - v2).max()}")
+                self.assertEqual(v1.dtype, np.float32)
+                for h, e in ((h1, e1), (h2, e2)):
+                    h.push(c)
+                    if e:
+                        e.commit(c)
+
+    def test_geometry(self):
+        trk = oval_track()
+        x0, y0 = trk.point_at(10.0)
+        h = float(trk.seg_heading[trk.index_at(10.0)])
+        o = Obs(t=0.0, x=x0, y=y0, yaw=h, vx=10.0)
+        v = C.build_obs(o, trk, None, C.ObsHistory(event="skidpad"))
+        pv = v[C.OBS_PREVIEW_AT:C.OBS_EVENT_AT].reshape(len(C.PREVIEW_M), -1)
+        self.assertAlmostEqual(float(pv[0, 0]), 0.0, places=5)
+        self.assertAlmostEqual(float(pv[0, 1]), 0.0, places=5)
+        self.assertAlmostEqual(float(pv[0, 3]), 2.5, places=5)     # oval half width
+        self.assertAlmostEqual(float(pv[0, 4]), 2.5, places=5)
+        self.assertGreater(float(pv[-1, 0]), 1.0)                   # the bend ahead turns left (ccw)
+        self.assertEqual(v[C.OBS_EVENT_AT + 1], 1.0)
+        self.assertEqual(v[C.OBS_EVENT_AT:].sum(), 1.0)
+        # 1 m left of the path: the path point is 1 m to the right of the car
+        nx, ny = -math.sin(h), math.cos(h)
+        v2 = C.build_obs(replace(o, x=x0 + nx, y=y0 + ny), trk, None, C.ObsHistory())
+        self.assertAlmostEqual(float(v2[C.OBS_PREVIEW_AT]), -1.0, places=4)
+        # a corridor object overrides the path widths (right edge is negative: + = left)
+        cor = SimpleNamespace(s=trk.s, left=np.full(trk.n, 1.5), right=np.full(trk.n, -0.5))
+        v3 = C.build_obs(o, trk, cor, C.ObsHistory())
+        pv3 = v3[C.OBS_PREVIEW_AT:C.OBS_EVENT_AT].reshape(len(C.PREVIEW_M), -1)
+        self.assertAlmostEqual(float(pv3[3, 3]), 1.5, places=5)
+        self.assertAlmostEqual(float(pv3[3, 4]), 0.5, places=5)
+        # non-finite input does not leak
+        v4 = C.build_obs(replace(o, vy=float("nan")), trk, None, C.ObsHistory())
+        self.assertTrue(np.all(np.isfinite(v4)))
+
+    def test_acceleration_filter(self):
+        trk = oval_track()
+        h = C.ObsHistory()
+        vx, r = 10.0, 0.5
+        for k in range(60):
+            v = C.build_obs(Obs(t=k * C.DT, x=0.0, y=-15.0, yaw=0.0, vx=vx + 2.0 * k * C.DT, yaw_rate=r), trk, None, h)
+        self.assertAlmostEqual(float(v[3]), 2.0, places=3)          # dvx/dt
+        self.assertAlmostEqual(float(v[4]), (vx + 2.0 * 59 * C.DT) * r, places=3)
+
+    def test_action_conversion(self):
+        c = C.action_to_command([0.3, -0.4], gear_now=1)
+        self.assertEqual((c.steer, c.throttle, c.brake, c.gear), (0.3, 0.0, 0.4, -2))
+        self.assertEqual(C.action_to_command([0.0, 0.5], gear_now=0).gear, 1)
+        self.assertEqual(C.action_to_command([2.0, 2.0]).steer, 1.0)
+        np.testing.assert_allclose(C.command_to_action(Command(steer=-0.2, throttle=0.7, brake=0.1)), [-0.2, 0.6],
+                                   atol=1e-6)
+        h = C.ObsHistory()
+        h.push(Command(steer=0.1, throttle=0.2))
+        h.push([0.3, -0.4])
+        v = C.build_obs(Obs(t=0.0, x=0.0, y=-15.0, yaw=0.0, vx=1.0), oval_track(), None, h)
+        np.testing.assert_allclose(v[C.OBS_HIST_AT:C.OBS_PREVIEW_AT], [0.3, -0.4, 0.1, 0.2, 0.0, 0.0], atol=1e-6)
+
+    def test_metadata_rules(self):
+        m = C.onnx_metadata(C.obs_source("st"), np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE))
+        self.assertEqual(C.metadata_problems(m), [])
+        self.assertEqual(C.estimator_spec_of(m), "st")
+        for k, v in (("contract_version", "2"), ("obs_size", "75"), ("preview_m", "0,5,10"), ("dt", "0.01"),
+                     ("obs_layout", "deadbeef0000"), ("obs_source", "gt"), ("contract", "x")):
+            with self.assertRaises(C.ContractError):
+                C.check_metadata({**m, k: v})
+        with self.assertRaises(C.ContractError):
+            C.check_metadata({k: v for k, v in m.items() if k != "obs_mean"})
+        with self.assertRaises(ValueError):
+            C.obs_source("st+bogus")
+
+
+@unittest.skipUnless(HAVE_ORT, "torch / onnxruntime missing")
+class OnnxTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.manual_seed(0)
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.net = X.PolicyMLP(hidden=(64, 64)).eval()
+        rng = np.random.default_rng(1)
+        cls.mean = rng.normal(0, 1, C.OBS_SIZE)
+        cls.std = rng.uniform(0.5, 2.0, C.OBS_SIZE)
+        cls.path = X.export(cls.net, Path(cls.tmp.name) / "p.onnx", cls.mean, cls.std, C.obs_source("none"),
+                            extra={"note": "test"})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_parity_and_metadata(self):
+        res = X.parity(self.net, self.path, self.mean, self.std, verbose=False)
+        self.assertTrue(res["ok"], res)
+        self.assertLessEqual(res["max_abs"], 1e-5)
+        meta = C.read_onnx_metadata(self.path)
+        self.assertEqual(meta["note"], "test")
+        self.assertEqual(meta["obs_layout"], C.obs_layout_hash())
+
+    def test_reject_on_mismatch(self):
+        import onnx
+        for k, v in (("contract_version", str(C.CONTRACT_VERSION + 1)), ("obs_size", "73")):
+            m = onnx.load(str(self.path))
+            for e in m.metadata_props:
+                if e.key == k:
+                    e.value = v
+            bad = Path(self.tmp.name) / f"bad_{k}.onnx"
+            onnx.save(m, str(bad))
+            with self.assertRaises(C.ContractError):
+                PolicyDriver(bad, oval_track(), VehicleInfo())
+        m = onnx.load(str(self.path))
+        del m.metadata_props[:]
+        bare = Path(self.tmp.name) / "bare.onnx"
+        onnx.save(m, str(bare))
+        with self.assertRaises(C.ContractError):
+            PolicyDriver(bare, oval_track(), VehicleInfo())
+
+    def test_inference_timing(self):
+        trk = oval_track()
+        d = PolicyDriver(self.path, trk, VehicleInfo())
+        x = X.random_obs(1, np.random.default_rng(0))[0]
+        for _ in range(200):
+            d.infer(x)
+        ts = []
+        for _ in range(2000):
+            t0 = time.perf_counter()
+            d.infer(x)
+            ts.append(time.perf_counter() - t0)
+        p99 = float(np.percentile(ts, 99)) * 1e3
+        # contract target 0.3 ms; the test allows headroom for a loaded machine
+        self.assertLess(p99, 1.0, f"ORT p99 {p99:.3f} ms")
+
+    def test_policy_drives_dynenv(self):
+        trk = oval_track()
+        env = DynEnv()
+        est = StateEstimator(env.vehicle, env.params, estimator_config("st"))
+        d = factory(self.path, estimator=est)(trk, env.vehicle, default_params(), course=None)
+        x0, y0 = trk.point_at(0.0)
+        o = env.reset(x0, y0, float(trk.seg_heading[0]))
+        d.reset()
+        for _ in range(120):
+            c = d.act(o)
+            self.assertTrue(all(math.isfinite(v) for v in (c.steer, c.throttle, c.brake)))
+            self.assertLessEqual(abs(c.steer), 1.0)
+            o = env.step(c)
+        self.assertTrue(math.isfinite(o.x) and math.isfinite(o.y))
+        self.assertIn("act_steer", d.log)
+        d.stop_mode = True
+        c = d.act(o)
+        self.assertEqual(c.throttle, 0.0)
+        self.assertGreaterEqual(c.brake, 0.6)
+
+    def test_bench_factory(self):
+        import bench
+        f = bench.make_factory("policy.driver:make")
+        old = {k: os.environ.get(k) for k in ("LAPLAB_POLICY_ONNX", "LAPLAB_POLICY_EST")}
+        try:
+            os.environ["LAPLAB_POLICY_ONNX"] = str(self.path)
+            os.environ.pop("LAPLAB_POLICY_EST", None)
+            d = f(oval_track(), VehicleInfo(), default_params(), course=None)
+            self.assertEqual(d.estimator_spec, "none")
+            os.environ["LAPLAB_POLICY_EST"] = "st"
+            with self.assertRaises(C.ContractError):
+                f(oval_track(), VehicleInfo(), default_params(), course=None)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+class DatasetTests(unittest.TestCase):
+    def test_record_index_load(self):
+        trk, obs, cmds, env = drive_dyn(90)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ds"
+            w = D.DatasetWriter(root, teacher="path:default", obs_source=C.obs_source("st"), prefix="w0",
+                                shard_frames=100)
+            for ep, cond in ((0, "nominal"), (1, "grip x0.95"), (2, "nominal")):
+                rec = D.DatasetRecorder(w, trk, None, "circuit", env.vehicle, env.params, "st", cond=cond, ep=ep,
+                                        teacher="trim")
+                for o, c in zip(obs, cmds):
+                    shadow = Command(steer=c.steer * 0.5, throttle=c.throttle, brake=c.brake)
+                    rec.on_frame(o.t, o, o, c, {"trim": shadow}, {"stop_mode": False})
+                rec.on_frame(obs[-1].t + C.DT, obs[-1], obs[-1], cmds[-1], {"trim": cmds[-1]}, {"stop_mode": True})
+                rec.finish()
+            w.close()
+            self.assertEqual(len(list(root.glob("shard_*.npz"))), 2)      # flushed after episodes 1 and 2
+            meta = D.index_dataset(root)
+            self.assertEqual((meta["frames"], meta["episodes"]), (270, 3))
+            ds = D.load_dataset(root)
+            self.assertEqual(len(ds), 270)
+            self.assertEqual(ds.obs.shape, (270, C.OBS_SIZE))
+            self.assertEqual(int(ds.done.sum()), 3)
+            self.assertEqual(sorted(ds.conds), ["grip x0.95", "nominal"])
+            self.assertEqual(ds.conds[ds.cond[100]], "grip x0.95")
+            np.testing.assert_allclose(ds.act_teacher[:, 0], 0.5 * ds.act_exec[:, 0], atol=1e-6)
+            self.assertAlmostEqual(float(ds.t[0]), 0.0)
+            mean, std = ds.stats()
+            self.assertEqual(mean.shape, (C.OBS_SIZE,))
+            # recorded obs = build_obs of the estimator output, as the deployed driver would see it
+            est = StateEstimator(env.vehicle, env.params, estimator_config("st"))
+            h = C.ObsHistory(event="circuit")
+            for k in range(5):
+                v = C.build_obs(est.update(obs[k]), trk, None, h)
+                h.push(cmds[k])
+                est.commit(cmds[k])
+                self.assertTrue(np.array_equal(v, ds.obs[k]))
+            # another contract version is rejected
+            j = json.loads((root / "dataset.json").read_text(encoding="utf-8"))
+            j["contract_version"] = C.CONTRACT_VERSION + 1
+            (root / "dataset.json").write_text(json.dumps(j), encoding="utf-8")
+            with self.assertRaises(C.ContractError):
+                D.load_dataset(root)
+
+    def test_run_episode_hook(self):
+        import inspect
+        from courses import make_course
+        from episode import EpisodeConfig, run_episode
+        if "recorder" not in inspect.signature(run_episode).parameters:
+            self.skipTest("run_episode has no recorder hook yet")
+        env = DynEnv()
+        course = make_course("oval", env.vehicle)
+        path = course.path(default_params())
+        cor = course.corridor(path) if hasattr(course, "corridor") else None
+        with tempfile.TemporaryDirectory() as tmp:
+            w = D.DatasetWriter(Path(tmp) / "ds", teacher="path", obs_source=C.obs_source("st"))
+            rec = D.DatasetRecorder(w, path, cor, course.kind, env.vehicle, env.params, "st", ep=0)
+            res = run_episode(env, PathDriver(path, env.vehicle, default_params()), course.make_timer(path),
+                              course.start_pose(path), EpisodeConfig(traj_hz=0.0), recorder=rec)
+            rec.finish()
+            w.close(index=True)
+            ds = D.load_dataset(Path(tmp) / "ds")
+            self.assertEqual(res["status"], "ok")
+            self.assertGreater(len(ds), 300)
+            self.assertEqual(int(ds.done.sum()), 1)
+            self.assertEqual(int(ds.done[-1]), 1)
+            self.assertGreater(rec.skipped, 0)           # the stop phase is not recorded
+            self.assertTrue(np.all(np.isfinite(ds.obs)))
+            self.assertEqual(float(ds.obs[0, C.OBS_EVENT_AT]), 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

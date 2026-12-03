@@ -1,0 +1,199 @@
+# 주행 정책 계약 `ac-drive-policy` v1 (`apps/laplab/policy/`)
+
+2026-12-03에 정한 규격입니다. 학습 쪽(데이터 수집, BC·DAgger, 내보내기)과 쓰는 쪽(벤치, 섀도, 게임 주행)이 따로 일할 수 있도록 먼저 고정합니다. 자매 프로젝트 ETS2의 계약 C2(`docs/38_policy_contract.md`, `apps/learn/contract.py`)에서 문서를 먼저 쓰는 방식, 한 곳에서 정의하는 `contract.py`, 버전 올림과 불일치 거절, 섀도 기록과 일치 수를 가져왔습니다. 따로 쓰는 `.venv`, 이산·마스크 행동, ONNX를 저장소에 넣는 것은 가져오지 않았습니다.
+
+- 규격을 바꾸려면 **이 문서를 먼저 고치고**, `apps/laplab/policy/contract.py`를 고치고, `CONTRACT_VERSION`을 올립니다.
+- 관측, 행동, 시간 간격, ONNX 이름·모양, 정규화 방식 중 **무엇이든** 바뀌면 버전을 올립니다. 숫자 하나(예: 미리보기 거리 하나)도 마찬가지입니다.
+- 버전이 다른 모델과 데이터셋은 **거절합니다.** 변환하거나 맞춰 쓰지 않습니다.
+
+## 1. 정책이 하는 일
+
+- 60 Hz, 시뮬레이션 프레임마다 한 번 결정합니다(`DT` = 1/60 s).
+- 출력은 연속값 두 개, 조향과 종방향 `[steer, long]`입니다. 기어는 규칙(`PathDriver`와 같음)이 정합니다.
+- 경로(`course.path(params)`)와 코리도(`course.corridor(path)`)는 코스가 줍니다. 정책은 경로를 따라가는 방법과 속도를 정합니다. 경로 계획은 하지 않습니다.
+- 채점 구간이 끝나면(`stop_mode`) 정책의 조향을 쓰고 스로틀 0, 브레이크 0.6 이상으로 섭니다.
+
+## 2. 관측은 언제나 추정기의 출력
+
+정책이 보는 상태는 **언제나 상태 추정기(`estimator.py`)의 출력**입니다. 학습 데이터도 배포도 같습니다(train = deploy).
+
+```text
+env ─▶ (NoisyEnv) ─▶ obs_seen ─▶ StateEstimator.update ─▶ seen ─▶ build_obs ─▶ ONNX ─▶ [steer, long] ─▶ Command
+                                      ▲                                                                    │
+                                      └──────────────── commit(실행된 명령) ◀───────────────────────────────┘
+```
+
+- 어떤 추정기 설정으로 학습했는지는 모델 메타데이터 `obs_source` = `estimator:<spec>`에 남깁니다(`estimator:st`, `estimator:st+filt`, 추정기 없이 학습했다면 `estimator:none`). spec은 `estimator.estimator_config`가 읽는 문자열 그대로입니다.
+- 추정기는 환경의 **공칭** 모델 JSON을 씁니다(섭동은 모름). 벤치의 `est=`와 같습니다.
+- 한 프레임의 호출 순서는 고정입니다.
+
+```python
+seen = est.update(obs_seen)                    # 프레임마다 한 번
+x = build_obs(seen, path, corridor, hist)      # 프레임마다 한 번 (hist의 투영 hint, 미분 필터를 갱신)
+cmd = action_to_command(policy(x), seen.gear, vehicle, seen.rpm)
+hist.push(executed)                            # 실제로 보낸 명령 (섀도에서는 다른 주행기의 명령)
+est.commit(executed)
+```
+
+- `build_obs`는 `Obs`에서 `t, x, y, yaw, vx, vy, yaw_rate`만 읽습니다. 바퀴 신호, 기어, rpm, stamp는 읽지 않습니다. 그래서 DynEnv의 `Obs`와 게임(relay)의 `Obs`가 같은 상태라면 같은 벡터가 나옵니다(시계 원점이 달라도 같음, `tests/python/test_policy.py`).
+- 차의 기준점은 `Obs`의 자세, 즉 base_link(뒤 차축 지면점)입니다.
+
+## 3. 관측 (`float32` 74칸, 물리 단위 그대로)
+
+유한하지 않은 값(NaN, Inf)은 0으로 봅니다. 각 값은 아래 범위로 자릅니다.
+
+| 칸 | 이름 | 내용 | 자름 |
+|---|---|---|---|
+| 0 | `vx` | 차체 x 속도 (m/s) | −10 … 60 |
+| 1 | `vy` | 차체 y 속도 (m/s, `Obs.vy`와 같은 측정점) | ±20 |
+| 2 | `r` | yaw rate (rad/s) | ±5 |
+| 3 | `ax` | 차체 x 가속도 (m/s²) = 저역 통과한 dvx/dt − r·vy | ±40 |
+| 4 | `ay` | 차체 y 가속도 (m/s²) = 저역 통과한 dvy/dt + r·vx | ±40 |
+| 5–10 | `steer_1, long_1, steer_2, long_2, steer_3, long_3` | 실행된 마지막 행동 3개, 최신이 먼저. 에피소드 시작에서는 0 | ±1 |
+| 11–70 | 미리보기 | 12개 거리 × 5칸 (아래) | |
+| 71–73 | `event_circuit, event_skidpad, event_accel` | 종목 one-hot. `launch`는 `accel`로 봄 | 0/1 |
+
+**가속도 필터.** 시간 간격은 측정 시각 차를 프레임 수로 반올림한 값(`round((t − t_prev)/DT)·DT`)입니다. 1/60 s 고정이라 게임 시계의 흔들림이 들어오지 않습니다. 속도 차분을 시정수 0.05 s(`ACC_TAU_S`)의 1차 저역 통과로 거릅니다. 첫 프레임과 12프레임(0.2 s)이 넘는 공백 뒤에는 0에서 다시 시작합니다. 같은 시각의 프레임이 다시 오면 필터 상태를 유지합니다.
+
+**경로 미리보기.** 차의 위치를 경로에 투영한 호 길이 s₀에서 앞으로 `PREVIEW_M` = 0, 1, 2, 3, 5, 7, 10, 14, 19, 25, 32, 40 m 떨어진 12개 점마다 5칸입니다(점 순서대로, 점 안에서는 아래 순서).
+
+| 칸 | 내용 | 자름 |
+|---|---|---|
+| `e_y` | 그 경로점의 차 좌표계 y (m, + = 차의 왼쪽). 0 m 점에서는 차의 경로 이탈 거리의 부호를 바꾼 값 | ±25 |
+| `e_psi` | 경로 방향 − 차의 yaw (rad, ±π로 감음) | |
+| `kappa` | 경로 곡률 (1/m, + = 왼쪽) | ±0.5 |
+| `w_left` | 경로에서 왼쪽 코리도 경계까지 (m, 안쪽이 +) | ±10 |
+| `w_right` | 경로에서 오른쪽 코리도 경계까지 (m, 안쪽이 +) | ±10 |
+
+- 닫힌 트랙은 한 바퀴를 넘으면 감습니다. 열린 경로(Skidpad, Acceleration의 `Route`)는 끝을 넘으면 마지막 방향으로 곧게 이어지고, 시작 앞은 시작점에 붙습니다.
+- 코리도는 `course.corridor(path)` → `Corridor(s, left, right)`(경로에서 m, + = 왼쪽, 따라서 오른쪽 경계는 보통 음수)입니다. `w_right` = −right입니다. 경계는 콘 줄(콘 중심)이므로 차의 반폭과 콘 반지름은 정책이 스스로 빼야 합니다. 코스에 `corridor`가 없으면 경로의 `width_l`/`width_r`를 씁니다(열린 경로의 50 m 자리 값은 10 m로 잘림).
+- Skidpad처럼 같은 자리를 여러 번 지나는 경로에서는 지난 프레임의 투영 위치(`hist.hint`)부터 찾습니다.
+
+**정규화는 모델 안에서 합니다.** `build_obs`는 물리 단위를 냅니다. 학습 데이터의 칸별 평균·표준편차(표준편차 하한 1e-3, 종목 one-hot은 평균 0·표준편차 1로 고정, `Dataset.stats()`)를 내보낼 때 그래프 안에 `(obs − mean)/std`로 넣습니다. 같은 값을 메타데이터에도 적습니다(확인용). 그래서 쓰는 쪽은 정규화를 신경 쓰지 않고 원시 관측을 넣습니다.
+
+## 4. 행동
+
+| 칸 | 이름 | 뜻 |
+|---|---|---|
+| 0 | `steer` | 조향 명령, + 왼쪽. `Command.steer`와 같음 |
+| 1 | `long` | ≥ 0이면 스로틀 = long, 브레이크 0. < 0이면 스로틀 0, 브레이크 = −long |
+
+- 둘 다 [−1, 1]로 자릅니다. 유한하지 않은 출력이 나오면 `[0, −1]`(직진 제동)입니다.
+- 명령 → 행동(라벨, 기록): `long` = throttle − brake를 자른 값.
+- 기어: 기어가 0 이하이고 스로틀 > 0.05면 1단. 자동 변속 차량은 rpm으로 올리고 내립니다(`PathDriver`와 같은 규칙).
+
+## 5. 모델 파일 (ONNX)
+
+| 이름 | 방향 | 자료형·모양 | 내용 |
+|---|---|---|---|
+| `obs` | 입력 | float32 [N, 74] | 원시 관측 |
+| `act` | 출력 | float32 [N, 2] | `[steer, long]` |
+
+- opset 17. TorchScript 내보내기(`dynamo=False`, `verbose=False`; cp949 콘솔에서 dynamo 쪽 진행 출력이 실패함).
+- 메타데이터(`metadata_props`, 모두 문자열):
+
+| 키 | 값 |
+|---|---|
+| `contract` | `ac-drive-policy` |
+| `contract_version` | `1` |
+| `obs_size`, `act_size` | `74`, `2` |
+| `act_names` | `steer,long` |
+| `dt` | `0.016666667` |
+| `preview_m` | `0,1,2,3,5,7,10,14,19,25,32,40` |
+| `events` | `circuit,skidpad,accel` |
+| `obs_layout` | 칸 이름, 행동 이름, dt, 필터 시정수, 자름 범위의 SHA-1 앞 12자리. 버전을 올리지 않고 배치를 바꾼 실수를 잡습니다 |
+| `obs_source` | `estimator:<spec>` |
+| `obs_norm` | `in_graph` |
+| `obs_mean`, `obs_std` | JSON 목록 74개 |
+
+- 그 밖의 키(학습 실행 이름, 교사, 데이터셋)는 자유롭게 더할 수 있습니다. 계약 키와 이름이 겹치면 안 됩니다.
+- **거절 규칙.** `PolicyDriver`는 읽을 때 위 키를 모두 확인합니다. 키가 없거나 하나라도 다르면(`dt`는 1e-6, 미리보기 거리는 1e-9 안) `ContractError`로 거절하고 이유를 모두 적습니다. 입력·출력 이름과 모양도 확인합니다.
+- `obs_source`는 거절 사유가 아닙니다(추정기 비교는 실험일 수 있음). 대신 벤치에서 `LAPLAB_POLICY_EST`를 주면 같아야 합니다(7절).
+- 모델 파일은 `bridge/recordings/models/policy/`(git 제외)에 둡니다. 저장소에 넣지 않습니다.
+
+## 6. 데이터셋
+
+```text
+bridge/recordings/datasets/<name>/
+    dataset.json
+    shard_<prefix>_<k>.npz
+```
+
+| shard 배열 | 자료형·모양 | 내용 |
+|---|---|---|
+| `obs` | float32 [F, 74] | 추정기 출력으로 만든 관측 |
+| `act_teacher` | float32 [F, 2] | 교사가 낼 행동 (라벨) |
+| `act_exec` | float32 [F, 2] | 실제로 실행된 행동. BC에서는 교사와 같고, DAgger에서는 학생이나 섞은 명령 |
+| `ep` | int32 [F] | 에피소드 번호 (데이터셋 안에서 고유) |
+| `cond` | int16 [F] | 이 shard의 `cond_names` 번호 (읽을 때 `dataset.json`의 `conds` 번호로 바꿈) |
+| `done` | uint8 [F] | 에피소드의 마지막 프레임이면 1 |
+| `t` | float32 [F] | 에피소드 시작부터의 시간 (s) |
+| `cond_names` | str [C] | 조건 이름 (벤치 `CONDITIONS`의 이름) |
+| `meta` | str | 쓴 쪽의 머리말 JSON (계약, 버전, 배치, `obs_source`, 교사, prefix) |
+
+- `dataset.json`: `format` = `laplab-dataset/1`, `contract`, `contract_version`, `obs_size`, `act_size`, `obs_layout`, `obs_source`, `teacher`(교사 spec, 예: `trim:<params.json>` 또는 `mpc.driver:make`), `conds`, `frames`, `episodes`, `shards`(파일, 프레임, 에피소드 수), `created`.
+- 에피소드는 shard 하나 안에 있습니다(에피소드가 끝날 때만 shard를 씁니다). 작업 프로세스마다 다른 prefix로 자기 shard를 쓰고, 모두 끝나면 부모가 `index_dataset()`으로 `dataset.json`을 만듭니다. shard끼리 계약·버전·배치·`obs_source`가 다르면 색인을 거절합니다.
+- `load_dataset()`은 `format`, 계약, 버전, 크기, 배치가 다르면 거절합니다.
+- **기록기.** `DatasetRecorder`는 `run_episode(..., recorder=)`의 `on_frame(t, obs_true, obs_seen, cmd, shadows, driver_log)`를 구현합니다. **자기 추정기**(데이터셋의 `obs_source`와 같은 spec, 공칭 모델)를 `obs_seen`으로 돌리고 실행된 명령을 commit하므로, 주행기가 안에서 무엇을 하든 관측은 배포 때의 추정기 출력과 같습니다(테스트로 확인). `teacher="exec"`이면 실행된 명령이 라벨이고, 섀도 이름을 주면 그 섀도 주행기의 명령이 라벨입니다(DAgger). `driver_log["stop_mode"]`가 참인 프레임은 기본으로 기록하지 않습니다.
+
+## 7. 벤치와 Python에서 쓰기
+
+```powershell
+$env:LAPLAB_POLICY_ONNX = "bridge/recordings/models/policy/<name>.onnx"
+$env:LAPLAB_POLICY_EST = "st"            # 선택: 모델의 obs_source와 다르면 거절
+pixi run python apps/laplab/bench.py --suite smoke --cand "name=pol,driver=policy.driver:make,est=st,events=skidpad" ...
+```
+
+- 벤치 후보의 `params`는 숫자만 받으므로 모델 경로는 환경 변수로 줍니다(작업 프로세스가 물려받음).
+- 후보의 `est=`는 모델의 `obs_source` spec과 같아야 합니다. 벤치의 `EstimatedDriver`가 추정기를 돌리고 `PolicyDriver`는 그 출력을 받습니다.
+- Python: `PolicyDriver(model, path, vehicle, course=course, estimator=StateEstimator(...))`처럼 추정기를 직접 넘기면 `PolicyDriver`가 update/commit합니다. `factory(model, **kw)`는 벤치 형식의 factory를 돌려줍니다.
+- 종목은 `course.kind`에서, 코리도는 `course.corridor(path)`에서 가져옵니다(없으면 경로 폭).
+- onnxruntime CPU, 스레드 1개가 기본입니다. `gpu=True`이면 CUDA를 먼저 씁니다(작은 MLP에서는 이득이 없음).
+
+## 8. 섀도 기록과 게이트
+
+**섀도.** 기존 주행기(trim 또는 MPC)가 차를 몰고 정책은 매 프레임 제안만 합니다.
+
+- 추정기는 하나를 같이 씁니다. **실행된 명령**을 commit합니다(지금의 `EstimatedDriver.act`는 자기 주행기의 명령을 commit하므로 섀도 래퍼가 따로 필요합니다).
+- 정책은 `PolicyDriver.propose(seen)` → (명령, 행동, 관측)으로 제안하고, `executed(cmd)`로 실행된 명령을 행동 기록에 넣습니다. 관측의 행동 기록은 실행된 명령이므로 학습 때(BC: 교사가 실행)와 같습니다.
+- 기록은 프레임 로그(`bridge/recordings/frames/`, 계획 3.3)에 정책을 섀도 주행기 `policy`로 넣고, 따로 한 줄 JSON(`policy_shadow.jsonl`)을 씁니다.
+
+```json
+{"t": 12.35, "frame": 741, "obs": [74개], "act": [0.21, 0.63], "cmd": {"steer": 0.21, "throttle": 0.63, "brake": 0.0},
+ "exec": {"source": "trim", "steer": 0.19, "throttle": 0.70, "brake": 0.0},
+ "gate": {"ok": true, "reason": "", "margin_min_m": 0.42, "alpha_f_max_deg": 6.8, "alpha_r_max_deg": 3.1,
+          "steer_dev": 0.02, "long_dev": 0.07},
+ "agree": {"frames": 741, "steer_within_band": 733, "gate_ok": 739}}
+```
+
+- 일치 수: 조향 차이가 대역(0.15) 안인 프레임 수, 게이트를 통과한 프레임 수. 끝에 `summary.json`에 조향 RMSE(정책 − 실행)와 함께 적습니다. G2의 기준은 게임의 섀도 조향 RMSE가 DynEnv의 1.5배 이하입니다.
+
+**게이트(정책이 실제로 몰 때).** 매 프레임 정책의 명령을 쓰기 전에 확인합니다.
+
+1. 정책 명령을 0.5 s(30프레임) 유지한다고 보고 `est.rollout_from_now([cmd] * 30)`로 예측합니다(정책을 30번 다시 돌리는 폐루프 예측은 비싸서 쓰지 않음).
+2. 예측한 모든 상태가 코리도 안: |경로 이탈| ≤ 그 점의 코리도 폭 − 차 반폭 − 여유 0.10 m.
+3. 슬립 한계 아래: 앞 슬립각 ≤ `alpha_pk` + 1°(v1 모델 8.7°), 뒤 슬립각 ≤ `rear_cap`. 모델이 둘이면 작은 한계(min(v0, v1)).
+4. 참조 명령(MPC, 없으면 trim; 섀도로 계속 돌림)과 가까움: |조향 차이| ≤ 0.15, |long 차이| ≤ 0.5.
+5. 하나라도 어기면 그 프레임은 참조 명령을 씁니다(fallback). 한 번 넘어가면 최소 15프레임(0.25 s) 참조로 가고, 6프레임 연속 통과해야 정책으로 돌아옵니다. 넘어간 횟수와 프레임 비율을 기록합니다(G2 기준: 게이트 트립 < 5 %).
+
+## 9. 측정값 (2026-12-03, 이 PC, 게임 실행 중, 낮은 우선순위 프로세스)
+
+| 항목 | p50 | p99 |
+|---|---:|---:|
+| ORT CPU 추론, MLP 64×64 | 0.028 ms | 0.079 ms |
+| ORT CPU 추론, MLP 256×256 | 0.035 ms | 0.103 ms |
+| ORT CPU 추론, MLP 256×256×256 | 0.050 ms | 0.165 ms |
+| `build_obs` (oval, Python) | 0.21 ms | 0.48 ms |
+| `PolicyDriver.act` 전체 (추정기 `st` + `build_obs` + 3×256 추론) | 0.60 ms | 1.30 ms |
+
+- 목표(ORT CPU p99 < 0.3 ms)를 만족합니다. 프레임당 비용의 대부분은 Python 쪽 관측 만들기와 추정기입니다.
+- torch ↔ ONNX 일치: 최대 차이 3–5e-7(기준 1e-5).
+
+## 10. 확인된 것과 정하지 않은 것
+
+- **확인(`tests/python/test_policy.py`):** DynEnv의 `Obs`와 같은 상태의 게임 형식 `Obs`(다른 시계 원점, 바퀴 신호 없음, 다른 기어·rpm)에서 추정기 없이도 `st`를 거쳐도 같은 벡터. 경로 기하(이탈 부호, 코리도 폭, 곡률 방향). 가속도 필터. 행동 ↔ 명령. 메타데이터 불일치 거절(버전, 크기, 미리보기, dt, 배치, 계약 이름, 키 없음). ONNX 일치 ≤ 1e-5. 무작위 MLP를 내보내 `PolicyDriver`로 DynEnv에서 120프레임. 벤치 factory(`policy.driver:make`). 데이터셋 쓰기·색인·읽기, 기록 관측 = 배포 관측, 다른 버전 거절. `run_episode(..., recorder=)` 훅과 `course.corridor(path)`로 oval 한 바퀴 기록(정지 구간 제외; 훅이 없는 버전에서는 건너뜀).
+- 정하지 않은 것:
+  - 정책 출력의 속도 목표나 시간 계획은 없습니다. 속도는 정책이 직접 정합니다.
+  - 슬립각, 바퀴 신호는 관측에 없습니다(게임의 `privileged: false` 조건과 맞추려고). 필요하면 추정기의 슬립각을 칸으로 더하고 버전을 올립니다.
+  - Skidpad의 바퀴 수·구간(어느 원의 몇 번째 바퀴)은 관측에 없고 경로 미리보기로만 압니다.
+  - 섀도 래퍼와 게이트는 이 문서의 규칙만 있고 코드는 G2 전에 만듭니다.
