@@ -53,6 +53,23 @@ class TestShadow(unittest.TestCase):
         self.assertEqual(len(xy_g), len(cones))                  # and every real cone
 
 
+class TestColourVote(unittest.TestCase):
+    def test_hsv_fallback_abstains_below_threshold(self):
+        import perception_color as C
+        import perception_node as N
+        self.assertEqual(N.ConePipeline("front").hsv_min_prob, N.HSV_MIN_PROB)
+        clf = C.ColourClassifier.__new__(C.ColourClassifier)
+        p = np.array([[0.7, 0.2, 0.1], [0.1, 0.85, 0.05]])
+        clf.proba = lambda X: p
+        k, _ = C.ColourClassifier.predict(clf, np.zeros((2, 4)), min_prob=0.8)
+        self.assertEqual(k.tolist(), [-1, 1])
+        from perception_map import GhostAwareMapper
+        m = GhostAwareMapper(min_hits=1)               # map colour: majority vote, unknown ("") is a vote
+        for lab in ("", "", "yellow"):
+            m.add(np.array([[5.0, 0.0]]), [lab], (0.0, 0.0, 0.0))
+        self.assertEqual(m.cones()[1], [""])
+
+
 class TestFeed(unittest.TestCase):
     def test_pose_history(self):
         h = LV.PoseHistory()
@@ -237,6 +254,90 @@ class TestConsumerLoop(unittest.TestCase):
             LV.PerceptionSetup("bag:/x")
         with self.assertRaises(ValueError):
             LV.PerceptionSetup("ros:/x,protocol=survey")
+
+
+class LocalClient(LV.CourseClient):
+    def __init__(self, server):
+        super().__init__()
+        self.server = server
+
+    def send(self, cmd):
+        self.server.reset(cmd["episode"], cmd["stamp"])
+
+
+class SimServerEnv:
+    """Kinematic env + simulated 10 Hz cone sensor feeding a CourseServer (the course node without ROS); each
+    step delivers the server's payloads to the client, through a JSON round trip as on the topic."""
+
+    def __init__(self, env, detector, server, client):
+        self.env, self.det, self.server, self.client = env, detector, server, client
+        self.vehicle = env.vehicle
+        self.next_t = None
+        self.published = []
+
+    def _obs(self, o):
+        import json
+        self.server.pose(o.t, o.x, o.y, o.yaw)
+        if self.next_t is None or o.t >= self.next_t - 1e-9:
+            self.next_t = o.t + 0.1
+            xy, lab = self.det.detect(o.x, o.y, o.yaw)
+            self.server.cones(o.t, xy, lab)
+        out = self.server.step()
+        if out is not None:
+            self.published.append(out)
+            self.client.on_payload(json.loads(json.dumps(out)))
+        return o
+
+    def reset(self, x, y, yaw):
+        self.next_t = None
+        return self._obs(self.env.reset(x, y, yaw))
+
+    def step(self, cmd):
+        return self._obs(self.env.step(cmd))
+
+
+class TestCourseNode(unittest.TestCase):
+    def test_payload_round_trip(self):
+        import perception_course as PCo
+        veh = VehicleInfo()
+        gt = make_course("skidpad_std", veh, event="skidpad", scoring="ksae")
+        est = P.CourseEstimator(gt, veh)
+        c = PCo.course_from_geo(PCo.course_to_geo(gt), est)
+        self.assertEqual(PCo.geo_change(PCo.course_to_geo(gt), PCo.course_to_geo(c)), 0.0)
+        self.assertLess(est.errors(c, default_params())["c_err_m"], 1e-9)
+        q = PCo.fit_quality(gt, P.gt_cones(gt)[0])
+        self.assertLess(q["rms_m"], 0.2)
+
+    def test_server_and_remote_refit_drive(self):
+        import drive
+        import perception_course as PCo
+        veh = VehicleInfo()
+        gt = make_course("skidpad_std", veh, event="skidpad", scoring="ksae")
+        params = default_params()
+        start = gt.start_pose(gt.path(params))
+        server = PCo.CourseServer(gt, veh, look_s=1.0, refit_s=1.0, sensor_x_m=1.6)
+        client = LocalClient(server)
+        det = P.ConeDetector(P.perc_noise("lidar"), *P.gt_cones(gt), np.random.default_rng(0))
+        env = LV.ClientEnv(SimServerEnv(KinematicEnv(), det, server, client), client)
+        payload = LV.look_remote(env, client, start, "ep0")
+        self.assertEqual((payload["phase"], payload["seq"]), ("static", 1))
+        setup = LV.PerceptionSetup("ros:/x,protocol=online,remote=1")
+        course, _, wrap, diag, _ = setup.remote_course(gt, env.vehicle, params, payload, client)
+        self.assertLess(diag["c_err_m"], 0.2)
+        cand = bench.Candidate(name="p", driver="path", params={})
+        sd, gcourse, gpath = drive.build_drivers(cand, [], "skidpad", "skidpad_std", "ksae", env.vehicle, None,
+                                                 est_course=course, wrap=wrap)
+        res = run_episode(env, sd, gcourse.make_timer(gpath), start, EpisodeConfig(traj_hz=0.0))
+        self.assertEqual(res["status"], "ok", res.get("reason"))
+        rf = LV.find_refit(sd.primary)
+        rf.finish()
+        self.assertIsInstance(rf, LV.RemoteRefit)
+        self.assertGreaterEqual(rf.refits, 1)                       # the online payloads were swapped in
+        self.assertLessEqual(rf.refits, client.received - 1)       # at most one swap per online payload
+        self.assertGreater(server.stats["refits"], rf.refits)       # small changes are not published
+        client.reset("ep1", 0.0)                                    # a new episode: the old payloads are ignored
+        client.on_payload({**payload, "seq": 99})
+        self.assertIsNone(client.latest)
 
 
 class TestNodePipeline(unittest.TestCase):

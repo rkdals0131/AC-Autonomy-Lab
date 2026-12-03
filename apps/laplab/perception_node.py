@@ -72,12 +72,16 @@ def sensor_twist(v_base, w_base, mount_t) -> tuple[float, float, float]:
     return v0 - wz * float(mount_t[1]), v1 + wz * float(mount_t[0]), wz
 
 
+HSV_MIN_PROB = 0.8     # docs/17 section 10.9: below it the HSV fallback says unknown (one unknown vote in the map)
+
+
 class ConePipeline:
     """One scan -> (xy (M,2) base_link, colour class (M,) -1..3, score (M,), timing dict ms)."""
 
     def __init__(self, source: str = "front", cam_model: str = "", clf_path: str = "", seed: int = 0,
-                 reject_ghosts: bool = True, providers=None):
+                 reject_ghosts: bool = True, providers=None, hsv_min_prob: float = HSV_MIN_PROB):
         self.source = source
+        self.hsv_min_prob = hsv_min_prob         # HSV fallback abstains (colour unknown) below this probability
         self.rng = np.random.default_rng(seed)
         self.spec = S.LidarSpec.model("os1_64", dropout_near=0.02, dropout_far=0.35)
         self.det = None
@@ -133,7 +137,7 @@ class ConePipeline:
             for j in np.nonzero((cls < 0) & keep)[0]:
                 f = C.patch_features(rgb, C.cone_box(cam, xy[j], out.height[j]))
                 if f is not None:
-                    k, _ = self.clf.predict(f[None], min_prob=0.6)
+                    k, _ = self.clf.predict(f[None], min_prob=self.hsv_min_prob)
                     cls[j] = int(k[0])
             tm["colour"] = 1e3 * (time.perf_counter() - t3)
         large = np.asarray(out.size) == "large" if n else np.zeros(0, bool)
@@ -203,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lidar-hfov", type=float, default=100.0)
     ap.add_argument("--cam-model", default="")
     ap.add_argument("--clf", default="")
+    ap.add_argument("--hsv-min-prob", type=float, default=HSV_MIN_PROB,
+                    help="HSV fallback: below this class probability the colour is unknown")
     ap.add_argument("--no-camera", action="store_true", help="lidar source: no RGB (colour unknown)")
     ap.add_argument("--hz", type=float, default=10.0)
     ap.add_argument("--stats-s", type=float, default=5.0)
@@ -224,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     from perception_data import cloud_to_array, image_to_array
     from perception_sim import quat_to_rot
 
-    pipe = ConePipeline(a.source, a.cam_model, a.clf)
+    pipe = ConePipeline(a.source, a.cam_model, a.clf, hsv_min_prob=a.hsv_min_prob)
     stats = Stats()
     rclpy.init()
     node = rclpy.create_node("perception_cones")

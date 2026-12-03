@@ -447,6 +447,163 @@ def look(env, feed: ConeFeed, start: tuple[float, float, float], look_s: float =
     return (o.x, o.y, o.yaw)
 
 
+class CourseClient:
+    """Driver side of the course node (perception_course.py): sends the reset command, keeps the newest course
+    payload of the current episode. Transport-free core; RosCourseClient puts it on an rclpy node."""
+
+    def __init__(self):
+        self.episode: str | None = None
+        self.latest: dict | None = None
+        self.received = 0
+        self.failed = 0
+        self.lag_s: list[float] = []        # payload stamp -> arrival (pose time of the driver's newest obs)
+        self.now = None
+
+    def send(self, cmd: dict) -> None:       # transport hook
+        raise NotImplementedError
+
+    def reset(self, episode: str, stamp: float) -> None:
+        self.episode, self.latest = str(episode), None
+        self.send({"cmd": "reset", "episode": self.episode, "stamp": float(stamp)})
+
+    def on_payload(self, p: dict) -> None:
+        if p.get("episode") != self.episode:
+            return
+        if p.get("phase") == "failed":
+            self.failed += 1
+            return
+        if self.latest is None or p["seq"] > self.latest["seq"]:
+            self.latest = p
+            self.received += 1
+            if self.now is not None:
+                self.lag_s.append(self.now - float(p["stamp"]))
+
+    def newer(self, seq: int) -> dict | None:
+        return self.latest if self.latest is not None and self.latest["seq"] > seq else None
+
+    def summary(self) -> dict:
+        lag = np.asarray(self.lag_s) * 1e3
+        return {"received": self.received, "failed": self.failed,
+                "lag_ms_p50": round(float(np.median(lag)), 1) if len(lag) else None,
+                "lag_ms_max": round(float(lag.max()), 1) if len(lag) else None}
+
+    def close(self) -> None:
+        pass
+
+
+class RosCourseClient(CourseClient):
+    def __init__(self, node, course_topic: str = "/ac/perception/course", cmd_topic: str = "/ac/perception/course_cmd"):
+        super().__init__()
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+        self.node, self._String = node, String
+        rel = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE)
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.pub = node.create_publisher(String, cmd_topic, rel)
+        self.sub = node.create_subscription(String, course_topic, lambda m: self.on_payload(json.loads(m.data)), latched)
+
+    def send(self, cmd: dict) -> None:
+        self.pub.publish(self._String(data=json.dumps(cmd)))
+
+    def close(self) -> None:
+        for f, x in ((self.node.destroy_subscription, self.sub), (self.node.destroy_publisher, self.pub)):
+            try:
+                f(x)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class ClientEnv:
+    """Env wrapper that records the newest obs time on the CourseClient (payload lag) and the last command."""
+
+    def __init__(self, env, client: CourseClient):
+        self.env, self.client = env, client
+        self.vehicle = env.vehicle
+        self.last_cmd = None
+
+    def __getattr__(self, name):
+        if name == "env":
+            raise AttributeError(name)
+        return getattr(self.env, name)
+
+    def reset(self, x, y, yaw):
+        o = self.env.reset(x, y, yaw)
+        self.client.now = o.t
+        return o
+
+    def step(self, cmd):
+        self.last_cmd = cmd
+        o = self.env.step(cmd)
+        self.client.now = o.t
+        return o
+
+    def release(self):
+        self.last_cmd = None
+        getattr(self.env, "release", lambda: None)()
+
+    def close(self):
+        getattr(self.env, "close", lambda: None)()
+
+
+def look_remote(env, client: CourseClient, start, episode: str, max_s: float = 8.0, settle_s: float = 0.0):
+    """Static protocol with the course node: reset at the start, tell the node (reset command with the obs time),
+    hold the brake until its static course for this episode arrives (or max_s of sim time: ValueError).
+    Returns the payload."""
+    from driver import Command
+    o = env.reset(*start)
+    t0 = o.t
+    while o.t - t0 < settle_s:
+        o = env.step(Command(brake=1.0))
+    client.reset(episode, o.t)
+    t1 = o.t
+    while client.latest is None:
+        o = env.step(Command(brake=1.0))
+        if o.t - t1 > max_s:
+            raise ValueError(f"no course from the course node in {max_s:g} s (failed fits: {client.failed})")
+    return client.latest
+
+
+class RemoteRefit(LiveRefit):
+    """LiveRefit fed by the course node instead of an in-process map: a newer payload starts a worker that builds
+    the course and path and runs the driver's set_path on a copy (PreparedPath); the loop applies it at its next
+    act. est: the driver's CourseEstimator (course options from the GT course; errors() for the diagnostics)."""
+
+    def __init__(self, driver, est: P.CourseEstimator, client: CourseClient, params: dict, pose0, seq0: int = 1,
+                 hold_s: float = 1.0):
+        super().__init__(driver, est, None, params, pose0, refit_s=0.0, background=True)
+        self.client, self.seq, self.hold_s = client, seq0, hold_s
+        self.t_first = None
+
+    def act(self, o):
+        self._collect()
+        if self.t_first is None:
+            self.t_first = o.t
+        p = self.client.newer(self.seq)
+        # hold_s: the payloads that came while the drivers were built wait until the launch is under way (the swap
+        # work shares the GIL with the controller; the newest payload is taken)
+        if (p is not None and self.job is None and not self.inner.stop_mode and o.t - self.t_first >= self.hold_s):
+            self.seq = p["seq"]
+            self._launch_payload(p)
+        return self.inner.act(o)
+
+    def _launch_payload(self, p: dict) -> None:
+        import perception_course as PCo
+        prep = PreparedPath(self.inner)
+        self.pending = None
+
+        def run():
+            t0 = time.perf_counter()
+            try:
+                course = PCo.course_from_geo(p["geo"], self.est)
+                prep.prepare(course.path(self.params), course)
+                self.pending = (prep, course, bool(p.get("limited")))
+            except (ValueError, np.linalg.LinAlgError, KeyError):
+                self.pending = ("fail",)
+            self.work_ms.append((time.perf_counter() - t0) * 1e3)
+        self.job = threading.Thread(target=run, daemon=True)
+        self.job.start()
+
+
 def find_refit(driver, depth: int = 8):
     """The OnlineRefit inside a driver stack (EstimatedDriver / ActuatedDriver / PolicyAdapter wrap it), or None."""
     d = driver
@@ -479,13 +636,33 @@ class PerceptionSetup:
         self.max_step = float(opts.get("max_step", 0.03))
         self.settle_s = float(opts.get("settle_s", 0.0))
         self.static_frac = float(opts.get("static_frac", 0.5))
+        self.remote = opts.get("remote", "0") not in ("0", "false", "no")
+        self.hold_s = float(opts.get("hold_s", 1.0))
         if self.protocol not in ("static", "online"):
             raise ValueError(f"--perception protocol {self.protocol}: static or online")
 
     def describe(self) -> dict:
         return {"topic": self.topic, "protocol": self.protocol, "look_s": self.look_s, "refit_s": self.refit_s,
                 "mapper": self.mapper_kind, "min_conf": self.min_conf, "bg": self.background,
-                "max_step": self.max_step, "settle_s": self.settle_s, "static_frac": self.static_frac}
+                "max_step": self.max_step, "settle_s": self.settle_s, "static_frac": self.static_frac, "remote": self.remote,
+                "hold_s": self.hold_s}
+
+    def remote_course(self, gt_course, vehicle, params: dict, payload: dict, client: CourseClient):
+        """remote=1: (course, path, wrap, map diag, estimator) from the course node's static payload."""
+        import perception_course as PCo
+        est = P.CourseEstimator(gt_course, vehicle)
+        course = PCo.course_from_geo(payload["geo"], est)
+        path = course.path(params)
+        diag = {**payload.get("fit", {}), **est.errors(course, params), "map_cones": payload["quality"]["map_cones"],
+                "quality_rms_m": payload["quality"].get("rms_m"), **self.describe()}
+        pose0 = tuple(payload["pose0"])
+        wrap = None
+        if self.protocol == "online":
+            def wrap(d):
+                rf = RemoteRefit(d, est, client, params, pose0, seq0=int(payload["seq"]), hold_s=self.hold_s)
+                rf.course = course
+                return rf
+        return course, path, wrap, diag, est
 
     def new_mapper(self):
         return make_mapper(self.mapper_kind)

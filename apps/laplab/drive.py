@@ -505,17 +505,29 @@ def _run(args, cands, ros: bool) -> int:
                 feed = None
                 if perc is not None:
                     # --perception: stand at the start and map, fit the course, drive it (refits: OnlineRefit)
-                    from perception_live import FeedEnv, LeaseKeeper, find_refit, look
-                    feed = perc.feed(e.node)
-                    e = FeedEnv(e, feed)
-                    keeper = LeaseKeeper(e)
+                    from perception_live import (ClientEnv, FeedEnv, LeaseKeeper, RosCourseClient, find_refit, look,
+                                                 look_remote)
+                    params0 = {**default_params(), **cands[0].params}
+                    if perc.remote:      # map + course fit in the course node (perception_course.py)
+                        feed = RosCourseClient(e.node)
+                        e = ClientEnv(e, feed)
+                        keeper = None
+                    else:
+                        feed = perc.feed(e.node)
+                        e = FeedEnv(e, feed)
+                        keeper = LeaseKeeper(e)
                     try:
-                        pose0 = look(e, feed, start, perc.look_s, settle_s=perc.settle_s,
-                                     new_mapper=perc.new_mapper)
-                        e.release()      # building the drivers (MPC) can outlast the command lease: disarm first
-                        est_course, _, wrap, pdiag, _ = perc.course(course, e.vehicle,
-                                                                    {**default_params(), **cands[0].params},
-                                                                    feed, pose0, keeper=keeper)
+                        if perc.remote:
+                            payload = look_remote(e, feed, start, f"{args.record or 'drive'}-{k}-{time.time():.3f}",
+                                                  max_s=max(8.0, 3.0 * perc.look_s), settle_s=perc.settle_s)
+                            e.release()  # building the drivers (MPC) can outlast the command lease: disarm first
+                            est_course, _, wrap, pdiag, _ = perc.remote_course(course, e.vehicle, params0, payload, feed)
+                        else:
+                            pose0 = look(e, feed, start, perc.look_s, settle_s=perc.settle_s,
+                                         new_mapper=perc.new_mapper)
+                            e.release()  # building the drivers (MPC) can outlast the command lease: disarm first
+                            est_course, _, wrap, pdiag, _ = perc.course(course, e.vehicle, params0, feed, pose0,
+                                                                        keeper=keeper)
                     except ValueError as ex:
                         summ = feed.summary()
                         feed.close()
@@ -540,7 +552,8 @@ def _run(args, cands, ros: bool) -> int:
                     res["frames_skipped"] = e.frames_skipped - fs0
                 if feed is not None:
                     rf = find_refit(sd.primary)
-                    res["perception"] = {"map": pdiag, "feed": feed.summary(), "lease_resends": keeper.sent}
+                    res["perception"] = {"map": pdiag, "feed": feed.summary(),
+                                         "lease_resends": keeper.sent if keeper is not None else None}
                     if rf is not None:
                         res["perception"].update(refits=rf.refits, refit_failures=rf.failures)
                         if hasattr(rf, "stats"):
