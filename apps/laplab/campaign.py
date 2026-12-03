@@ -24,6 +24,11 @@ NEW plan is created): --act-probe puts the actuator probe (steering ramps at ris
 chirps; standstill / speed / lateral load) first in the plan; --act-profile <profile.json> (actuator.py ident of a
 probe session, or the real car's) or --act-steer-rate <1/s> rate-limits the step / PRBS steering inputs (slew).
 
+Tyre temperature (docs/12 section 10): --catalog thermal makes a NEW plan of the ~20 min tyre-temperature session
+(sysid_catalog.build_thermal: cold reference set, warm-up, warm circles / launches / braking, cool-down, reference set
+again); --tyre-temp samples the game's own physics shared memory (tyretemp.py: core / tread temperatures, pressures)
+into <session>/tyretemp/ for the whole run, and the post-step merges those channels into the npz by wall clock.
+
 Robustness: checkpoint after every run (a rerun skips done runs; failed runs are retried on the next start);
 non-human interruptions are retried (--retries; stale data / relay stall: the ROS node is recreated, drive.py's
 RosSession); a paused game is waited for (--pause-wait-s); the game process gone (acs.exe) stops cleanly; a human
@@ -327,6 +332,7 @@ class Options:
     resume_cmd: str = ""
     env_name: str = "ros"
     act: dict | None = None          # actuator-aware catalog (sysid_catalog.build_catalog_act); None: the default
+    catalog: str = "default"         # "thermal": sysid_catalog.build_thermal (new plans only)
 
 
 class Stop(Exception):
@@ -490,7 +496,9 @@ class Campaign:
         pp = self.root / "plan.json"
         if pp.exists():
             return json.loads(pp.read_text(encoding="utf-8"))
-        if self.opts.act:
+        if self.opts.catalog == "thermal":
+            cat = sc.build_thermal(pr, self.area, self.veh, self.lanes)
+        elif self.opts.act:
             cat = sc.build_catalog_act(pr, self.area, self.veh, self.lanes, act=act_config(self.opts.act, pr))
         else:
             cat = sc.build_catalog(pr, self.area, self.veh, self.lanes)
@@ -498,6 +506,7 @@ class Campaign:
         for r in runs:
             r["est_s"] = round(estimate_s(r, pr), 1)
         plan = {"created": now_iso(), "probe": asdict(pr), "passes": self.opts.passes, "catalog": cat,
+                "catalog_kind": self.opts.catalog,
                 "runs": [{k: r[k] for k in ("id", "kind", "group", "role", "params", "est_s")} for r in runs],
                 "excites": sc.EXCITES}
         if self.opts.act:
@@ -819,8 +828,20 @@ def post_convert(root: Path, bags_root: Path = BAGS_ROOT, log=print, slack_s: fl
             msg = (cp.stdout.strip().splitlines() or [""])[-1] if ok else (cp.stderr.strip().splitlines() or [""])[-1]
         except (subprocess.TimeoutExpired, OSError) as e:
             ok, msg = False, str(e)
+        tyre = None
+        if ok and (root / "tyretemp").is_dir():
+            try:
+                import numpy as np
+                import tyretemp
+                d = dict(np.load(out, allow_pickle=False))
+                d, tyre = tyretemp.merge(d, tyretemp.load_samples(root / "tyretemp"))
+                tmp = out.with_name(out.stem + ".tmp.npz")
+                np.savez_compressed(tmp, **d)
+                tmp.replace(out)
+            except (OSError, ValueError, KeyError) as e:
+                tyre = {"error": str(e)[:200]}
         res["pieces"][key] = {"npz": str(out), "size": p["size"], "mtime": p["end"], "ok": ok, "partial": partial,
-                              "message": msg[:300]}
+                              "message": msg[:300], **({"tyre": tyre} if tyre is not None else {})}
         log(f"  {'ok' if ok else 'FAILED'}: {msg[:200]}")
         write_json(pp, res)
     write_json(pp, res)
@@ -869,6 +890,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--act-profile", default="", help="new plan: rate-limit step / PRBS steering by this vehicle "
                                                       "profile's steering rate (actuator.py)")
     ap.add_argument("--act-steer-rate", type=float, default=0.0, help="new plan: rate limit (normalized/s) instead")
+    ap.add_argument("--catalog", choices=["default", "thermal"], default="default",
+                    help="new plan: thermal = the ~20 min tyre-temperature session (sysid_catalog.build_thermal)")
+    ap.add_argument("--tyre-temp", action="store_true",
+                    help="game: sample tyre temperatures / pressures (tyretemp.py) into <session>/tyretemp/")
     args = ap.parse_args(argv)
 
     def sdir(name: str) -> Path:
@@ -898,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
     resume = "pixi run python apps/laplab/campaign.py " + " ".join(a for a in (argv if argv is not None else sys.argv[1:]))
     opts = Options(passes=args.passes, only=only, max_runs=args.max_runs, hours=args.hours, retries=args.retries,
                    max_fail=args.max_fail, pause_wait_s=args.pause_wait_s, probe=probe, traj_hz=args.traj_hz,
-                   resume_cmd=resume, env_name=args.env)
+                   resume_cmd=resume, env_name=args.env, catalog=args.catalog)
     if args.act_probe or args.act_profile or args.act_steer_rate > 0:
         opts.act = {"probe": args.act_probe, "profile": args.act_profile, "steer_rate": args.act_steer_rate or None}
 
@@ -930,7 +955,9 @@ def _list(args, root: Path, probe: dict | None, opts: Options) -> int:
     pr = sc.Probe(**{**asdict(sc.Probe.fallback()), "notes": [], **(probe or {}),
                      "source": "given" if probe else "fallback"})
     lanes = sc.Lanes.of(area, keepout=_keepout_for(args, track))
-    if opts.act:
+    if opts.catalog == "thermal":
+        cat = sc.build_thermal(pr, area, VehicleInfo(), lanes)
+    elif opts.act:
         cat = sc.build_catalog_act(pr, area, VehicleInfo(), lanes, act=act_config(opts.act, pr))
     else:
         cat = sc.build_catalog(pr, area, VehicleInfo(), lanes)
@@ -943,7 +970,7 @@ def _list(args, root: Path, probe: dict | None, opts: Options) -> int:
         by.setdefault(r["kind"], []).append(r)
         if opts.only and r["kind"] not in opts.only and r["group"] not in opts.only:
             continue
-        print(f"{r['id']}  ~{r['est_s']:.0f} s")
+        print(f"{r['id']}  ~{r['est_s']:.0f} s  {r.get('role', '')}")
     print(f"probe {asdict(pr)}")
     print(f"area {area}, lanes {lanes}")
     for k, rs in by.items():
@@ -1020,6 +1047,14 @@ def _run_game(args, root: Path, opts: Options) -> int:
         return EXIT_NOT_READY
     camp = None
     code, status = EXIT_FAIL, "error"
+    sampler = None
+    if args.tyre_temp:    # its own process: a sampler thread here could stall the driver loop past the command lease
+        (root / "tyretemp").mkdir(parents=True, exist_ok=True)
+        stop_file = root / "tyretemp" / ".stop"
+        stop_file.unlink(missing_ok=True)
+        sampler = subprocess.Popen([sys.executable, str(HERE / "tyretemp.py"), "record", "--out", str(root / "tyretemp"),
+                                    "--until-file", str(stop_file)],
+                                   creationflags=0x4000 if sys.platform == "win32" else 0)   # below normal
     try:
         sess = GameSession(args.stale_s, args.relay_retries, names, check_process=not args.no_game_check)
         try:
@@ -1046,6 +1081,12 @@ def _run_game(args, root: Path, opts: Options) -> int:
         sess.close()
         _finish(camp, code, status, detail)
     finally:
+        if sampler is not None:
+            (root / "tyretemp" / ".stop").write_text("stop")
+            try:
+                sampler.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                sampler.kill()
         lock.release()
     if camp is not None and code == 0 and status == "done" and not args.no_post:
         camp.set_state(phase="post", status="converting")

@@ -1019,6 +1019,65 @@ def build_catalog(pr: Probe, area: mv.Area, veh: VehicleInfo, lanes: Lanes | Non
     return out
 
 
+THERMAL_ROLES = ("cold_ref", "warmup", "warm", "cool", "cool_ref")
+
+
+def build_thermal(pr: Probe, area: mv.Area, veh: VehicleInfo, lanes: Lanes | None = None,
+                  radii=(8.0, 12.0, 20.0, 35.0, 50.0), launches=((1.0, 3), (0.7, 3)), warmup_runs: int = 3,
+                  cool_runs: int = 3) -> list[dict]:
+    """A ~20 min tyre-temperature session (campaign.py --catalog thermal, docs/12 section 10), in this order:
+    cold_ref (reference set: circle ramps at 12 and 20 m, a full launch, a full stop), warmup (constant-speed
+    circle holds near the limit), warm (circle ramps over `radii`, standstill launches, straight braking), cool
+    (gentle constant-speed laps on the big circle) and cool_ref (the reference set again). The same maneuvers at
+    different tyre temperatures inside one session separate a temperature grip term from session effects. Roles
+    are kept in runs.jsonl; car-agnostic (probe-scaled like build_catalog)."""
+    lanes = lanes or Lanes.of(area)
+    L_long = lanes.long[3]
+    vt, ay = pr.v_top, pr.ay_lim
+    rmax = r_max(area)
+    radii = [r for r in radii if r <= rmax]
+    r_big = max(radii)
+
+    def vlim(r: float) -> float:
+        return math.sqrt(ay * r)
+
+    def circle(r: float, d: int, role: str) -> dict:
+        rate = round(min(0.5, max(0.2, 0.2 * math.sqrt(r / 20.0))), 2)
+        return entry("circle", "steady", role=role, r=r, dir=d, v0=q(min(0.55 * vlim(r), 0.6 * vt)), rate=rate,
+                     v_end=q(vt + 2.0), hold_s=4.0)
+
+    v_launch_end = q(min(0.5 * vt, 25.0))
+    v_brake = q(min(0.5 * vt, lane_v_max(L_long, pr, extra_m=0.0)))
+
+    def ref_set(role: str) -> list[dict]:
+        return [circle(min(12.0, r_big), 1, role), circle(min(20.0, r_big), -1, role),
+                entry("launch", "longitudinal", role=role, thr=1.0, v_end=v_launch_end, hold_s=1.0, pre_s=0.5,
+                      pre_thr=0.6, plateau_s=1.0, lane="long"),
+                entry("brake", "longitudinal", role=role, v=v_brake, brake=1.0, v_end=0.3, lane="long")]
+
+    out = ref_set("cold_ref")
+    r_w = min(20.0, r_big)
+    lv_w = sorted({q(min(math.sqrt(f * ay * r_w), 0.95 * vt)) for f in (0.5, 0.65, 0.75)})   # below a cold-tyre limit
+    for i in range(warmup_runs):
+        out.append(entry("circle_stairs", "steady", role="warmup", r=r_w, dir=1 if i % 2 == 0 else -1, levels=lv_w,
+                         hold_s=25.0, max_level_s=35.0))
+    for i, r in enumerate(radii):
+        out.append(circle(r, 1 if i % 2 == 0 else -1, "warm"))
+    for thr, n in launches:
+        for _ in range(n):
+            out.append(entry("launch", "longitudinal", role="warm", thr=thr, v_end=v_launch_end, hold_s=1.0,
+                             pre_s=0.5, pre_thr=0.6, plateau_s=1.0, lane="long"))
+    for b, n in ((1.0, 2), (0.6, 1)):
+        for _ in range(n):
+            out.append(entry("brake", "longitudinal", role="warm", v=v_brake, brake=b, v_end=0.3, lane="long"))
+    v_cool = q(min(math.sqrt(0.25 * ay * r_big), 0.6 * vt))
+    for i in range(cool_runs):
+        out.append(entry("circle_stairs", "steady", role="cool", r=r_big, dir=1 if i % 2 == 0 else -1,
+                         levels=[v_cool], hold_s=50.0, max_level_s=60.0))
+    out += ref_set("cool_ref")
+    return out
+
+
 def actuator_entries(pr: Probe, area: mv.Area, veh: VehicleInfo, lanes: Lanes | None = None,
                      rates=(0.25, 0.5, 1.0, 2.0, 4.0, 8.0), f1: float = 8.0) -> list[dict]:
     """The actuator probe (group 'actuator', role 'act_probe'): steering ramps at increasing commanded rates

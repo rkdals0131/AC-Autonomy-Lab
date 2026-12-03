@@ -32,6 +32,11 @@ Optional terms of format laplab-dynenv/2 (absent or zero = the /1 behaviour, bit
   wheel loads already include the downforce, see loads.k_v2; the rest is a grip-vs-speed effect);
 - residual: a bounded MLP correction of (vx_dot, vy_dot, r_dot) per sub-step (ResidualMLP, numpy inference),
   weights in a separate .npz next to the model ("residual": {"file": ...}).
+- thermal: a tyre temperature state per wheel (State.t_tyre, deg C) heated by the tyre's slip power and cooled
+  toward the ambient temperature (faster with speed), and a friction factor of that temperature on mu_x and mu_y
+  (thermal_grip(); docs/12 section 10). Block "thermal": t_amb_c, t_init_c (start value; default t_amb_c),
+  heat_k_per_kj (K per kJ of slip work), cool_per_s, cool_per_s_v (extra cooling per m/s), grip_t_ref_c, grip_k1
+  (per K), grip_k2 (per K^2), grip_k0 (default 1), grip_min, grip_max. thermal.enabled false (or no block) = off.
 
 Optional plant actuator block (any format; absent or identity = unchanged, bit for bit): "actuator" (actuator.py,
 docs/14): the commands go through actuator.Actuator (steering motor / pedal dynamics on the normalized commands,
@@ -321,6 +326,7 @@ class State:
         # format /2 lag states; NaN = not started (set to the target on first use)
         self.delta_c = np.full((n, 4), np.nan)    # wheel angles after the steering compliance lag
         self.alpha_rel = np.full((n, 4), np.nan)  # relaxed slip angles
+        self.t_tyre = np.full((n, 4), np.nan)     # tyre temperatures (thermal block), deg C
         self.gear_on = np.ones(n, dtype=bool)
         # diagnostics of the last sub-step
         self.fz = np.zeros((n, 4))
@@ -388,6 +394,20 @@ class DynModel:
                                 + [float(tr_.get("mu_y_v2", 0.0) or 0.0)] * 2)
         self.speed_grip_on = bool((self.mu_y_v2 != 0.0).any())
         self.residual = load_residual(params.get("residual"))
+        th = params.get("thermal") or {}
+        self.thermal_on = bool(th) and bool(th.get("enabled", True))
+        if self.thermal_on:
+            self.t_amb = float(th.get("t_amb_c", 20.0))
+            self.t_init = float(th.get("t_init_c", self.t_amb))
+            self.th_heat = float(th.get("heat_k_per_kj", 0.0)) * 1e-3          # K per J
+            self.th_cool = float(th.get("cool_per_s", 0.0))
+            self.th_cool_v = float(th.get("cool_per_s_v", 0.0))
+            self.th_tref = float(th.get("grip_t_ref_c", self.t_amb))
+            self.th_k0 = float(th.get("grip_k0", 1.0))
+            self.th_k1 = float(th.get("grip_k1", 0.0))
+            self.th_k2 = float(th.get("grip_k2", 0.0))
+            self.th_gmin = float(th.get("grip_min", 0.5))
+            self.th_gmax = float(th.get("grip_max", 1.5))
         pt = params["powertrain"]
         self.tq_f = Table2(pt["thr_knots"], pt["v_knots"], pt["front_wheel_nm"])
         self.tq_r = Table2(pt["thr_knots"], pt["v_knots"], pt["rear_axle_nm"])
@@ -431,6 +451,11 @@ class DynModel:
         gy = self.speed_grip(vx) if (self.speed_grip_on and vx is not None) else None
         return tyre_eval(alpha, kappa, fz, self.grip, self.tyre_vec, gy)
 
+    def thermal_grip(self, t_tyre) -> np.ndarray:
+        """Friction factor of the tyre temperature (thermal block): k0 + k1 dT + k2 dT^2, dT = T - grip_t_ref_c."""
+        d = np.asarray(t_tyre, float) - self.th_tref
+        return np.clip(self.th_k0 + self.th_k1 * d + self.th_k2 * d * d, self.th_gmin, self.th_gmax)
+
     def speed_grip(self, vx) -> np.ndarray:
         """Lateral friction factor (B, 4) of the speed grip term (1 without it)."""
         v2 = (np.asarray(vx, float) ** 2)[..., None]
@@ -469,7 +494,14 @@ class DynModel:
             a_rel = np.where(self.relax > 0.0, np.minimum(1.0, dt * den / np.maximum(self.relax, 1e-6)), 1.0)
             alpha = ar + a_rel * (alpha - ar)
             s.alpha_rel = alpha
-        fl, ft, dfl = self.tyre(alpha, kappa, fz, s.vx)
+        if self.thermal_on:
+            s.t_tyre = np.where(np.isnan(s.t_tyre), self.t_init, s.t_tyre)
+            grip = self.grip * self.thermal_grip(s.t_tyre)
+            gy = self.speed_grip(s.vx) if self.speed_grip_on else None
+            fl, ft, dfl = tyre_eval(alpha, kappa, fz, grip, self.tyre_vec, gy)
+        else:
+            grip = self.grip
+            fl, ft, dfl = self.tyre(alpha, kappa, fz, s.vx)
         # wheel spin first: semi-implicit with the linearized tyre stiffness (only its stabilizing part)
         tf, tr = self.drive_torques(thr, s.vx, s.gear_on)
         dw_r = s.omega[:, 2] - s.omega[:, 3]
@@ -487,7 +519,7 @@ class DynModel:
         w_new = np.where(np.abs(w_free) <= dw_b, 0.0, w_free - sign * dw_b)
         # the body gets the tyre force consistent with the updated wheel speed (as implicit Euler would);
         # using the pre-update force lags it by k_force * d_omega while the car accelerates
-        fl_cap = 1.2 * self.mu_x * np.maximum(self.x_drive, 1.0) * np.maximum(fz, 0.0) * (np.maximum(fz, 1.0) / self.fz_ref) ** (self.ls_x - 1.0)             * self.grip
+        fl_cap = 1.2 * self.mu_x * np.maximum(self.x_drive, 1.0) * np.maximum(fz, 0.0) * (np.maximum(fz, 1.0) / self.fz_ref) ** (self.ls_x - 1.0)             * grip
         fl = np.clip(fl + k_force * (w_new - s.omega), -fl_cap, fl_cap)
         # body forces
         fxb = fl * cd - ft * sd
@@ -530,6 +562,10 @@ class DynModel:
         else:
             s.ax_f, s.ay_f = ax, ay
         s.fz, s.kappa, s.alpha, s.fl, s.ft, s.delta = fz, kappa, alpha, fl, ft, delta
+        if self.thermal_on:    # slip power heats the tyre, cooling toward ambient (faster with speed)
+            p_slip = np.abs(fl * (w_new * self.R - vl)) + np.abs(ft * vt)
+            cool = (self.th_cool + self.th_cool_v * np.abs(s.vx))[:, None]
+            s.t_tyre = s.t_tyre + dt * (self.th_heat * p_slip - cool * (s.t_tyre - self.t_amb))
         if self.slip_obs_sigma > 0.0:
             a = np.minimum(1.0, dt * (np.abs(vl) + self.slip_obs_v0) / self.slip_obs_sigma)
             s.kappa_obs = s.kappa_obs + a * (kappa - s.kappa_obs)

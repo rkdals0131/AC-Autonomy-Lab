@@ -682,6 +682,9 @@ def simulate(params: dict, datas, starts, horizon_f: int):
     if model.relax_on:     # realcar data has no slip angles: NaN starts the lag at the model's own slip angle
         s.alpha_rel = np.array([datas[di]["alpha"][i] if datas[di].get("sensors") == "realcar"
                                 else np.nan_to_num(datas[di]["alpha"][i]) for di, i in starts])
+    if model.thermal_on:   # tyre temperatures start at the measured ones (thermal block; NaN: the model's t_init)
+        s.t_tyre = np.array([datas[di]["tyre_core_c"][i] if "tyre_core_c" in datas[di] else np.full(4, np.nan)
+                             for di, i in starts], dtype=float)
     keys = ("x", "y", "yaw", "vx", "vy", "r")
     pred = {k: np.zeros((B, horizon_f + 1)) for k in keys}
     true = {k: np.zeros((B, horizon_f + 1)) for k in keys}
@@ -765,15 +768,74 @@ def transient_starts(datas, part: str, horizon_f: int, every_f: int = 6, max_n: 
     return st
 
 
+# ----------------------------------------------------------------------------------------------- spec priors
+def load_spec_prior(path: str, weight: float = 1.0) -> dict:
+    """Vehicle spec (vehicle_spec.py, docs/15) -> the priors dynfit uses (--prior-spec): values and 1-sigma for the
+    rollout stage (Iz, relaxation length), the axle tyre stage (friction at 700 N, load-sensitivity exponents, peak
+    slip angle, downforce per wheel) and the realcar load model (CG height, roll stiffness split), plus the design
+    values (wheel inertias, limited slip, brake ratio). Sigma: a quarter of the spec's uncertainty range (as
+    vehicle_spec.prior_sigmas)."""
+    import vehicle_spec as V
+    spec = V.resolve_tyres(json.loads(Path(path).read_text(encoding="utf-8")))
+    pri = V.dynfit_priors(spec)
+    model = V.build_model(spec)
+    rng = V.dr_ranges(spec)
+
+    def rel(leaf, default=0.1):
+        r = rng.get(leaf)
+        return default if r is None else (r["hi"] - r["lo"]) / 4.0 / max(abs(r["nominal"]), 1e-9)
+
+    tyre = {}
+    kv2 = model["loads"]["k_v2"]
+    bal = V.val(spec, "aero.balance_front") if rng.get("aero.balance_front") else 0.5
+    r_cla, r_bal = rel("aero.cla_m2"), rel("aero.balance_front")
+    for ax, key, w in (("front", "tyre_front", 0), ("rear", "tyre_rear", 2)):
+        t = pri["init"][key]
+        r_b = r_bal if ax == "front" else r_bal * bal / max(1.0 - bal, 1e-6)
+        tyre[ax] = {"mu_y700": (t["mu_y"], rel(f"tyres.{ax}.mu_y_peak") * t["mu_y"]),
+                    "mu_x700": (t["mu_x"], rel(f"tyres.{ax}.mu_x_peak") * t["mu_x"]),
+                    "ls_y": (t["ls_y"], rel(f"tyres.{ax}.load_sens_exp_y") * t["ls_y"]),
+                    "ls_x": (t["ls_x"], rel(f"tyres.{ax}.load_sens_exp_x") * t["ls_x"]),
+                    "alpha_pk_deg": (t["alpha_pk_deg"], rel(f"tyres.{ax}.alpha_peak_deg") * t["alpha_pk_deg"]),
+                    "k_v2": (float(kv2[w]), math.hypot(r_cla, r_b) * abs(float(kv2[w])))}
+    ra = pri["realcar_args"]
+    return {"source": Path(path).name, "weight": float(weight), "tyre": tyre,
+            "rollout": {"chassis.iz": (pri["init"]["iz"], pri["sigma"]["iz"]),
+                        "tyre_front.relax_m": (pri["init"]["relax_m"], pri["sigma"]["relax_front"])},
+            "load": {"cg_height_m": (ra["cg_height_m"], rel("chassis.cg_height_m") * ra["cg_height_m"]),
+                     "roll_front": (ra["roll_front"], rel("suspension.roll_stiffness_front_share") * ra["roll_front"])},
+            "geometry": {"wheelbase": ra["wheelbase"], "track_width": ra["track_width"]},
+            "design": dict(pri["design"])}
+
+
+def prior_conflicts(fitted: dict, prior: dict, ident_rel: dict, k: float = 3.0) -> dict:
+    """V1's rule (vehicle_spec.fuse): a prior more than k sigma (prior and identification combined) from the value
+    the data identified on its own is wrong for this car: dropped and flagged. Quantities without an
+    identification sigma (not identifiable from these sensors) keep their prior."""
+    out = {}
+    for q, (xp, sp) in prior.items():
+        if q not in fitted or ident_rel.get(q) is None:
+            continue
+        si = ident_rel[q] * max(abs(fitted[q]), 1e-9)
+        z = abs(fitted[q] - xp) / max(math.hypot(sp, si), 1e-12)
+        if z > k:
+            out[q] = round(float(z), 2)
+    return out
+
+
 def fit_rollout_structured(params: dict, datas, horizon_s: float = 1.0, n_starts: int = 400,
                            relax_grid=(0.0, 0.1, 0.2, 0.3, 0.45, 0.6), min_transient: int = 50,
-                           fit_lf: bool = True) -> tuple[dict, dict]:
+                           fit_lf: bool = True, prior: dict | None = None,
+                           prior_weight: float = 1.0) -> tuple[dict, dict]:
     """Format /2: the delays stay at the transport delay (1 frame).
     Relaxation length (both axles): when the data has at least `min_transient` start points in steering-transient
     maneuvers (step / ramp / chirp / PRBS / sine-dwell / lane change), it is chosen on those alone (0.5 s rollouts:
     the relaxation length shows in the transient response; long rollouts from fast steady corners otherwise
     dominate the loss), then lf and Iz by the general 1 s rollout loss. Without such data: grid, then lf, Iz and
-    the relaxation length together (Nelder-Mead). fit_lf=False keeps lf (measured on scales)."""
+    the relaxation length together (Nelder-Mead). fit_lf=False keeps lf (measured on scales).
+    prior: {param name: (value, sigma)} (load_spec_prior()['rollout']): adds prior_weight * sum(((x - xp) / sp)^2)
+    to the rollout loss (the loss is a sum of normalized squared errors, so one prior sigma costs as much as one
+    normaliser of error)."""
     from scipy.optimize import minimize
     H = int(round(horizon_s / FRAME))
     starts = rollout_starts(datas, "train", H, every_f=15, max_n=n_starts, seed=1, min_speed=3.0)
@@ -783,13 +845,19 @@ def fit_rollout_structured(params: dict, datas, horizon_s: float = 1.0, n_starts
     info = {"starts": len(starts), "horizon_s": horizon_s, "relax_grid": {}, "transient_starts": len(tstarts),
             "relax_from": "transient maneuvers (0.5 s)" if use_t else "general rollouts"}
 
+    prior = dict(prior or {})
+
+    def penalty(v: dict) -> float:
+        return prior_weight * sum(((v[q] - xp) / max(sp, 1e-12)) ** 2 for q, (xp, sp) in prior.items() if q in v)
+
     def loss_of(p, st=starts, h=H):
         pr, tr = simulate(p, datas, st, h)
         return rollout_loss(pr, tr)
 
     for sg in relax_grid:
         pv = with_values(params, {"tyre_front.relax_m": sg, "tyre_rear.relax_m": sg})
-        info["relax_grid"][str(sg)] = round(loss_of(pv, tstarts, Ht) if use_t else loss_of(pv), 3)
+        info["relax_grid"][str(sg)] = round((loss_of(pv, tstarts, Ht) if use_t else loss_of(pv))
+                                            + penalty({"tyre_front.relax_m": sg}), 3)
     sg0 = float(min(relax_grid, key=lambda k: info["relax_grid"][str(k)]))
     if use_t:        # refine on the transient set: parabola through the best grid point and its neighbours
         g = sorted(relax_grid)
@@ -819,7 +887,7 @@ def fit_rollout_structured(params: dict, datas, horizon_s: float = 1.0, n_starts
         v = dict(zip(names, x))
         if "tyre_front.relax_m" in v:
             v["tyre_rear.relax_m"] = v["tyre_front.relax_m"]
-        return loss_of(with_values(params, v))
+        return loss_of(with_values(params, v)) + penalty(v)
 
     t0 = time.time()
     sol = minimize(f, np.zeros(nd), method="Nelder-Mead",
@@ -835,6 +903,8 @@ def fit_rollout_structured(params: dict, datas, horizon_s: float = 1.0, n_starts
     info.update({"loss_initial": round(float(f(np.zeros(nd))), 3), "loss_final": round(float(sol.fun), 3),
                  "nfev": int(sol.nfev), "seconds": round(time.time() - t0, 1),
                  "fitted": {k: round(v, 4) for k, v in fitted.items()}, "delay_frames": 1})
+    if prior:
+        info["prior"] = {q: [round(float(xp), 5), round(float(sp), 5)] for q, (xp, sp) in prior.items()}
     return p_new, info
 
 
@@ -1390,10 +1460,16 @@ def main(argv=None) -> int:
     ap.add_argument("--sensor-noise", type=float, default=1.0, help="realcar: scale of the sensor noise model")
     ap.add_argument("--sensor-seed", type=int, default=0)
     ap.add_argument("--realcar-iters", type=int, default=2, help="realcar: tyre / rollout iterations")
+    ap.add_argument("--prior-spec", default="",
+                    help="vehicle spec JSON (vehicle_spec.py, docs/15): initial values, realcar load model / design "
+                         "values and a prior penalty (load_spec_prior); priors > 3 sigma from the data are dropped")
+    ap.add_argument("--prior-weight", type=float, default=1.0, help="--prior-spec: weight of the prior penalty")
     ap.add_argument("--rear-shape", choices=["shared", "free"], default="shared",
                     help="rear tyre lateral curve shape (peak slip, C, E): shared with the front, or fitted freely")
     args = ap.parse_args(argv)
 
+    if args.prior_spec and args.sensors != "realcar":
+        ap.error("--prior-spec is implemented for --sensors realcar (the real car's day-one path)")
     t_start = time.time()
     log = lambda *a: print(*a, flush=True)  # noqa: E731
     paths = list(args.data) + [h for h in args.holdout if h not in args.data]
@@ -1413,6 +1489,7 @@ def main(argv=None) -> int:
         if not args.sensor_ref:
             ap.error("--sensors realcar needs --sensor-ref <privileged model JSON>")
         ref = realcar.ref_params(args.sensor_ref)
+        args.spec_prior = load_spec_prior(args.prior_spec, args.prior_weight) if args.prior_spec else None
         datas = realcar.emulate_all(truth, ref, args.sensor_noise, args.sensor_seed)
         params, info = realcar.fit(datas, truth, ref, args, log)
         if args.limit_session:

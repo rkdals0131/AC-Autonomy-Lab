@@ -143,6 +143,32 @@ class TestRealcar(unittest.TestCase):
         self.assertLess(abs(tf_["mu_y"] / self.p["tyre_front"]["mu_y"] - 1.0), 0.10)
         self.assertLess(abs(tf_["alpha_pk_deg"] / self.p["tyre_front"]["alpha_pk_deg"] - 1.0), 0.15)
 
+    def test_spec_prior_from_example_spec(self):
+        pr = F.load_spec_prior(str(ROOT / "docs" / "profiles" / "fs_spec_example.json"))
+        for ax in ("front", "rear"):
+            for q in ("mu_y700", "mu_x700", "ls_y", "ls_x", "alpha_pk_deg", "k_v2"):
+                v, s = pr["tyre"][ax][q]
+                self.assertTrue(np.isfinite(v) and s > 0.0, (ax, q))
+        self.assertGreater(pr["rollout"]["chassis.iz"][1], 0.0)
+        self.assertGreater(pr["load"]["cg_height_m"][0], 0.0)
+
+    def test_prior_conflict_rule(self):
+        # 10 sigma away with an identification sigma: dropped; without one (not identifiable): kept
+        bad = F.prior_conflicts({"a": 1.0, "b": 1.0}, {"a": (2.0, 0.05), "b": (2.0, 0.05)}, {"a": 0.05, "b": None})
+        self.assertIn("a", bad)
+        self.assertNotIn("b", bad)
+        self.assertEqual(F.prior_conflicts({"a": 1.0}, {"a": (1.05, 0.05)}, {"a": 0.05}), {})
+
+    def test_penalized_axle_fit_follows_a_tight_prior(self):
+        draws = RC.design_draws(self.p, 0.0, 0)
+        datas = [RC.emulate(d, self.p, draws, noise=0.0) for d in self.truth]
+        smp = RC.axle_samples(datas, copy.deepcopy(self.p), max_n=8000)
+        free, _ = RC.fit_tyre_axle_rc(smp, 0, 700.0)
+        target = max(0.6, free["ls_y"] - 0.15)
+        pen, info = RC.fit_tyre_axle_rc(smp, 0, 700.0, x0=free, prior={"ls_y": (target, 0.005)}, prior_weight=100.0)
+        self.assertLess(abs(pen["ls_y"] - target), abs(free["ls_y"] - target))
+        self.assertIn("prior_z", info)
+
     def test_simulate_starts_relaxation_from_nan(self):
         draws = RC.design_draws(self.p, 0.0, 0)
         datas = [RC.emulate(d, self.p, draws, noise=0.0) for d in self.truth]

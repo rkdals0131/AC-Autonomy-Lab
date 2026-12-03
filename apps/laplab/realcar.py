@@ -333,11 +333,15 @@ KV2_MAX = 1.5         # downforce per wheel, N per (m/s)^2
 
 def fit_tyre_axle_rc(smp: dict, axle: int, fz_ref: float, shared_lat_shape: dict | None = None,
                      speed_grip: bool | float = False, x0: dict | None = None,
-                     downforce: bool = True) -> tuple[dict, dict]:
+                     downforce: bool = True, prior: dict | None = None, n_eff: float = 0.0,
+                     prior_weight: float = 1.0) -> tuple[dict, dict]:
     """One axle's tyre from axle-sum forces: longitudinal (wheel frame) and lateral (body frame).
     downforce: also fits this axle's downforce (per-wheel load + k v^2): without load sensors the speed effect
     shows only as more force at speed; as load it acts on both directions (braking, traction, cornering), which
-    separates it from a lateral-only grip term. The returned dict carries it as `_k_v2`."""
+    separates it from a lateral-only grip term. The returned dict carries it as `_k_v2`.
+    prior: {q: (value, sigma)} with q in mu_y700 / mu_x700 (friction at 700 N), ls_y, ls_x, alpha_pk_deg, k_v2
+    (dynfit.load_spec_prior()['tyre'][axle]): residuals sqrt(prior_weight n_eff s2) (q - value) / sigma are added,
+    s2 = the mean squared data residual at x0 (the prior's weight is that of n_eff independent samples)."""
     from scipy.optimize import least_squares
     from dynfit import SHAPE_Y, TYRE_HI, TYRE_KEYS, TYRE_LO, V2_HI, V2_LO, r2, tyre_from_vec, tyre_predict
     wh = slice(0, 2) if axle == 0 else slice(2, 4)
@@ -351,7 +355,8 @@ def fit_tyre_axle_rc(smp: dict, axle: int, fz_ref: float, shared_lat_shape: dict
     keys = list(TYRE_KEYS) + (["mu_y_v2"] if speed_grip is not False else [])
     nk = len(keys)
     x = np.array([(x0 or {}).get(kk, vv) for kk, vv in zip(keys, [1.5, 0.75, 7.0, 1.4, -0.5, 1.5, 0.75, 0.1,
-                                                                  1.5, 0.0, 1.0, 0.0])] + ([0.3] if downforce else []))
+                                                                  1.5, 0.0, 1.0, 0.0])]
+                 + ([(x0 or {}).get("_k_v2", 0.3)] if downforce else []))
     shared = set(SHAPE_Y) if shared_lat_shape else set()
     if speed_grip is not False and speed_grip is not True:
         x[keys.index("mu_y_v2")] = float(speed_grip)
@@ -385,9 +390,22 @@ def fit_tyre_axle_rc(smp: dict, axle: int, fz_ref: float, shared_lat_shape: dict
     def split_x(xv):
         return tyre_from_vec(xv[:nk], fz_ref, keys), (float(xv[nk]) if downforce else 0.0)
 
+    prior = dict(prior or {})
+    pw = [0.0]
+
+    def prior_res(t, kv2):
+        if not prior:
+            return np.zeros(0)
+        q = {"mu_y700": t["mu_y"] * (700.0 / fz_ref) ** (t["ls_y"] - 1.0),
+             "mu_x700": t["mu_x"] * (700.0 / fz_ref) ** (t["ls_x"] - 1.0),
+             "ls_y": t["ls_y"], "ls_x": t["ls_x"], "alpha_pk_deg": t["alpha_pk_deg"], "k_v2": kv2}
+        return np.array([pw[0] * (q[k] - xp) / max(sp, 1e-12) for k, (xp, sp) in prior.items()
+                         if k in q and (k != "k_v2" or downforce)])
+
     def res(xf):
-        px, py = pred(*split_x(full(xf)))
-        return np.r_[(px - yx) * sl * wl, (py - yy) * st * wt]
+        t_, kv2_ = split_x(full(xf))
+        px, py = pred(t_, kv2_)
+        return np.r_[(px - yx) * sl * wl, (py - yy) * st * wt, prior_res(t_, kv2_)]
 
     lo_all, hi_all = list(TYRE_LO) + [V2_LO], list(TYRE_HI) + [V2_HI]
     lo_all, hi_all = lo_all[:nk] + ([0.0] if downforce else []), hi_all[:nk] + ([KV2_MAX] if downforce else [])
@@ -395,6 +413,11 @@ def fit_tyre_axle_rc(smp: dict, axle: int, fz_ref: float, shared_lat_shape: dict
         hi_all[keys.index(kk)] = LS_MAX
     x = np.minimum(x, np.array(hi_all) - 1e-6)
     lo, hi = np.array(lo_all)[free], np.array(hi_all)[free]
+    if prior:
+        r0 = res(np.clip(x[free], lo, hi))
+        n_d = len(r0)
+        s2 = float(np.mean(r0[:n_d] ** 2))
+        pw[0] = math.sqrt(max(prior_weight * (n_eff or len(v) / 30.0) * s2, 0.0))
     sol = least_squares(res, np.clip(x[free], lo, hi), bounds=(lo, hi), loss="soft_l1", f_scale=0.3,
                         max_nfev=300, x_scale="jac")
     t, kv2 = split_x(full(sol.x))
@@ -402,6 +425,9 @@ def fit_tyre_axle_rc(smp: dict, axle: int, fz_ref: float, shared_lat_shape: dict
     flat["fz"] = fz_flat
     info = {"n": int(len(v)), "r2_axle_long_train": round(r2(yx, px), 4), "r2_axle_lat_train": round(r2(yy, py), 4),
             "nfev": int(sol.nfev), "k_v2_per_wheel": round(kv2, 4)}
+    if prior:
+        info["prior_z"] = {k: round(float(z) / max(pw[0], 1e-12), 2) for k, z in
+                           zip([k for k in prior if k != "k_v2" or downforce], prior_res(t, kv2))}
     out = {kk: (round(vv, 8) if kk == "mu_y_v2" else round(vv, 5)) for kk, vv in t.items()}
     out["_k_v2"] = round(kv2, 4)
     return out, info
@@ -463,18 +489,32 @@ def fit(datas, truth, ref: dict, args, log=print) -> tuple[dict, dict]:
     noise, seed = float(args.sensor_noise), int(args.sensor_seed)
     draws = design_draws(ref, noise, seed)
     info = {"sensors": "realcar", "noise_scale": noise, "seed": seed, "noise": NOISE}
+    spec = getattr(args, "spec_prior", None)          # dynfit.load_spec_prior() of --prior-spec, or None
+    pw = float(spec["weight"]) if spec else 1.0
+    if spec:                       # design values from the spec instead of the emulated design data
+        draws = {**draws, **{k: spec["design"][k] for k in ("wheel_inertia_f", "wheel_inertia_r", "lsd_c0",
+                                                             "lsd_c1", "brake_ratio") if k in spec["design"]}}
+        info["prior_spec"] = spec["source"]
     params = default_params()
     params["format"] = FORMAT_V2
     fz_static = corner_scales(truth, noise, seed)
     mass = float(fz_static.sum() / 9.81)
-    L, tw = args.wheelbase, args.track_width
+    L, tw = (spec["geometry"]["wheelbase"], spec["geometry"]["track_width"]) if spec else (args.wheelbase,
+                                                                                         args.track_width)
     lf = float(L * (fz_static[2] + fz_static[3]) / fz_static.sum())
     params["chassis"].update({"mass": round(mass, 2), "lf": round(lf, 4), "wheelbase": L, "track_f": tw,
                               "track_r": tw, "iz": round(mass * lf * (L - lf), 2)})
     params["chassis"]["obs_vy_ref_m"] = F.fit_obs_ref(datas)
     params["surface_grip"] = 1.0
-    params["loads"] = physical_loads(mass, fz_static, L, tw)
-    log("realcar statics from the corner scales; Iz prior m lf lr; loads from the statics + a CG height prior")
+    if spec:
+        params["loads"] = physical_loads(mass, fz_static, L, tw, h=spec["load"]["cg_height_m"][0],
+                                         roll_front=spec["load"]["roll_front"][0])
+        params["chassis"]["iz"] = round(float(spec["rollout"]["chassis.iz"][0]), 2)
+        params["tyre_front"]["relax_m"] = params["tyre_rear"]["relax_m"] = float(spec["rollout"]["tyre_front.relax_m"][0])
+    else:
+        params["loads"] = physical_loads(mass, fz_static, L, tw)
+    log("realcar statics from the corner scales; Iz prior m lf lr; loads from the statics + a CG height prior"
+        + (f" (spec {spec['source']})" if spec else ""))
     params["steering"] = F.fit_steering_compliance(datas, delay=1)
     params["powertrain"]["delay_frames"] = 1
     log(f"steering (encoder) {params['steering']}")
@@ -488,13 +528,18 @@ def fit(datas, truth, ref: dict, args, log=print) -> tuple[dict, dict]:
     info.update({"powertrain": pinfo, "brakes": binfo, "aero": params["aero"]})
     log(f"realcar wheel radius {R:.4f} aero {params['aero']} brakes {binfo}")
     rinfo_all, tinfo_all, trinfo_all = [], [], []
+    n_eff = sum(float(d["train"].sum()) for d in datas) / 30.0     # one independent sample per 0.5 s of driving
     for it in range(int(args.realcar_iters)):
         params["loads"]["k_v2"] = [0.0] * 4          # the samples' loads without downforce; each axle fits its own
         smp = axle_samples(datas, params)
         tf_, ti_f = fit_tyre_axle_rc(smp, 0, 700.0)
+        if spec:
+            tf_, ti_f = _tyre_with_prior(smp, 0, tf_, spec, n_eff, pw, info, it)
         kf = tf_.pop("_k_v2")
         params["tyre_front"] = {**tf_, "relax_m": params["tyre_front"].get("relax_m", 0.0)}
         tr_, ti_r = fit_tyre_axle_rc(smp, 1, 700.0, shared_lat_shape=params["tyre_front"])
+        if spec:
+            tr_, ti_r = _tyre_with_prior(smp, 1, tr_, spec, n_eff, pw, info, it, shared=params["tyre_front"])
         kr = tr_.pop("_k_v2")
         params["tyre_rear"] = {**tr_, "relax_m": params["tyre_rear"].get("relax_m", 0.0)}
         params["loads"]["k_v2"] = [kf, kf, kr, kr]
@@ -505,9 +550,16 @@ def fit(datas, truth, ref: dict, args, log=print) -> tuple[dict, dict]:
         log(f"realcar traction scale from launch rollouts (iteration {it + 1}) {trinfo}")
         if args.no_rollout_fit:
             break
-        params, rinfo = F.fit_rollout_structured(params, datas, fit_lf=False)   # lf: the scales
+        rp = dict(spec["rollout"]) if spec else None
+        params, rinfo = F.fit_rollout_structured(params, datas, fit_lf=False, prior=rp, prior_weight=pw)
         rinfo_all.append(rinfo)
         log(f"realcar rollout fit (iteration {it + 1}) {rinfo['fitted']} loss {rinfo['loss_final']}")
+    if spec and rinfo_all:   # rollout priors: flagged (not refitted) when the penalized result still sits > 3 sigma away
+        from vehicle_spec import IDENT_SIGMA_REL
+        fin = {"chassis.iz": params["chassis"]["iz"], "tyre_front.relax_m": params["tyre_front"]["relax_m"]}
+        bad = prior_conflicts_rollout(fin, spec["rollout"], IDENT_SIGMA_REL)
+        if bad:
+            info.setdefault("prior_conflicts", {}).update({f"rollout.{q}": z for q, z in bad.items()})
     info.update({"tyres": tinfo_all, "rollout_fit": rinfo_all, "traction": trinfo_all,
                  "categories": {"measured": ["mass (scales)", "static axle loads (scales)", "wheel radius",
                                              "steering map", "drive torque tables", "drag", "total brake torque"],
@@ -518,6 +570,38 @@ def fit(datas, truth, ref: dict, args, log=print) -> tuple[dict, dict]:
                                                "Iz, relaxation (rollouts; lf stays at the scales' value)",
                                                "lateral speed grip (limit table)"]}})
     return params, info
+
+
+TYRE_IDENT_REL = {"mu_y700": 0.03, "mu_x700": 0.05, "alpha_pk_deg": 0.10}   # vehicle_spec.IDENT_SIGMA_REL; ls, k_v2: none
+
+
+def _tyre_with_prior(smp, axle: int, unpen: dict, spec: dict, n_eff: float, pw: float, info: dict, it: int,
+                     shared: dict | None = None):
+    """Penalized axle tyre fit started at the unpenalized one; priors in conflict with the unpenalized value
+    (dynfit.prior_conflicts: V1's 3-sigma rule) are dropped and flagged."""
+    import dynfit as F
+    name = "front" if axle == 0 else "rear"
+    pr = dict(spec["tyre"][name])
+    ls_y, ls_x = unpen["ls_y"], unpen["ls_x"]
+    fitted = {"mu_y700": unpen["mu_y"], "mu_x700": unpen["mu_x"],                # the axle fit's fz_ref is 700 N
+              "alpha_pk_deg": unpen["alpha_pk_deg"], "ls_y": ls_y, "ls_x": ls_x, "k_v2": unpen.get("_k_v2", 0.0)}
+    if shared is not None:            # the rear shares the front's lateral shape (peak slip angle): no prior on it
+        pr.pop("alpha_pk_deg", None)
+    bad = F.prior_conflicts(fitted, pr, TYRE_IDENT_REL)
+    for q in bad:
+        pr.pop(q)
+    if bad:
+        info.setdefault("prior_conflicts", {}).update({f"tyre_{name}.{q}": z for q, z in bad.items()})
+    x0 = dict(unpen)
+    out, ti = fit_tyre_axle_rc(smp, axle, 700.0, shared_lat_shape=shared, x0=x0, prior=pr, n_eff=n_eff, prior_weight=pw)
+    ti["unpenalized"] = {k: unpen[k] for k in ("mu_y", "mu_x", "ls_y", "ls_x", "alpha_pk_deg")} | {"k_v2": unpen.get("_k_v2")}
+    return out, ti
+
+
+def prior_conflicts_rollout(prev: dict, prior: dict, ident_rel: dict) -> dict:
+    import dynfit as F
+    rel = {"chassis.iz": ident_rel.get("iz"), "tyre_front.relax_m": ident_rel.get("relax_front")}
+    return F.prior_conflicts(prev, prior, rel)
 
 
 def emulate_all(truth: list[dict], ref: dict, noise: float, seed: int) -> list[dict]:
