@@ -407,6 +407,33 @@ pure pursuit는 앞의 한 점을 보고 반응만 하므로, 한계 선회에�
   - `bridge/recordings/sysid/<세션>/runs.jsonl`에 런마다 종류·파라미터·시뮬 시각 구간·DriveControl epoch·요약을 남깁니다.
   - `bagdata.py --runs <runs.jsonl>`이 프레임마다 기동 종류를 붙이고, dynfit은 이를 에피소드 종류 `maneuver`로 다룹니다(`launch` 기동은 `launch`).
 
+- **Sim gap 평가 (`gapeval.py`):** 모델을 바꿀 때마다 같은 잣대로 DynEnv와 게임의 차이를 잽니다. 기록된 튜너 시도(Skidpad·발진·가속·Endurance 세션)를 같은 코스·주행기·파라미터로 DynEnv에서 다시 달리고, 식별 기동의 원선회도 DynEnv에서 다시 돕니다.
+  ```powershell
+  pixi run python apps/laplab/gapeval.py --model bridge/recordings/models/<model>.json [--residual <r.npz>]
+  ```
+  - 결과 `bridge/recordings/models/gap/<model>.json`(git 제외, 형식 `laplab-gap/1`, 스키마는 `gapeval.py` 머리말)에는 세션별·종목별로 비용 Spearman, DNF 정밀도·재현율, 시도별 랩 오차, 경로 대비 횡오프셋 d(s)의 상관, 앞바퀴 최대 슬립각, 반경별 한계 횡가속, 교차 재주행 세트의 순위, Endurance DNF 재현 판정이 들어갑니다. 작업자 3개, 낮은 우선순위로 모델 하나에 약 16분 걸립니다.
+  - 세션의 주행기는 meta를 따릅니다(코스에 `make_driver`가 있으면 그것, 없으면 PathDriver). map_circuit2 세션들은 PathDriver로 달린 기록입니다.
+  - 기준값 (2026-12-03, 전체 시도):
+
+    | 지표 | v0 | v1 |
+    | --- | ---: | ---: |
+    | Skidpad 전체 (400회, 게임 DNF 20): Spearman / DNF 재현율 / 정밀도 | 0.91 / 0.80 / 1.0 | 0.87 / 0.55 / 1.0 |
+    | Skidpad 랩 오차 (중앙값, 모델 − 게임) | +0.110 s | +0.040 s |
+    | Skidpad d(s) 상관 / 오프셋 RMSE 중앙값 | 0.94 / 0.09 m | 0.95 / 0.06 m |
+    | Skidpad 앞바퀴 최대 슬립각 (게임 8.3°) | 8.0° | 7.8° |
+    | 새 맵 교차 재주행 A·B·C 순위 | 틀림 (B·C 뒤바뀜) | 맞음 |
+    | 가속 map_accel_game1 (464회): Spearman / 랩 오차 | 0.08 / −0.065 s | −0.09 / −0.021 s |
+    | 발진 launch_night1: Spearman / 랩 오차 절댓값 | 0.85 / 0.055 s | 0.68 / 0.050 s |
+    | Endurance map_circuit2 (69회, 게임 DNF 3): 모델 DNF / 정밀도 | 18 / 0.17 | 12 / 0.17 |
+    | Endurance 랩 오차 / 완주 시도 Spearman | +0.12 s / 0.52 | +0.14 s / 0.39 |
+    | Endurance 앞바퀴 최대 슬립각 중앙값 (게임 8.2°) | 19.0° | 16.3° |
+    | Endurance 리플레이 두 세트 순위 | 맞음 | 맞음 |
+    | 한계 횡가속 오차 8 / 12 / 20 / 35 m (게임 14.0 / 15.1 / 16.4 / 18.5) | −0.71 / −1.03 / −1.34 / −1.95 | −0.41 / −0.72 / −0.96 / −1.81 |
+
+    (한계 횡가속 단위 m/s², 원선회 램프의 최대 |vx·r|)
+  - **Endurance는 지금 DynEnv에서 유효하지 않습니다.** 게임 DNF 3개 중 모델이 같은 자리(진행 거리 ±25 m)에서 낸 것은 v0·v1 모두 1개뿐입니다(자리를 따지지 않으면 v0 3/3, v1 2/3). 게임에서 완주한 시도의 15개(v0)·10개(v1)를 모델은 DNF로 봅니다. 모델 DNF는 대부분 게임 DNF와 같은 R 22.8 m 굽이(s 215–250 m)에 몰리지만 다른 시도들입니다. 모델은 이 코스에서 앞바퀴 슬립각이 게임의 두 배쯤까지 갑니다. 반경이 클수록(속도가 높을수록) 모델의 한계 횡가속이 게임보다 낮은 것과 맞습니다. 속도·공력 그립 항을 넣기 전까지 Endurance 결론은 DynEnv로 내리지 않습니다.
+  - 가속·발진 세션은 AC 자동 클러치의 시작값이 무작위(0 / 0.13 / 0.31)였던 때의 기록이라 세 가지 발진이 섞여 있고, 시도마다 기록되지 않았습니다. 이 두 세션의 순위 지표는 의미가 없습니다(gap.json에 note로 남김).
+
 ## 9. ACL Proving Ground 맵 (`tools/trackgen`)
 
 가속·Skidpad·Endurance와 넓은 공터를 한 맵에 담은 AC 트랙을 직접 만듭니다. kn5·텍스처·ini·맵 이미지를 모두 우리 코드(numpy)로 생성하고, 게임·모드·Kunos 자산은 쓰지 않습니다.

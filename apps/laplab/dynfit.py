@@ -918,33 +918,22 @@ _CL_CACHE: dict = {}
 
 
 def _cl_trial(job) -> dict:
-    """One logged trial replayed in DynEnv (runs in a worker process; course and env cached per process)."""
+    """One logged trial replayed in DynEnv (runs in a worker process; course and env cached per process).
+    The replay itself (course, driver, episode) is gapeval.replay_trial, shared with the sim-gap tool."""
     from courses import make_course
-    from driver import PathDriver, VehicleInfo, default_params as drv_defaults
-    from episode import EpisodeConfig, run_episode
+    from driver import VehicleInfo
+    from gapeval import course_kwargs, replay_trial
     params_json, meta, tr = job
-    key = (params_json, meta.get("track_id"), meta.get("event"), meta.get("timed_length_m"), meta.get("driver"),
-           meta.get("scoring"), meta.get("transitions"), meta.get("laps"), meta.get("objective"))
+    kw = course_kwargs(meta)
+    key = (params_json, meta.get("track_id"), json.dumps(kw, sort_keys=True, default=str))
     if key not in _CL_CACHE:
         _CL_CACHE.clear()
         vehicle = VehicleInfo()
-        course = make_course(meta["track_id"], vehicle, event=meta.get("event", "auto"),
-                             accel_length_m=meta.get("timed_length_m"), driver=meta.get("driver", "path"),
-                             scoring=meta.get("scoring", "fs"), transitions=meta.get("transitions", "tangent"),
-                             laps=meta.get("laps", 1), objective=meta.get("objective", "sum"))
+        course = make_course(meta["track_id"], vehicle, **kw)
         _CL_CACHE[key] = (vehicle, course, DynEnv(json.loads(params_json), vehicle))
     vehicle, course, env = _CL_CACHE[key]
-    p = {**drv_defaults(), **tr["params"]}
-    path = course.path(p)
-    drv = course.make_driver(path, vehicle, p) if hasattr(course, "make_driver") else PathDriver(path, vehicle, p)
-    res = run_episode(env, drv, course.make_timer(path), course.start_pose(path), EpisodeConfig(traj_hz=0.0))
-    return {"trial": tr["trial"], "game_status": tr["status"], "game_cost": tr["cost"],
-            "game_laps": tr.get("lap_times", []), "game_reason": tr.get("reason"),
-            "model_status": res["status"], "model_cost": res["cost"],
-            "model_laps": res.get("lap_times", []), "model_reason": res.get("reason"),
-            "game_ay": tr.get("lat_acc_circle_median"), "model_ay": res.get("lat_acc_circle_median"),
-            "game_cones": len(tr.get("cones_hit", [])), "model_cones": len(res.get("cones_hit", [])),
-            "game_progress_m": tr.get("progress_m"), "model_progress_m": res.get("progress_m")}
+    row, _ = replay_trial(env, course, vehicle, tr, traj_hz=0.0)
+    return row
 
 
 def closed_loop(params, sessions: list[str], max_trials: int = 0, log=print, workers: int = 0) -> dict:
