@@ -19,6 +19,10 @@ Candidates (`Candidate`): a driver factory + parameters (+ course options of its
   model=<path>: passed to a 'module:attr' factory that takes a `model` keyword (a policy's ONNX file, ...).
   A driver that declares `obs_source` ('estimator:<spec>', policy contract docs/09) must get exactly that
   observation: driver_stack refuses a candidate whose est= differs (est none <-> 'estimator:none').
+  est_delay=<frames>: the estimator's actuator dead time (steering and pedals) for this run instead of the model
+  JSON's delay_frames (an effective value: plant dead time; the measured game transport delay is 1 frame, docs/07).
+  Equivalent to the estimator option act=<frames>; recorded in the candidate (results meta) and in row["est"].
+  A driver with summary() (e.g. mpc.driver.MpcDriver: solve times, fallback share) adds row["driver"].
   A driver needs reset() and act(obs) -> Command; optional stop_mode (bool attribute; without it the harness
   brakes after the scored part) and predicted_time(). An MPC, an imitation or RL policy, or an e2e net plugs in
   as such a factory; with `privileged: false` conditions it gets no per-wheel signals, so it must not need them.
@@ -147,6 +151,7 @@ class Candidate:
     estimator: str | dict | None = None  # estimator.estimator_config spec (None: the driver sees the raw obs)
     friction_circle: str = "auto"        # circuit speed profile (courses.CircuitCourse): auto | on | off
     model: str = ""                      # passed as model= to factories that accept it (e.g. an ONNX policy)
+    est_delay: int | None = None         # estimator actuator dead time (frames) instead of the model's delay_frames
 
     def runs(self, kind: str) -> bool:
         if self.events is not None:
@@ -184,7 +189,8 @@ class Candidate:
                          driver=d.get("driver", "path"), params={k: float(v) for k, v in params.items()},
                          transitions=d.get("transitions", "tangent"), events=ev, source=src,
                          estimator=None if est in (None, "", "none") else est, friction_circle=fc,
-                         model=str(d.get("model", "") or ""))
+                         model=str(d.get("model", "") or ""),
+                         est_delay=None if d.get("est_delay") in (None, "", "none") else int(d["est_delay"]))
 
     def spec(self) -> str:
         """Compact one-line description (meta files, logs)."""
@@ -199,6 +205,8 @@ class Candidate:
             s += f",fc={self.friction_circle}"
         if self.model:
             s += f",model={self.model}"
+        if self.est_delay is not None:
+            s += f",est_delay={self.est_delay}"
         return s
 
 
@@ -226,11 +234,11 @@ def driver_stack(cand, path, vehicle, params: dict, course, est_model: dict | No
     the driver a shared estimate of the same spec; drive.py). Returns (driver, EstimatorConfig or None)."""
     c = as_candidate(cand)
     raw = make_factory(c.driver, model=c.model or None)(path, vehicle, params, course=course)
-    check_obs_source(raw, c.estimator)
+    check_obs_source(raw, candidate_estimator(c))
     drv = _adapt(raw)
     if wrap is not None:
         drv = wrap(drv)
-    ecfg = estimator_config(c.estimator)
+    ecfg = candidate_estimator(c)
     if ecfg is not None and own_estimator:
         drv = EstimatedDriver(drv, StateEstimator(vehicle, est_model, ecfg), external_commit=external_commit)
     return drv, ecfg
@@ -238,6 +246,36 @@ def driver_stack(cand, path, vehicle, params: dict, course, est_model: dict | No
 
 class ObsSourceMismatch(ValueError):
     pass
+
+
+def candidate_estimator(cand):
+    """The candidate's effective EstimatorConfig (est= with est_delay applied) or None."""
+    c = as_candidate(cand)
+    ecfg = estimator_config(c.estimator)
+    if ecfg is not None and c.est_delay is not None:
+        ecfg = replace(ecfg, steer_delay_frames=int(c.est_delay), pedal_delay_frames=int(c.est_delay))
+    return ecfg
+
+
+WRAPPERS = ("EstimatedDriver", "PolicyAdapter", "OnlineRefit", "ShadowedDriver")
+
+
+def driver_summary(drv) -> dict | None:
+    """summary() of the innermost driver under the harness wrappers (estimator, PolicyAdapter, OnlineRefit,
+    drive.ShadowedDriver -> primary), or None when it has none."""
+    for _ in range(10):
+        name = type(drv).__name__
+        if name not in WRAPPERS:
+            break
+        drv = vars(drv).get({"PolicyAdapter": "d", "ShadowedDriver": "primary"}.get(name, "inner"))
+    f = getattr(drv, "summary", None)
+    if not callable(f):
+        return None
+    try:
+        out = f()
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"}
+    return out if isinstance(out, dict) else {"summary": out}
 
 
 def check_obs_source(driver, estimator_spec) -> None:
@@ -449,6 +487,9 @@ def run_job(job: dict) -> dict:
         row["loc"] = env.summary()
     if ecfg is not None:
         row["est"] = drv.est.summary()
+    dsum = driver_summary(drv)
+    if dsum is not None:
+        row["driver"] = dsum
     if refit is not None:
         row["refits"] = drv.refits
         row["refit_failures"] = drv.failures
@@ -639,7 +680,8 @@ def report_md(result: dict, title: str = "Benchmark") -> str:
     L.append("| --- | --- | --- | --- | --- |")
     for c in meta["candidates"]:
         e = estimator_config(c.get("estimator"))
-        L.append(f"| {c['name']} | {c['driver']} | {c['transitions']} | {e.label if e else '-'} | "
+        el = (e.label + (f" (delay {c['est_delay']} f)" if c.get("est_delay") is not None else "")) if e else "-"
+        L.append(f"| {c['name']} | {c['driver']} | {c['transitions']} | {el} | "
                  f"{c['source'] or '-'} |")
     L.append("")
     for ev, by_env in summ.items():

@@ -100,12 +100,19 @@ def run_scenario(job: tuple) -> dict:
     course = make_course(vehicle=env.vehicle, **course_kw)
     path = course.path(params)
     if cand is not None:
-        drv, _ = bench.driver_stack(cand, path, env.vehicle, params, course, model)
+        drv, ecfg = bench.driver_stack(cand, path, env.vehicle, params, course, model)
     else:
-        drv = course.make_driver(path, env.vehicle, params)
+        drv, ecfg = course.make_driver(path, env.vehicle, params), None
     res = run_episode(env, drv, course.make_timer(path), shifted(course.start_pose(path), off),
                       EpisodeConfig(traj_hz=traj_hz))
-    return {"scenario": name, **res}
+    out = {"scenario": name, **res}
+    if ecfg is not None:
+        out["est"] = drv.est.summary()
+    if cand is not None:
+        dsum = bench.driver_summary(drv)
+        if dsum is not None:
+            out["driver"] = dsum
+    return out
 
 
 def summarize(rows: list[dict]) -> dict:

@@ -147,7 +147,7 @@ def build_drivers(primary, shadows: list, kind: str, track: str, scoring: str, v
         crs = course if opts == bench.course_options(c0) else make_course(track, vehicle, event=kind,
                                                                           scoring=scoring, **opts)
         pth = crs.path(ps)
-        ecfg = bench.estimator_config(cs.estimator)
+        ecfg = bench.candidate_estimator(cs)
         if ecfg is not None and ecfg0 is not None and ecfg == ecfg0:
             sh[cs.name], _ = bench.driver_stack(cs, pth, vehicle, ps, crs, est_model, own_estimator=False)
             shared.add(cs.name)
@@ -424,12 +424,23 @@ def _run(args, cands, ros: bool) -> int:
                                                                           "frames_skipped")},
                    "cones": len(res.get("cones_hit", [])), "shadow_errors": dict(sd.shadow_errors),
                    "shadow_last_error": dict(sd.shadow_last_error)}
+            dsum = bench.driver_summary(sd)
+            if dsum is not None:
+                row["driver"] = dsum
+            sh_sum = {n: s for n, s in ((n, bench.driver_summary(d)) for n, d in sd.shadows.items()) if s is not None}
+            if sh_sum:
+                row["shadow_driver"] = sh_sum
+            if type(sd.primary).__name__ == "EstimatedDriver":
+                row["est"] = sd.primary.est.summary()
             if hasattr(env, "summary") and not ros:
                 row["loc"] = env.summary()
             if rec is not None and rec.meta["episodes"]:
                 ent = rec.meta["episodes"][-1]
                 ent.update({"seed": seed, "condition": meta["condition"], "attempts": res.get("attempts"),
                             "shadow_errors": dict(sd.shadow_errors)})
+                for k in ("driver", "shadow_driver", "est"):
+                    if k in row:
+                        ent[k] = row[k]
                 row["shadows"] = ent.get("shadows")
                 rec.set_meta()
             rows.append(row)

@@ -45,6 +45,15 @@ def model_factory(path, vehicle, params, course=None, model=None):
     return d
 
 
+class _Summarized(PathDriver):
+    def summary(self):
+        return {"frames": 7, "fallback_share": 0.0}
+
+
+def summary_factory(path, vehicle, params, course=None):
+    return _Summarized(path, vehicle, params)
+
+
 def course_factory(path, vehicle, params, course=None):
     d = PathDriver(path, vehicle, params)
     d.got_course = course
@@ -169,6 +178,41 @@ class FactoryTest(unittest.TestCase):
                 bench.driver_stack(bench.Candidate.from_spec(bad), p, veh, default_params(), c, None)
         with self.assertRaises(ValueError):            # a factory without a model keyword
             bench.driver_stack(bench.Candidate.from_spec("name=m,driver=path,model=x.onnx"), p, veh, {}, c, None)
+
+    def test_est_delay_override(self):
+        veh = VehicleInfo()
+        c = make_course("oval", veh, event="circuit")
+        p = c.path({})
+        model = dyn_defaults()
+        d_model = int(model["steering"].get("delay_frames", 1))
+        cand = bench.Candidate.from_spec("name=e,driver=path,est=st,est_delay=1")
+        self.assertEqual(cand.est_delay, 1)
+        self.assertIn("est_delay=1", cand.spec())
+        drv, ecfg = bench.driver_stack(cand, p, veh, {}, c, model)
+        self.assertEqual((drv.est.d_steer, drv.est.d_pedal), (1, 1))
+        self.assertEqual(ecfg.steer_delay_frames, 1)
+        drv0, _ = bench.driver_stack(bench.Candidate.from_spec("name=e,driver=path,est=st"), p, veh, {}, c, model)
+        self.assertEqual(drv0.est.d_steer, d_model)
+        row = robust.check(None, model, {"track_id": "oval", "event": "circuit"}, ["nominal"], verbose=False,
+                           cand=cand)["rows"][0]
+        self.assertEqual(row["est"]["d_steer"], 1)
+
+    def test_driver_summary_in_rows(self):
+        veh = VehicleInfo()
+        c = make_course("oval", veh, event="circuit")
+        p = c.path({})
+        cand = bench.Candidate.from_spec("name=s,driver=test_harness_w0:summary_factory,est=kin")
+        drv, _ = bench.driver_stack(cand, p, veh, {}, c, None)
+        self.assertEqual(bench.driver_summary(drv), {"frames": 7, "fallback_share": 0.0})
+        self.assertIsNone(bench.driver_summary(PathDriver(p, veh, {})))
+        self.assertEqual(bench.driver_summary(drive.ShadowedDriver(drv, {}))["frames"], 7)
+        model = dyn_defaults()
+        row = robust.check(None, model, {"track_id": "oval", "event": "circuit"}, ["nominal"], verbose=False,
+                           cand=cand)["rows"][0]
+        self.assertEqual(row["driver"]["frames"], 7)
+        res = bench.run_bench([cand], ["circuit:oval"], [{"name": "dyn:default", "kind": "dyn", "model": ""}],
+                              {"nominal": bench.CONDITIONS["nominal"]}, seeds=1, workers=1, verbose=False)
+        self.assertEqual(res["rows"][0]["driver"]["frames"], 7)
 
     def test_candidate_spec_round_trip(self):
         cand = bench.Candidate.from_spec("name=x,driver=trim,est=st,fc=on")

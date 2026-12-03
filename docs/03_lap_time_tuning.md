@@ -163,7 +163,7 @@ pure pursuit는 앞의 한 점을 보고 반응만 하므로, 한계 선회에�
 - 순환 코스 trim 튜닝 파라미터: `line`, `a_lat`, `a_acc`, `a_brake`, `v_max`, `t_preview`, `tr_lambda`, `tr_zeta`, `tr_ki`, `tr_kr`, `tr_preview`, `alpha_cap`, `k_alpha`, `rear_cap`, `kp_speed`, `k_us`.
 - 슬라롬(콘 간격 8.7 m)에서는 Skidpad 세트 C의 `tr_preview` 0.10초가 너무 길어 슬라롬 콘 1–4개를 쳤습니다. 0.05초로 줄이면 콘 0입니다. 정상 선회에서 0.6 m 바깥으로 밀리던 것은 `k_us` 0.006(세트 C 값)으로 없어집니다.
 
-**수용 시험 (2026-12-03, DynEnv v0·v1, `acl_proving_ground-all --event circuit`, `robust.py` 12개 시나리오):** 공통 파라미터는 `map_circuit2` t00008, trim 전용은 세트 C(`tr_lambda` 5, `tr_preview` 0.05, `k_us` 0.006으로 조정). 값은 `bridge/recordings/laptune/w0_circuit_trim/`(git 제외)에 있습니다.
+**수용 시험 (2026-12-03, DynEnv v0·v1, `acl_proving_ground-all --event circuit`, `robust.py` 12개 시나리오):** 공통 파라미터는 `map_circuit2` t00008, trim 전용은 세트 C(`tr_lambda` 5, `tr_preview` 0.05, `k_us` 0.006으로 조정). 값은 `bridge/recordings/laptune/w0_circuit_trim/`(git 제외)에 있습니다. **아래 결과는 모두 추정기 없이(`est` 없음, 주행기가 GT 관측을 그대로 받음) 달린 것입니다.** 이 파라미터(특히 `tr_preview` 0.05)는 추정기 없이 맞춘 값입니다.
 
 - t00008 그대로(`a_lat` 10.73)에서는 `path`도 DNF가 없습니다(v0 0/12, v1 0/12). 그래서 "DNF 50 % 감소"는 이 파라미터에서는 잴 수 없습니다. trim+마찰원은 34.91 / 35.00 s로 path(34.27 / 34.40 s)보다 0.6 s 느리고, 마찰원을 켠 path(35.23 / 35.32 s)보다는 빠릅니다.
 - 게임 DNF가 나온 영역(`a_lat` 14.5–16.8)까지 `a_lat`만 올려 보면 차이가 큽니다(DNF 수 / 12, 콘 합계):
@@ -181,7 +181,16 @@ pure pursuit는 앞의 한 점을 보고 반응만 하므로, 한계 선회에�
   - DNF는 v0에서 49 → 2(96 % 감소), v1에서 26 → 0입니다. 마찰원만 켠 path는 32 / 23으로 덜 줄어듭니다. 대부분은 trim의 슬립각 속도 제한과 페달 마찰원 덕입니다.
   - `a_lat` 14의 trim+마찰원은 두 모델 12개 시나리오 모두 DNF·콘 0, nominal 31.76 / 31.93 s입니다. 게임에서 재현된 t00008(34.25 s)보다 2.3 s 빠릅니다. 게임에서는 아직 달리지 않았습니다.
   - 15 이상에서는 trim도 콘을 칩니다(시나리오당 1.5–15개).
-- 순환 코스의 MPC(A1)·정책 비교 기준은 pure pursuit가 아니라 이 trim+마찰원입니다.
+- **추정기 유무 (같은 12개 시나리오, DNF는 모두 0):**
+
+  | 후보 | v0 `est` 없음 | v0 `est=st` | v1 `est` 없음 | v1 `est=st` |
+  | --- | --- | --- | --- | --- |
+  | `trim_fc_a14` | 콘 0, nominal 31.764, 평균 31.822 | 콘 18, nominal 35.681(콘 2), 평균 34.706 | 콘 0, nominal 31.925, 평균 31.963 | 콘 6, nominal 31.848, 평균 32.864 |
+  | `trim_fc_t8` | 콘 0, nominal 34.906 | 콘 0, nominal 34.865 | 콘 0, nominal 35.002 | 콘 0, nominal 34.948 |
+
+  - `est=st`를 붙이면 a14는 콘을 칩니다(그립 ×0.95, 앞 그립 ×0.95에서 3개씩 등). 추정기가 모델의 조향 지연 2프레임만큼 앞을 예측해 주므로, 지연을 이미 감안해 맞춘 `tr_preview`와 겹치는 것으로 보입니다. 추정기를 쓰는 비교라면 trim도 `est=st`로 다시 맞춰야 합니다.
+  - t8(`a_lat` 10.73)은 여유가 커서 추정기 유무와 상관없이 콘이 없습니다.
+- 순환 코스의 MPC(A1)·정책 비교 기준은 pure pursuit가 아니라 이 trim+마찰원입니다. 기준을 쓸 때는 추정기 설정을 같이 밝힙니다. 추정기 없는 기준은 `trim_fc_a14` + `est` 없음(콘 0)이고, `est=st` 기준은 위 표의 콘 18 / 6입니다.
 - **한계:** 페달 마찰원의 기준 횡가속은 속도 프로파일의 `a_lat`입니다. `a_lat`이 실제 그립보다 낮게 튜닝되면 코너에서 페달이 최소값(0.25)으로 묶입니다. t00008(10.73)에서는 문제가 보이지 않았지만, 그립 기준을 따로 두는 것은 남은 일입니다.
 
 ## 5. Acceleration (`accel.py`)

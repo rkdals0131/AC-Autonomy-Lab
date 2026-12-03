@@ -274,6 +274,8 @@ MPC·학습 정책 작업이 같은 도구로 재고 기록하도록 맞춘 부�
 
 - **주행기 팩토리:** `factory(path, vehicle, params, course=None) -> driver`. `module:attr` 호출 대상은 `(path, vehicle, params)`만 받아도 됩니다. 후보의 `model=<경로>`는 `model` 키워드를 받는 팩토리에만 넘깁니다(ONNX 정책 등). 받지 않으면 오류입니다.
 - **관측 출처 확인:** 주행기가 `obs_source` 속성(`estimator:<spec>`, 09 문서)을 가지면, 후보의 `est=`가 같은 추정기 설정이어야 합니다. 다르면 `bench.ObsSourceMismatch`로 거부합니다(`est` 없음 = `estimator:none`).
+- **추정기 지연 지정 (`est_delay=<프레임>`):** 후보마다 추정기의 작동기 지연(조향·페달)을 모델 JSON의 `delay_frames` 대신 정합니다. 예: `est=st,est_delay=1`. 모델의 `delay_frames`(2)는 플랜트 전체를 묶은 유효값이고, 게임에서 잰 전송 지연은 1프레임입니다(07 문서 7절). 추정기 옵션 `act=<프레임>`과 같으며, 후보(결과 meta)와 각 행의 `est`(d_steer, d_pedal)에 남습니다. `obs_source`를 선언한 주행기는 이 지연까지 포함한 설정이 맞아야 합니다.
+- **주행기 요약:** 주행기에 `summary()`가 있으면(예: `mpc.driver.MpcDriver`의 계산 시간·대체 비율) bench·robust·drive.py 결과 행에 `driver`로 들어갑니다. 래퍼(추정기, PolicyAdapter, OnlineRefit, 그림자 래퍼) 안쪽의 주행기를 찾아 부릅니다(`bench.driver_summary`). drive.py는 그림자의 요약도 `shadow_driver`로 남깁니다.
 - **같은 주행기 스택:** `bench.driver_stack(후보, ...)`이 팩토리 → `PolicyAdapter`(필요할 때) → 추정기(`EstimatedDriver`, 공칭 모델)를 쌓습니다. `bench.py`, `robust.py --cand`, `drive.py`가 모두 이것을 써서, 같은 후보면 bench nominal과 robust nominal이 같은 값입니다(테스트에서 비용이 소수 9자리까지 같음).
 - **`robust.py --cand`:** 코스 자체 주행기 대신 bench 후보 하나를 12개 시나리오로 돌립니다.
   ```powershell
