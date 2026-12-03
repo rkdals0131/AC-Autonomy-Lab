@@ -4,7 +4,8 @@
 [workspace]
 name = "ac-autonomy-lab"
 channels = ["https://prefix.dev/robostack-jazzy", "conda-forge"]
-platforms = ["win-64"]
+# cuda = "13": the NVIDIA driver's CUDA major, needed by the CUDA builds of pytorch (RTX 3060 Ti, driver 610.88 = CUDA 13.3).
+platforms = [{ name = "win-64-cuda", platform = "win-64", cuda = "13" }]
 
 [dependencies]
 ros-jazzy-ros-base = "*"
@@ -22,6 +23,13 @@ nlohmann_json = "*"
 cmake = "*"
 ninja = "*"
 pkg-config = "*"
+# learning (BC/DAgger, RL) and ONNX export: CUDA build of pytorch (cuda-version 13.x from conda-forge)
+pytorch-gpu = ">=2.15.0,<3"
+onnx = ">=1.23.2,<2"
+# not used directly: keeps ros2-tf2-tools' graphviz from being swapped for graphviz 2.38 when pytorch moves icu
+graphviz = ">=14.1.2"
+cuda-cudart = ">=13.4.92,<14"
+onnxscript = ">=0.7.2,<0.8"
 
 [activation]
 scripts = ["ros2/activate.bat"]
@@ -51,3 +59,6 @@ night-mock = { cmd = "python apps/supervisor/supervisor.py --mock --plan ros2/sr
 exp-pause = { cmd = "ros2 service call /ac/experiment/pause std_srvs/srv/Trigger" }
 exp-resume = { cmd = "ros2 service call /ac/experiment/resume std_srvs/srv/Trigger" }
 exp-stop = { cmd = "ros2 service call /ac/experiment/stop std_srvs/srv/Trigger" }
+
+[pypi-dependencies]
+onnxruntime-gpu = ">=1.32.0, <2"
