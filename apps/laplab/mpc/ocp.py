@@ -378,6 +378,12 @@ class MpcSolver:
             sol.constraints_set(k, "lbu", np.array([-cfg.ddelta_max, -cfg.dfx_max]), api="new")
             sol.constraints_set(k, "ubu", np.array([cfg.ddelta_max, cfg.dfx_max]), api="new")
 
+    def set_input_bounds(self, ddelta_max: float, dfx_max: float) -> None:
+        """Input-rate bounds (runtime; an actuator profile's rate limits at the current speed)."""
+        for k in range(self.N):
+            self.solver.constraints_set(k, "lbu", np.array([-ddelta_max, -dfx_max]), api="new")
+            self.solver.constraints_set(k, "ubu", np.array([ddelta_max, dfx_max]), api="new")
+
     def set_model(self, st: StParams, lim: MpcLimits, cfg: MpcConfig | None = None) -> None:
         """Vehicle parameters, bounds and (with cfg) weights; call when they change, not per frame."""
         if cfg is not None:

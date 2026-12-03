@@ -29,8 +29,8 @@ Per-frame `log` (and `frames`, a list of them): solve time (acados time_tot), wa
 fallback flag, mode; summary() aggregates them.
 
 The MPC's own model: model_st.fit_st of the nominal DynEnv model (default bridge/recordings/models/
-ucm_2016_dyn_v1.json, env LAPLAB_MPC_MODEL), constraint limits the minimum over the limit models (default v1 and
-v0, env LAPLAB_MPC_LIMIT_MODELS, ';'-separated). Without those files (CI, other PCs): the synthetic
+DEFAULT_MODEL = ucm_2016_dyn_v2.json, env LAPLAB_MPC_MODEL), constraint limits the minimum over the nominal model
+and the limit models (default none, env LAPLAB_MPC_LIMIT_MODELS, ';'-separated; e.g. v2;v1 for the A2 setting). Without those files (CI, other PCs): the synthetic
 dynenv.default_params(). Fits are cached under bridge/recordings/models/mpc/ (gitignored).
 
 Params (float, from the candidate's params; defaults below): mpc_v_on, mpc_lam, mpc_alpha_k (slip limit = k x the
@@ -38,7 +38,8 @@ peak slip angle), mpc_clearance, mpc_v_scale, mpc_a_lat / mpc_a_acc / mpc_a_brak
 overrides), mpc_ay_frac (factor on the steady-state lateral limit that caps the speed profile), mpc_budget_ms,
 mpc_slack_max, mpc_est_act, mpc_dist_k (disturbance observer speed), mpc_grip_tau / mpc_grip_vref_max (online grip
 estimate), mpc_slide_deg, mpc_deadline_s (solver watchdog), mpc_fb_slew (steering rate on the fallback to trim, x
-ddelta_max), and runtime cost weights mpc_w_n / mpc_w_chi / mpc_w_v / mpc_w_r / mpc_w_ddelta /
+ddelta_max), mpc_speed_grip (1: the single-track tyres carry the model's speed-dependent grip, a separate fit; default
+0, docs/10 section 10), and runtime cost weights mpc_w_n / mpc_w_chi / mpc_w_v / mpc_w_r / mpc_w_ddelta /
 mpc_w_dfx / mpc_w_term / mpc_ddelta_max / mpc_dfx_max (same compiled solver).
 """
 from __future__ import annotations
@@ -76,7 +77,7 @@ CACHE_DIR = MODELS_DIR / "mpc"
 DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance": 0.10, "mpc_v_scale": 1.0,
             "mpc_ay_frac": 1.08, "mpc_budget_ms": 12.0, "mpc_slack_max": 0.6, "mpc_est_act": -1.0,
             "mpc_dist_k": 0.3, "mpc_grip_tau": 1.0, "mpc_grip_vref_max": 1.0, "mpc_slide_deg": 3.0,
-            "mpc_deadline_s": 0.25, "mpc_fb_slew": 1.0}
+            "mpc_deadline_s": 0.25, "mpc_fb_slew": 1.0, "mpc_speed_grip": 0.0}
 _DEFAULT_CFG: MpcConfig | None = None    # process-wide override of MpcConfig() (experiments)
 GRIP_MIN, GRIP_MAX = 0.80, 1.15
 STATUS_SLIDE = -5                        # not solved: the car slides far beyond the rear slip limit
@@ -86,10 +87,12 @@ RECOVER_FRAMES = 10
 
 
 # ----------------------------------------------------------------------------------------------- models
+DEFAULT_MODEL = "ucm_2016_dyn_v2.json"   # the one line to change for a new model (or env LAPLAB_MPC_MODEL)
+
+
 def _default_model_paths() -> tuple[str, list[str]]:
-    nom = os.environ.get("LAPLAB_MPC_MODEL", str(MODELS_DIR / "ucm_2016_dyn_v1.json"))
-    lim = os.environ.get("LAPLAB_MPC_LIMIT_MODELS",
-                         ";".join(str(MODELS_DIR / f"ucm_2016_dyn_{v}.json") for v in ("v1", "v0")))
+    nom = os.environ.get("LAPLAB_MPC_MODEL", str(MODELS_DIR / DEFAULT_MODEL))
+    lim = os.environ.get("LAPLAB_MPC_LIMIT_MODELS", "")    # default: the nominal model's own limits
     return nom, [p for p in lim.split(";") if p.strip()]
 
 
@@ -103,12 +106,12 @@ def _load_dyn(path: str | None) -> dict:
 _FITS: dict[str, StParams] = {}
 
 
-def fitted(dyn: dict, cache: bool = True) -> StParams:
-    """fit_st with an on-disk cache keyed by the model content and the model_st source."""
+def fitted(dyn: dict, cache: bool = True, speed_grip: bool = False) -> StParams:
+    """fit_st with an on-disk cache keyed by the model content, the model_st source and speed_grip."""
     src = "".join(inspect.getsource(f) for f in (model_st.fit_st, model_st.st_terms, model_st.simulate_dt,
                                                     model_st.make_programs, model_st._program_inputs,
                                                     model_st._axle_force, model_st.initial_st, model_st._features))
-    blob = json.dumps(dyn, sort_keys=True) + src
+    blob = json.dumps(dyn, sort_keys=True) + src + ("|speed_grip" if speed_grip else "")
     key = hashlib.sha1(blob.encode("utf-8")).hexdigest()[:12]
     if key in _FITS:
         return _FITS[key]
@@ -120,7 +123,7 @@ def fitted(dyn: dict, cache: bool = True) -> StParams:
         except Exception:  # noqa: BLE001
             st = None
     if st is None:
-        st = model_st.fit_st(dyn)
+        st = model_st.fit_st(dyn, speed_grip=speed_grip)
         if cache and dyn.get("meta", {}).get("car_id") != "synthetic":
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
@@ -130,18 +133,19 @@ def fitted(dyn: dict, cache: bool = True) -> StParams:
     return st
 
 
-def model_bundle(nominal: str | dict | None = None, limit_models: list | None = None
+def model_bundle(nominal: str | dict | None = None, limit_models: list | None = None, speed_grip: bool = False
                  ) -> tuple[StParams, dict, dict]:
-    """(nominal StParams, nominal DynEnv dict, limit info) - limits are the minimum over the limit models."""
+    """(nominal StParams, nominal DynEnv dict, limit info) - limits are the minimum over the limit models.
+    speed_grip: the single-track tyres carry the model's speed-dependent lateral grip (mpc_speed_grip, A3)."""
     if nominal is None and limit_models is None:
         nominal, limit_models = _default_model_paths()
     dyn = nominal if isinstance(nominal, dict) else _load_dyn(nominal)
-    st = fitted(dyn)
+    st = fitted(dyn, speed_grip=speed_grip)
     sts = [st]
     for m in (limit_models or []):
         d = m if isinstance(m, dict) else (_load_dyn(m) if Path(m).exists() else None)
         if d is not None and d is not dyn:
-            sts.append(fitted(d))
+            sts.append(fitted(d, speed_grip=speed_grip))
     # peak slip angle: the smaller of the fitted axle peak and the DynEnv wheel peak, over all models
     apk_f = min(min(s.apk_f for s in sts), math.radians(dyn["tyre_front"]["alpha_pk_deg"]))
     apk_r = min(min(s.apk_r for s in sts), math.radians(dyn["tyre_rear"]["alpha_pk_deg"]))
@@ -186,7 +190,7 @@ class MpcDriver:
         self.params = {**default_params(), **DEFAULTS, **(params or {})}
         p = self.params
         if st is None or dyn is None:
-            st, dyn, limits = model_bundle()
+            st, dyn, limits = model_bundle(speed_grip=bool(float(p["mpc_speed_grip"])))
         self.lim_info = limits or {"apk_f": st.apk_f, "apk_r": st.apk_r, "mu_scale_f": 1.0, "mu_scale_r": 1.0}
         self.st, self.dyn = st, dyn
         self.pedals = Pedals(dyn)
@@ -217,6 +221,8 @@ class MpcDriver:
                                                                     pedal_delay_frames=k_act))
         self.t_nodes = self.cfg.node_times()
         self.dt = st.dt
+        self.actp = None                  # actuator profile (set_actuator): input-rate bounds per solve
+        self.cfg0 = self.cfg
         self.stop_mode = False
         self.reset()
 
@@ -255,6 +261,63 @@ class MpcDriver:
 
     def predicted_time(self) -> float:
         return self.trim.predicted_time()
+
+    def set_actuator(self, profile: dict) -> None:
+        """A real car's actuator in front of the plant (actuator.ActuatedDriver calls this once, docs/14):
+        - input-rate bounds ddelta_max / dfx_max from actuator.mpc_limits (None = keep the solver's), updated
+          every solve with the current speed and lateral acceleration (the EPS rate drops with load);
+        - the actuator's dead times are added to the internal estimator's prediction (mpc_est_act); an estimator
+          that wraps this driver (bench est=...) does not learn them here (see self.actp["delay_unmodelled"]);
+        - the trim fallback slews its steering at actuator.trim_steer_rate, from the executed steer.
+        The actuator's position dynamics (lag / 2nd order) are not in the OCP model (docs/10 section 10)."""
+        import actuator as A
+        # actuator.mpc_limits on a (v, ay) grid once (it costs ~1 ms a call); bilinear lookup per solve
+        vg, ag = np.arange(0.0, 37.0, 3.0), np.array([0.0, 5.0, 10.0, 15.0, 20.0])
+        tab = {k: np.full((len(vg), len(ag)), np.nan) for k in ("ddelta_max", "dfx_max", "trim")}
+        lim = {}
+        for i, v in enumerate(vg):
+            for j, ay in enumerate(ag):
+                lim = A.mpc_limits(profile, self.dyn, float(v), float(ay))
+                for k in ("ddelta_max", "dfx_max"):
+                    if lim.get(k) is not None and math.isfinite(lim[k]):
+                        tab[k][i, j] = float(lim[k])
+                tab["trim"][i, j] = float(A.trim_steer_rate(profile, float(v), float(ay)))
+        d_s, d_p = int(lim.get("steer_delay_frames", 0)), int(lim.get("pedal_delay_frames", 0))
+        unmodelled = 0
+        if self.est is not None and (d_s or d_p):
+            from estimator import EstimatorConfig, StateEstimator
+            k_act = int(round(float(self.params["mpc_est_act"])))
+            self.est = StateEstimator(self.vehicle, self.dyn, EstimatorConfig(
+                model="st", steer_delay_frames=k_act + d_s, pedal_delay_frames=k_act + d_p))
+        elif d_s or d_p:
+            unmodelled = max(d_s, d_p)
+
+        def look(k: str, v: float, ay: float) -> float | None:
+            t = tab[k]
+            if np.isnan(t).all():
+                return None
+            x = float(np.clip(v, vg[0], vg[-1])), float(np.clip(abs(ay), ag[0], ag[-1]))
+            i = min(int(np.searchsorted(vg, x[0], side="right")) - 1, len(vg) - 2)
+            j = min(int(np.searchsorted(ag, x[1], side="right")) - 1, len(ag) - 2)
+            fv, fa = (x[0] - vg[i]) / (vg[i + 1] - vg[i]), (x[1] - ag[j]) / (ag[j + 1] - ag[j])
+            q = ((1 - fv) * (1 - fa) * t[i, j] + fv * (1 - fa) * t[i + 1, j] + (1 - fv) * fa * t[i, j + 1]
+                 + fv * fa * t[i + 1, j + 1])
+            return float(q) if math.isfinite(q) else None
+
+        self.actp = {"name": profile.get("name", ""), "ddelta": lambda v, ay: look("ddelta_max", v, ay),
+                     "dfx": lambda v, ay: look("dfx_max", v, ay), "delay_steer": d_s, "delay_pedal": d_p,
+                     "delay_unmodelled": unmodelled, "trim_rate": lambda v, ay: look("trim", v, ay) or 0.0}
+
+    def _actuator_bounds(self, o: Obs) -> None:
+        """Input-rate bounds of the actuator at the current state; pushed to the solver when they move > 2 %."""
+        v, ay = float(o.vx), float(o.vx * o.yaw_rate)
+        dd, df = self.actp["ddelta"](v, ay), self.actp["dfx"](v, ay)
+        new = {"ddelta_max": min(dd, self.cfg0.ddelta_max) if dd else self.cfg0.ddelta_max,
+               "dfx_max": min(df, self.cfg0.dfx_max) if df else self.cfg0.dfx_max}
+        if all(abs(new[k] - getattr(self.cfg, k)) <= 0.02 * getattr(self.cfg, k) for k in new):
+            return
+        self.cfg = replace(self.cfg, **new)
+        self.sol.set_input_bounds(self.cfg.ddelta_max, self.cfg.dfx_max)
 
     def set_path(self, path, course=None) -> None:
         """New driver path mid-episode (perception.OnlineRefit after a map refit). The plan is relative to the
@@ -311,6 +374,9 @@ class MpcDriver:
             self.dt_meas += 0.2 * (step - self.dt_meas)
             self.dt_step = step
         self.last_t = o.t
+        if self.actp is not None:          # the trim (shadow / fallback) slews from what was really executed
+            self.trim.steer_prev = float(self.last.steer)
+            self.trim.params["tr_steer_rate"] = self.actp["trim_rate"](o.vx, o.vx * o.yaw_rate)
         trim_cmd = self.trim.act(o)
         log = {"t": o.t, "mode": self.mode, "status": -1, "solve_ms": 0.0, "slack": 0.0, "fallback": 0}
         if self.stop_mode or (self.mode == "launch" and o.vx < self.params["mpc_v_on"]):
@@ -390,6 +456,8 @@ class MpcDriver:
             log.update({"mode": "trim", "why": "dead", "fallback": 1, "status": STATUS_HUNG})
             self.mode = "trim"
             return trim_cmd
+        if self.actp is not None:
+            self._actuator_bounds(o)
         if self.first:
             self.sol.set_model(self.st, self.limits, self.cfg)
         x0, s_abs = self.x0_from(o)

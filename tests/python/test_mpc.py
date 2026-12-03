@@ -66,6 +66,22 @@ class TestModelSt(unittest.TestCase):
         self.assertLess(ay, 25.0)
         self.assertLess(steady_ay_max(self.st, 10.0, math.radians(2.0), math.radians(2.0)), ay)
 
+    def test_speed_grip(self):
+        """kvy (A3): taken from the model's mu_y_v2 only with speed_grip; it raises the high-speed limit and the
+        lateral force in st_terms, and kvy = 0 leaves both unchanged."""
+        dyn = dyn_defaults()
+        for t in ("tyre_front", "tyre_rear"):
+            dyn[t]["mu_y_v2"] = 2e-4
+        off, on = initial_st(dyn), initial_st(dyn, speed_grip=True)
+        self.assertEqual((off.kvy_f, off.kvy_r), (0.0, 0.0))
+        self.assertAlmostEqual(on.kvy_f, 2e-4)
+        a = math.radians(8.0)
+        self.assertGreater(steady_ay_max(on, 20.0, a, a), steady_ay_max(off, 20.0, a, a) + 0.3)
+        x = np.array([0.0, 0.0, 0.0, 20.0, 0.5, 0.3, 0.05, 0.0])
+        f_off = st_rhs(x, [0.0, 0.0], off.as_dict(), 0.0, NP)
+        f_on = st_rhs(x, [0.0, 0.0], on.as_dict(), 0.0, NP)
+        self.assertGreater(abs(f_on[4] - f_off[4]), 1e-3)
+
 
 class TestPedals(unittest.TestCase):
     def test_round_trip(self):
@@ -96,6 +112,9 @@ class FakeSolver:
 
     def set_model(self, st, lim, cfg=None):
         pass
+
+    def set_input_bounds(self, ddelta_max, dfx_max):
+        self.bounds = (ddelta_max, dfx_max)
 
     def solve(self, x0, stage, x_init=None, u_init=None, iters=1, deadline_s=None):
         self.calls += 1
@@ -215,6 +234,32 @@ class TestDriverTiming(unittest.TestCase):
         self.assertEqual((out.throttle, log.get("slew")), (0.3, 1))
         small = Command(steer=drv.st.steer_cmd(0.5 * step), throttle=0.0, brake=0.2)
         self.assertIs(drv._slew(small, {}), small)
+
+    def test_set_actuator(self):
+        """An actuator profile: rate bounds per solve (slower under load), estimator delay, trim slew."""
+        import actuator as A
+        env, course, path, drv = self._driver()
+        drv.params["mpc_est_act"] = 1.0
+        from estimator import EstimatorConfig, StateEstimator
+        drv.est = StateEstimator(env.vehicle, drv.dyn, EstimatorConfig(model="st", steer_delay_frames=1,
+                                                                       pedal_delay_frames=1))
+        prof = {"format": A.PROFILE_FORMAT, "name": "test", "frame_dt": 1.0 / 60.0, "actuator": {
+            "steer": {"delay_s": 1.0 / 60.0, "model": "first_order", "tau_s": 0.05, "rate_max": 1.0,
+                      "rate_derate": {"k_v": 0.02, "min_frac": 0.3}},
+            "throttle": {"rate_up": 5.0, "rate_down": 5.0}, "brake": {"rate_up": 4.0, "rate_down": 4.0}}}
+        A.validate_profile(prof)
+        drv.set_actuator(prof)
+        self.assertEqual(drv.actp["delay_steer"], 1)
+        self.assertEqual(drv.est.cfg.steer_delay_frames, 2)
+        self.assertLess(drv.actp["ddelta"](20.0, 0.0), drv.actp["ddelta"](5.0, 0.0))
+        o = env.reset(*course.start_pose(path))
+        drv.reset()
+        for _ in range(240):
+            cmd = drv.act(o)
+            o = env.step(cmd)
+        self.assertLessEqual(drv.cfg.ddelta_max, drv.cfg0.ddelta_max)
+        self.assertEqual(drv.sol.bounds, (drv.cfg.ddelta_max, drv.cfg.dfx_max))
+        self.assertGreater(drv.trim.params["tr_steer_rate"], 0.0)
 
     def test_shadow_takes_executed_command(self):
         env, course, path, drv = self._driver()

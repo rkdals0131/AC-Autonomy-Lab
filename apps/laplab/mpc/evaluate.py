@@ -132,13 +132,21 @@ def _parse_set(s: str) -> dict:
 
 def cmd_fit(args) -> int:
     """Fits (and caches, as the driver would: run it before a game slot so the driver does not fit on its first
-    frame) the single-track model of each DynEnv model JSON and prints the fit quality."""
+    frame) the single-track model of each DynEnv model JSON and prints the fit quality. 'driver': the models the
+    driver will use (mpc.driver.DEFAULT_MODEL or LAPLAB_MPC_MODEL, + LAPLAB_MPC_LIMIT_MODELS)."""
     from dynenv import default_params as dyn_defaults, load_params
-    from mpc.driver import fitted
+    from mpc.driver import _default_model_paths, fitted
+    models = []
     for m in args.models:
+        if m == "driver":
+            nom, lim = _default_model_paths()
+            models += [nom] + lim
+        else:
+            models.append(m)
+    for m in models:
         dyn = dyn_defaults() if m == "default" else load_params(m)
         t0 = time.time()
-        st = fitted(dyn)
+        st = fitted(dyn, speed_grip=args.speed_grip)
         print(f"{Path(m).name}: fitted in {time.time() - t0:.1f} s")
         print(json.dumps(st.fit, indent=1))
     return 0
@@ -201,7 +209,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("fit")
-    f.add_argument("--models", nargs="+", default=["default"])
+    f.add_argument("--models", nargs="+", default=["default"], help="model JSONs, 'default' (synthetic) or 'driver'")
+    f.add_argument("--speed-grip", action="store_true", help="the fit for mpc_speed_grip=1 (A3, docs/10 section 10)")
     s = sub.add_parser("scen")
     s.add_argument("--dyn-model", default="")
     s.add_argument("--track", default="skidpad_std")

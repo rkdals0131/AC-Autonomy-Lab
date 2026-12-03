@@ -11,8 +11,8 @@ Model (one expression set, `st_terms`, evaluated with numpy or casadi):
 - axle loads: Fz = fz0 + k_ax * ax + k_v2 * vx^2 with ax = (Fx - drag) / m (the axle sums of the DynEnv load
   regression; no lateral transfer at axle level);
 - axle lateral force: Magic Formula shape of the normalized slip alpha / alpha_pk with peak
-  D = mu_y Fz (Fz / fz_ref)^(ls_y - 1) (1 - k_lt (ay / g)^2) - the last factor stands for what lateral load
-  transfer costs an axle (ay = vx r);
+  D = mu_y Fz (Fz / fz_ref)^(ls_y - 1) (1 - k_lt (ay / g)^2) (1 + k_vy vx^2) - k_lt stands for what lateral load
+  transfer costs an axle (ay = vx r), k_vy for the speed-dependent lateral grip of DynEnv format /2 (0 without it);
 - longitudinal: Fx is split front/rear with a drive share (Fx > 0) or a brake share (Fx < 0), blended smoothly;
   the lateral force shrinks with the longitudinal use of the axle, Fy = Fy0 sqrt(1 - (Fx_axle / Dx)^2) (friction
   ellipse, Dx = mu_x Fz (Fz / fz_ref)^(ls_x - 1));
@@ -46,7 +46,7 @@ ST_NAMES = ["m", "iz", "lf", "lr",
             "fz0_f", "fz0_r", "kax_f", "kax_r", "kv2_f", "kv2_r",
             "mu_y_f", "ls_y_f", "fzref_f", "apk_f", "B_f", "C_f", "E_f", "klt_f", "mu_x_f", "ls_x_f",
             "mu_y_r", "ls_y_r", "fzref_r", "apk_r", "B_r", "C_r", "E_r", "klt_r", "mu_x_r", "ls_x_r",
-            "share_drive_f", "share_brake_f", "c_drag", "f_res"]
+            "share_drive_f", "share_brake_f", "c_drag", "f_res", "kvy_f", "kvy_r"]
 
 
 # ----------------------------------------------------------------------------------------------- math backends
@@ -104,7 +104,8 @@ def st_terms(x, u, P, kappa, M=NP) -> dict:
            "ay": ay}
     for ax_, fz, alpha, fx in (("f", fzf, alpha_f, fxf), ("r", fzr, alpha_r, fxr)):
         rel = fz / P[f"fzref_{ax_}"]
-        dy = P[f"mu_y_{ax_}"] * fz * M.pow(rel, P[f"ls_y_{ax_}"] - 1.0) * (1.0 - P[f"klt_{ax_}"] * lt)
+        gv = smax(M, 1.0 + P[f"kvy_{ax_}"] * vx * vx, 0.2, 0.01)      # speed grip (format /2), 1 without it
+        dy = P[f"mu_y_{ax_}"] * fz * M.pow(rel, P[f"ls_y_{ax_}"] - 1.0) * (1.0 - P[f"klt_{ax_}"] * lt) * gv
         dx = P[f"mu_x_{ax_}"] * fz * M.pow(rel, P[f"ls_x_{ax_}"] - 1.0)
         fy0 = dy * mf(M, alpha / P[f"apk_{ax_}"], P[f"B_{ax_}"], P[f"C_{ax_}"], P[f"E_{ax_}"])
         rho = fx / dx
@@ -171,6 +172,8 @@ class StParams:
     share_brake_f: float
     c_drag: float
     f_res: float
+    kvy_f: float = 0.0               # lateral grip factor 1 + kvy vx^2 (speed grip; 0 = none, older fits)
+    kvy_r: float = 0.0
     # around the model (not OCP dynamics parameters)
     fx_drive_max: float = 3000.0     # N, drive force limit at low speed (thr = 1)
     p_drive: float = 60000.0         # W, drive force <= p_drive / vx
@@ -271,8 +274,9 @@ class Pedals:
 
 
 # ----------------------------------------------------------------------------------------------- distillation
-def initial_st(dyn: dict) -> StParams:
-    """Axle-level starting point from the DynEnv model (loads: axle sums; tyres: the wheel curves at axle load)."""
+def initial_st(dyn: dict, speed_grip: bool = False) -> StParams:
+    """Axle-level starting point from the DynEnv model (loads: axle sums; tyres: the wheel curves at axle load).
+    speed_grip: take the model's speed-dependent lateral grip (format /2 mu_y_v2) as kvy (else kvy = 0)."""
     from dynenv import mf_b_for_peak
     c, ld, pt = dyn["chassis"], dyn["loads"], dyn["powertrain"]
     grip = float(dyn.get("surface_grip", 1.0))
@@ -283,7 +287,7 @@ def initial_st(dyn: dict) -> StParams:
         tyre.update({f"mu_y_{ax_}": t["mu_y"] * grip, f"ls_y_{ax_}": t["ls_y"], f"fzref_{ax_}": 2.0 * t["fz_ref"],
                      f"apk_{ax_}": math.radians(t["alpha_pk_deg"]), f"B_{ax_}": mf_b_for_peak(t["c_y"], t["e_y"]),
                      f"C_{ax_}": t["c_y"], f"E_{ax_}": t["e_y"], f"klt_{ax_}": 0.0, f"mu_x_{ax_}": t["mu_x"] * grip,
-                     f"ls_x_{ax_}": t["ls_x"]})
+                     f"ls_x_{ax_}": t["ls_x"], f"kvy_{ax_}": float(t.get("mu_y_v2", 0.0) or 0.0) if speed_grip else 0.0})
     ped = Pedals(dyn)
     v = np.linspace(4.0, 30.0, 27)
     f1 = ped.drive(np.ones_like(v), v)
@@ -443,20 +447,23 @@ def _features(rec: dict, st: StParams) -> dict:
     fzf = np.maximum(st.fz0_f + st.kax_f * ax + st.kv2_f * vx * vx, 0.1 * st.fz0_f)
     fzr = np.maximum(st.fz0_r + st.kax_r * ax + st.kv2_r * vx * vx, 0.1 * st.fz0_r)
     return {"alpha_f": d - np.arctan((vy + st.lf * r) / vxs), "alpha_r": -np.arctan((vy - st.lr * r) / vxs),
-            "fz_f": fzf, "fz_r": fzr, "ay": vx * r, "fx_f": rec["fxf"], "fx_r": rec["fxr"]}
+            "fz_f": fzf, "fz_r": fzr, "ay": vx * r, "fx_f": rec["fxf"], "fx_r": rec["fxr"], "vx": vx}
 
 
+# kvy (speed grip) is NOT fitted: it is taken from the DynEnv model (format /2 mu_y_v2). Fitted, it trades off
+# against the load sensitivity under the aero load (both grow with v^2) and the rear peak slip dropped by 1 deg
 TYRE_FIT = ("mu_y", "ls_y", "apk", "C", "E", "klt", "mu_x")
 _BOUNDS = {"mu_y": (0.3, 4.0), "ls_y": (0.3, 1.2), "apk": (math.radians(2.0), math.radians(25.0)),
            "C": (1.05, 1.95), "E": (-3.0, 0.95), "klt": (-0.2, 0.3), "mu_x": (0.3, 4.0)}
 
 
-def _axle_force(theta: np.ndarray, fz, alpha, fx, ay, fzref, ls_x):
+def _axle_force(theta: np.ndarray, fz, alpha, fx, ay, fzref, ls_x, vx=0.0, kvy=0.0):
     from dynenv import mf_b_for_peak
     mu_y, ls_y, apk, C, E, klt, mu_x = theta
     B = mf_b_for_peak(C, E)
     rel = fz / fzref
-    dy = mu_y * fz * rel ** (ls_y - 1.0) * (1.0 - klt * ay * ay / (G * G))
+    gv = np.maximum(1.0 + kvy * np.asarray(vx) ** 2, 0.2)
+    dy = mu_y * fz * rel ** (ls_y - 1.0) * (1.0 - klt * ay * ay / (G * G)) * gv
     dx = mu_x * fz * rel ** (ls_x - 1.0)
     rho = fx / dx
     g = 1.0 - rho * rho
@@ -465,12 +472,12 @@ def _axle_force(theta: np.ndarray, fz, alpha, fx, ay, fzref, ls_x):
     return dy * np.sin(C * np.arctan(bs - E * (bs - np.arctan(bs)))) * red
 
 
-def fit_st(dyn_params: dict, seconds: float = 8.0, validate: bool = True) -> StParams:
+def fit_st(dyn_params: dict, seconds: float = 8.0, validate: bool = True, speed_grip: bool = False) -> StParams:
     """Single-track parameters distilled from a DynEnv model (dict as dynenv.load_params returns). The fit report
     (st.fit) holds only error metrics."""
     from dynenv import mf_b_for_peak
     from scipy.optimize import least_squares
-    st = initial_st(dyn_params)
+    st = initial_st(dyn_params, speed_grip)
     pr = make_programs(seconds, st.dt)
     rec = simulate_dt(dyn_params, pr)
     tgt = _axle_targets(rec, st)
@@ -479,6 +486,8 @@ def fit_st(dyn_params: dict, seconds: float = 8.0, validate: bool = True) -> StP
     report = {"frames": int(mask.sum()), "manoeuvres": len(pr.v0)}
     for ax_ in ("f", "r"):
         fz, al, fx, ay = (fe[f"fz_{ax_}"][mask], fe[f"alpha_{ax_}"][mask], fe[f"fx_{ax_}"][mask], fe["ay"][mask])
+        vx = fe["vx"][mask]
+        kvy = float(getattr(st, f"kvy_{ax_}"))
         y = tgt[f"fy_{ax_}"][mask]
         fzref = getattr(st, f"fzref_{ax_}")
         ls_x = getattr(st, f"ls_x_{ax_}")
@@ -486,14 +495,14 @@ def fit_st(dyn_params: dict, seconds: float = 8.0, validate: bool = True) -> StP
         lo = np.array([_BOUNDS[k][0] for k in TYRE_FIT])
         hi = np.array([_BOUNDS[k][1] for k in TYRE_FIT])
         scale = float(getattr(st, f"fz0_{ax_}"))
-        res = least_squares(lambda th: (_axle_force(th, fz, al, fx, ay, fzref, ls_x) - y) / scale,
+        res = least_squares(lambda th: (_axle_force(th, fz, al, fx, ay, fzref, ls_x, vx, kvy) - y) / scale,
                             np.clip(th0, lo + 1e-6, hi - 1e-6), bounds=(lo, hi), loss="soft_l1", f_scale=0.05)
         th = res.x
         for k, v in zip(TYRE_FIT, th):
             setattr(st, f"{k}_{ax_}", float(v))
         setattr(st, f"B_{ax_}", mf_b_for_peak(th[3], th[4]))
-        pred = _axle_force(th, fz, al, fx, ay, fzref, ls_x)
-        pred0 = _axle_force(th0, fz, al, fx, ay, fzref, ls_x)
+        pred = _axle_force(th, fz, al, fx, ay, fzref, ls_x, vx, kvy)
+        pred0 = _axle_force(th0, fz, al, fx, ay, fzref, ls_x, vx, kvy)
         ss = float(np.sum((y - y.mean()) ** 2))
         report[f"axle_{ax_}"] = {"r2": round(1.0 - float(np.sum((pred - y) ** 2)) / ss, 4),
                                  "rms_n": round(float(np.sqrt(np.mean((pred - y) ** 2))), 1),
@@ -615,7 +624,8 @@ def steady_ay_max(st: StParams, v: float, alim_f: float, alim_r: float, lam: flo
 
     def axle_max(ax: str, alim: float, fz: float, ay: float) -> float:
         dy = (getattr(st, f"mu_y_{ax}") * fz * (fz / getattr(st, f"fzref_{ax}")) ** (getattr(st, f"ls_y_{ax}") - 1.0)
-              * (1.0 - getattr(st, f"klt_{ax}") * ay * ay / (G * G)))
+              * (1.0 - getattr(st, f"klt_{ax}") * ay * ay / (G * G))
+              * max(1.0 + getattr(st, f"kvy_{ax}", 0.0) * v * v, 0.2))
         B, C, E, apk = (getattr(st, f"{k}_{ax}") for k in ("B", "C", "E", "apk"))
         best = 0.0
         for a in np.linspace(0.0, alim, 60):
