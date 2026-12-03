@@ -404,11 +404,12 @@ def act_pick(seed: int, frac: float) -> bool:
 
 
 def dart_for(job: dict, actuated: bool) -> tuple:
-    """The DART noise of an episode: none in actuator-DR episodes unless job['dart_act'] (the MPC teacher with the
-    example EPS loses the car from 0.02 steering noise: 4 of 4 episodes off course, 0 of 4 without the actuator or
-    without the noise; the loop is marginally stable)."""
+    """The DART noise of an episode; job['dart_act'] False: none in actuator-DR episodes. On by default since A4's
+    mpc_exec_band (0bae7bc): before it the MPC teacher planned from the noisy executed steering, integrated the
+    noise into a random walk at the example EPS's rate limit and lost the car (4 of 4 off course at 0.02); with it
+    0 of 8 (docs/11 section 11.8)."""
     d = tuple(float(x) for x in job.get("dart", (0.0, 0.0)))
-    return d if (not actuated or job.get("dart_act")) else (0.0, 0.0)
+    return d if (not actuated or job.get("dart_act", True)) else (0.0, 0.0)
 
 
 def run_job(job: dict) -> dict:

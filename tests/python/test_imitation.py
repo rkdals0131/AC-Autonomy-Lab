@@ -163,6 +163,10 @@ class TestImitationDriver(unittest.TestCase):
         ex = [d.act(None).steer for _ in range(300)]
         self.assertGreater(np.std(ex), 0.02)
         self.assertAlmostEqual(d.shadow_cmds["teacher"].steer, 0.3)
+        # actuator-DR episodes get the DART noise too unless the job turns it off
+        self.assertEqual(K.dart_for({"dart": (0.02, 0.0)}, True), (0.02, 0.0))
+        self.assertEqual(K.dart_for({"dart": (0.02, 0.0), "dart_act": False}, True), (0.0, 0.0))
+        self.assertEqual(K.dart_for({"dart": (0.02, 0.0), "dart_act": False}, False), (0.02, 0.0))
 
 
 @unittest.skipUnless(HAVE_TORCH, "torch / onnxruntime missing")
