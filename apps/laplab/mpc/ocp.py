@@ -451,12 +451,15 @@ class MpcSolver:
             j["go"].wait()
             j["go"].clear()
             stall, self.stall_next = getattr(self, "stall_next", 0.0), 0.0
+            t_go = time.perf_counter()
             if stall > 0.0:               # test hook (driver mpc_hang_at): this call misses its deadline
                 time.sleep(stall)
             try:
                 j["out"] = self._solve(*j["args"])
             except BaseException as e:  # noqa: BLE001 - handed to the caller
                 j["out"] = e
+            if getattr(self, "hung", False):  # the late return of a call the caller gave up on (diagnostics)
+                self.hung_return = {"wall_s": time.perf_counter() - t_go, **dict(self.stats)}
             j["done"].set()
 
     def _solve(self, x0: np.ndarray, stage: np.ndarray, x_init: np.ndarray | None = None,
@@ -476,16 +479,19 @@ class MpcSolver:
             sol.set_flat("u", np.ascontiguousarray(u_init, dtype=float).ravel())
         t_tot = 0.0
         status = 0
+        qp_it = 0
         for _ in range(max(1, iters)):
             status = sol.solve()
             t_tot += float(sol.get_stats("time_tot"))
+            with contextlib.suppress(Exception):
+                qp_it += int(np.sum(sol.get_stats("qp_iter")))
             if status not in (0, 2):
                 break
         self.x = sol.get_flat("x").reshape(self.N + 1, NX)
         self.u = sol.get_flat("u").reshape(self.N, NU)
         sl, su = sol.get_flat("sl"), sol.get_flat("su")
-        self.stats = {"status": int(status), "time_s": t_tot, "slack_max": float(max(sl.max(initial=0.0),
-                                                                                      su.max(initial=0.0)))}
+        self.stats = {"status": int(status), "time_s": t_tot, "qp_iter": qp_it,
+                      "slack_max": float(max(sl.max(initial=0.0), su.max(initial=0.0)))}
         finite = bool(np.isfinite(self.x).all() and np.isfinite(self.u).all())
         if status not in (0, 2) or not finite:
             # a failed QP (max iterations, NaN) leaves its iterates / multipliers in the solver memory: start clean

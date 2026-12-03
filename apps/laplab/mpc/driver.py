@@ -87,9 +87,18 @@ DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance"
             "mpc_dist_k": 0.3, "mpc_grip_tau": 1.0, "mpc_grip_vref_max": 1.0, "mpc_slide_deg": 3.0,
             "mpc_deadline_s": 0.25, "mpc_fb_slew": 1.0, "mpc_speed_grip": 0.0, "mpc_rearm_max": 3.0,
             "mpc_rearm_s": 0.5, "mpc_hang_at": -1.0,
-            "mpc_vref_reach": 1.0, "mpc_rate_frac": 0.7, "mpc_steer_tau": -1.0}
+            "mpc_vref_reach": 1.0, "mpc_rate_frac": 0.7, "mpc_steer_tau": -1.0,
+            # A4 unknown-grip start (docs/10 section 13): prior grip scale, posterior estimate (off by default)
+            "mpc_grip0": 1.0, "mpc_grip_bayes": 0.0, "mpc_grip_sigma0": 0.2, "mpc_grip_k": 1.5, "mpc_grip_r": 0.3,
+            "mpc_grip_q": 0.01, "mpc_grip_probe": 0.0, "mpc_grip_probe_s": 8.0, "mpc_grip_sigma_done": 0.04,
+            "mpc_grip_carry": 1.0,
+            # traction control on the executed throttle (0 = off): cut when the largest wheel slip ratio passes
+            # mpc_tc_slip (the car drives all four wheels; at low grip a full-throttle launch spins them for
+            # seconds and the front loses its lateral force - the unknown-grip study's x0.7 DNFs)
+            "mpc_tc_slip": 0.0, "mpc_tc_gain": 5.0}
 _DEFAULT_CFG: MpcConfig | None = None    # process-wide override of MpcConfig() (experiments)
-GRIP_MIN, GRIP_MAX = 0.80, 1.15
+GRIP_MIN, GRIP_MAX = 0.80, 1.15                # A2 estimate
+MU_MIN, MU_MAX = 0.5, 1.7                      # posterior estimate (mpc_grip_bayes)
 STATUS_SLIDE = -5                        # not solved: the car slides far beyond the rear slip limit
 RUNTIME_W = ("w_n", "w_chi", "w_v", "w_r", "w_ddelta", "w_dfx", "w_term", "ddelta_max", "dfx_max")
 TAIL_FRAMES = 3
@@ -114,6 +123,23 @@ def _load_dyn(path: str | None) -> dict:
 
 
 _FITS: dict[str, StParams] = {}
+
+
+def grip_measure(mu: float, var: float, z: float, r2: float) -> tuple[float, float]:
+    """Kalman update of the grip posterior N(mu, var) with a measurement z of variance r2."""
+    k = var / (var + r2)
+    return mu + k * (z - mu), (1.0 - k) * var
+
+
+def grip_at_least(mu: float, var: float, low: float) -> tuple[float, float]:
+    """The grip posterior N(mu, var) given grip >= low (the moments of the truncated normal, matched back to a
+    normal). A bound far below the mean (3 sd) changes nothing."""
+    sd = math.sqrt(var)
+    a = (low - mu) / sd
+    if a <= -3.0:
+        return mu, var
+    lam = math.exp(-0.5 * a * a) / math.sqrt(2 * math.pi) / max(1e-300, 0.5 * math.erfc(a / math.sqrt(2)))
+    return mu + sd * lam, var * max(1e-4, 1.0 + a * lam - lam * lam)
 
 
 def fitted(dyn: dict, cache: bool = True, speed_grip: bool = False) -> StParams:
@@ -277,6 +303,9 @@ class MpcDriver:
         self.actp = None                  # actuator profile (set_actuator): input-rate bounds per solve
         self.cfg0 = self.cfg
         self.stop_mode = False
+        self.post = None                  # grip posterior [mean, variance, best unsaturated bound] (mpc_grip_bayes)
+        self.ay_cap1 = np.stack([self.ay_tab[0], [model_st.steady_ay_max(st, float(v), st.apk_f, st.apk_r, 1.0)
+                                                  for v in self.ay_tab[0]]])   # lateral limit at grip 1, full slip
         if self.own_solver and float(p["mpc_rearm_max"]) > 0:
             prefetch_spare(self.sol.cfg)   # a spare for the watchdog (loads in the background)
         self.reset()
@@ -296,6 +325,7 @@ class MpcDriver:
             if float(self.params["mpc_rearm_max"]) > 0:
                 prefetch_spare(self.sol.cfg)
         self.rearms = 0
+        self.retired = []
         self.recover_frames = RECOVER_FRAMES
         self.rearm_pending = False
         self.hang_done = False
@@ -317,7 +347,13 @@ class MpcDriver:
         self.first = True
         self.dist = np.zeros(3)
         self.delta_a = None               # actual wheel angle estimate (steering lag, A4)
-        self.grip = 1.0
+        p = self.params
+        if self.post is None or not (float(p["mpc_grip_bayes"]) > 0 and float(p["mpc_grip_carry"]) > 0):
+            self.post = [float(p["mpc_grip0"]), float(p["mpc_grip_sigma0"]) ** 2, 0.0]
+        self.t_mpc0 = None
+        self.tc_cut = 0.0
+        self.t_sure = None                # time into the run when the grip sd first reached mpc_grip_sigma_done
+        self.grip = self._mu_cmd(0.0) if float(p["mpc_grip_bayes"]) > 0 else float(p["mpc_grip0"])
         self.frames: list[dict] = []
         self.log: dict = {}
 
@@ -459,15 +495,29 @@ class MpcDriver:
         else:
             if self.mode == "launch":
                 self.mode, self.first = "mpc", True
+                self.t_mpc0 = o.t
                 log["mode"] = "mpc"
             cmd = self._mpc(o, trim_cmd, log)
             if log.get("fallback") and log.get("mode") in ("trim", "recover"):
                 cmd = self._slew(cmd, log)
+        if float(self.params["mpc_tc_slip"]) > 0.0 and not self.stop_mode:
+            cmd = self._tc(cmd, o, log)
         self.last = cmd
         log["wall_ms"] = (time.perf_counter() - w0) * 1e3
         self.log = log
         self.frames.append(log)
         return cmd
+
+    def _tc(self, cmd: Command, o: Obs, log: dict) -> Command:
+        """Traction control (mpc_tc_slip > 0), as accel.LaunchDriver's: the throttle is cut by
+        mpc_tc_gain x (slip ratio - mpc_tc_slip), cut at once, given back over ~0.1 s."""
+        slip = max((float(k) for k in (o.slip_ratio or ())), default=0.0)
+        target = min(1.0, float(self.params["mpc_tc_gain"]) * max(0.0, slip - float(self.params["mpc_tc_slip"])))
+        self.tc_cut = target if target > self.tc_cut else self.tc_cut + 0.3 * (target - self.tc_cut)
+        if self.tc_cut <= 1e-3 or cmd.throttle <= 0.0:
+            return cmd
+        log["tc"] = round(self.tc_cut, 3)
+        return replace(cmd, throttle=float(cmd.throttle * (1.0 - self.tc_cut)))
 
     def _slew(self, cmd: Command, log: dict) -> Command:
         """Fallback to trim: the wheel angle moves at most mpc_fb_slew x the MPC's own rate limit (ddelta_max) per
@@ -574,6 +624,7 @@ class MpcDriver:
         if sol is None:
             prefetch_spare(self.sol.cfg)
             return False
+        self.retired.append(self.sol)    # diagnostics: did the retired call come back, and how late (summary)
         self.sol = sol
         self.rearms += 1
         prefetch_spare(sol.cfg)            # the next spare
@@ -595,7 +646,10 @@ class MpcDriver:
             self.sol.set_model(self.st, self.limits, self.cfg)
         x0, s_abs = self.x0_from(o)
         self._observe(x0)
-        self._grip_update(x0)
+        if float(self.params["mpc_grip_bayes"]) > 0:
+            self._grip_bayes(x0, o.t)
+        else:
+            self._grip_update(x0)
         self.sol.dist = self.dist
         self.sol.lag = self.lag
         self.sol.grip = self.grip
@@ -625,12 +679,12 @@ class MpcDriver:
         self.log = log
         slack_early = self._early_slack() if ok_num else float("inf")
         solve_ms = stats.get("time_s", 0.0) * 1e3
-        log.update({"status": int(status), "solve_ms": solve_ms, "slack": slack_early,
+        log.update({"status": int(status), "solve_ms": solve_ms, "slack": slack_early, "qp_iter": int(stats.get("qp_iter", 0)),
                     "slack_max": stats.get("slack_max", 0.0), "iters": iters, "s": s_abs,
                     "n": float(x0[IX["n"]]), "v_ref": float(stage[0, 5]), "vx": float(x0[IX["vx"]]),
                     "alpha_f0": self._alpha_f(x0), "delta0": float(x0[IX["delta"]]),
                     "dax": float(self.dist[0]), "day": float(self.dist[1]), "dr": float(self.dist[2]),
-                    "grip": float(self.grip)})
+                    "grip": float(self.grip), "mu_hat": float(self.post[0]), "mu_sd": math.sqrt(self.post[1])})
         why = ("hung" if status == STATUS_HUNG else "slide" if status == STATUS_SLIDE else "nan" if not ok_num else "status" if status not in (0, 2) else
                "time" if solve_ms > self.params["mpc_budget_ms"] * iters else
                "slack" if slack_early > self.params["mpc_slack_max"] else "")
@@ -712,6 +766,60 @@ class MpcDriver:
         a = 1.0 - math.exp(-self.dt_step * w / tau)
         self.grip = float(np.clip(self.grip + a * (target - self.grip), GRIP_MIN, GRIP_MAX))
 
+    def _mu_cmd(self, t_run: float) -> float:
+        """The grip scale the MPC plans with (mpc_grip_bayes): mu_eff = max(mean - k sd, the best grip already
+        reached without saturating). While probing (mpc_grip_probe > 0, sd above mpc_grip_sigma_done) it ramps over
+        mpc_grip_probe_s from mu_eff to mean + probe x sd: deliberate excitation, so the tyres show their limit."""
+        p = self.params
+        mu, var, low = self.post
+        sd = math.sqrt(var)
+        m = max(mu - float(p["mpc_grip_k"]) * sd, low)
+        probe = float(p["mpc_grip_probe"])
+        if probe > 0.0 and sd > float(p["mpc_grip_sigma_done"]):
+            frac = min(max(t_run / max(float(p["mpc_grip_probe_s"]), 1e-3), 0.0), 1.0)
+            m = max(m, m + frac * (mu + probe * sd - m))
+        return float(np.clip(m, MU_MIN, MU_MAX))
+
+    def _grip_bayes(self, x0: np.ndarray, t: float) -> None:
+        """Grip posterior (mean, variance) of one friction scale for both axles; the variance only shrinks with
+        informative excitation:
+        - near the limit (model utilisation at the grip in use > 0.7): the measured lateral acceleration (model +
+          the observer's lateral disturbance) over the model's, a Kalman update with noise mpc_grip_r / weight;
+        - below the limit (both slip angles under 85 % of the peak slip): the lateral acceleration reached without
+          saturating bounds the grip from below (x 0.95 margin), a truncated-normal update, once per new best bound.
+        Random-walk drift mpc_grip_q per sqrt(s). The MPC plans with _mu_cmd (friction parameters and the speed
+        target, sqrt, up to mpc_grip_vref_max)."""
+        p = self.params
+        mu, var, low = self.post
+        var += float(p["mpc_grip_q"]) ** 2 * self.dt_step
+        vx = float(x0[IX["vx"]])
+        if not (self.X is None or self.first or self.mode != "mpc" or vx < 6.0):
+            P = self.st.as_dict()
+            for k in ("mu_y_f", "mu_y_r", "mu_x_f", "mu_x_r"):
+                P[k] = P[k] * self.grip
+            P["w_lag"], P["k_lag"] = float(self.lag[0]), float(self.lag[1])
+            T = st_terms(x0, (0.0, 0.0), P, 0.0, NP)
+            d = float(T["delta_t"])
+            a_lat = float((T["fy_r"] + T["fx_f"] * math.sin(d) + T["fy_f"] * math.cos(d)) / P["m"])
+            a_meas = a_lat + float(self.dist[1])
+            ell = max(float(T["ell_f"]), float(T["ell_r"]))
+            w = min(max((ell - 0.7) / 0.25, 0.0), 1.0)
+            if w > 0.0 and abs(a_lat) >= 3.0:
+                z = self.grip * a_meas / a_lat
+                R = (float(p["mpc_grip_r"]) / w) ** 2
+                mu, var = grip_measure(mu, var, z, R)
+            af = abs(d - math.atan((x0[IX["vy"]] + self.st.lf * x0[IX["r"]]) / vx))
+            ar = abs(math.atan((x0[IX["vy"]] - self.st.lr * x0[IX["r"]]) / vx))
+            if af < 0.85 * self.st.apk_f and ar < 0.85 * self.st.apk_r and abs(a_meas) >= 3.0:
+                L = 0.95 * abs(a_meas) / float(np.interp(vx, self.ay_cap1[0], self.ay_cap1[1]))
+                if L > low + 0.005:
+                    low = L
+                    mu, var = grip_at_least(mu, var, L)
+        self.post = [float(np.clip(mu, MU_MIN, MU_MAX)), float(min(var, 1.0)), float(low)]
+        if self.t_sure is None and var <= float(p["mpc_grip_sigma_done"]) ** 2 and self.t_mpc0 is not None:
+            self.t_sure = t - self.t_mpc0
+        self.grip = self._mu_cmd(0.0 if self.t_mpc0 is None else t - self.t_mpc0)
+
     def _early_slack(self, horizon_s: float = 0.4) -> float:
         """Largest slack of the vehicle constraints (bounds, friction, slip, power; normalized, the Fx bound in kN)
         in the first horizon_s of the plan. The corridor is left out: a plan that cuts a cone line is still the
@@ -751,9 +859,22 @@ class MpcDriver:
                 "slack_p99": round(float(np.percentile([f["slack"] for f in fr], 99)), 4),
                 "why": dict(Counter(f["why"] for f in fr if f.get("fallback") and f.get("why"))),
                 "hangs": int(sum(f.get("why") == "hung" for f in fr)), "rearms": int(sum(1 for f in fr if f.get("rearm"))),
-                "rearmed": int(sum(1 for f in fr if f.get("rearmed")))}
+                "rearmed": int(sum(1 for f in fr if f.get("rearmed"))),
+                "qp_iter_p99": int(np.percentile([f.get("qp_iter", 0) for f in fr], 99)),
+                "qp_iter_max": int(max(f.get("qp_iter", 0) for f in fr)),
+                "hung_late": [(round(r.hung_return["wall_s"], 3), r.hung_return.get("qp_iter"))
+                              if getattr(r, "hung_return", None) else None for r in self.retired if getattr(r, "hung", False)],
+                "grip_end": round(float(self.grip), 4), "mu_hat": round(float(self.post[0]), 4),
+                "mu_sd": round(math.sqrt(self.post[1]), 4), "mu_low": round(float(self.post[2]), 4),
+                "t_sure": None if self.t_sure is None else round(float(self.t_sure), 2),
+                "tc_share": round(float(np.mean([1.0 if f.get("tc") else 0.0 for f in self.frames])), 4)}
 
 
-def make(path, vehicle: VehicleInfo, params: dict, course=None) -> MpcDriver:
-    """Bench factory (bench.make_factory 'mpc.driver:make')."""
+def make(path, vehicle: VehicleInfo, params: dict, course=None, model: str | None = None) -> MpcDriver:
+    """Bench factory (bench.make_factory 'mpc.driver:make'). model: the DynEnv model JSON the MPC's single-track
+    model is fitted to (bench candidate 'model='; default LAPLAB_MPC_MODEL / v2)."""
+    if model:
+        p = {**DEFAULTS, **(params or {})}
+        st, dyn, limits = model_bundle(nominal=model, speed_grip=bool(float(p["mpc_speed_grip"])))
+        return MpcDriver(path, vehicle, params, course=course, st=st, dyn=dyn, limits=limits)
     return MpcDriver(path, vehicle, params, course=course)
