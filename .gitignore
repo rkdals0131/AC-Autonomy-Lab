@@ -33,3 +33,10 @@ __pycache__/
 # scripts/install_tracks.py copies it here from the track ZIPs you obtain yourself.
 /tracks/*
 !/tracks/README.md
+
+# acados: built outside the repo, third_party/acados is a junction to D:\AC-Autonomy-Lab-data\acados
+# (README "Python 환경"); solver code that acados_template generates
+/third_party/
+c_generated_code/
+acados_ocp*.json
+acados_sim*.json

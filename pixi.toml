@@ -28,8 +28,14 @@ pytorch-gpu = ">=2.15.0,<3"
 onnx = ">=1.23.2,<2"
 # not used directly: keeps ros2-tf2-tools' graphviz from being swapped for graphviz 2.38 when pytorch moves icu
 graphviz = ">=14.1.2"
+# onnxruntime-gpu (PyPI, below) loads the CUDA runtime from the env
 cuda-cudart = ">=13.4.92,<14"
+# torch's default (dynamo) ONNX exporter
 onnxscript = ">=0.7.2,<0.8"
+# acados_template's dependencies, from conda-forge rather than PyPI
+matplotlib-base = "*"
+cython = "*"
+deprecated = "*"
 
 [activation]
 scripts = ["ros2/activate.bat"]
@@ -55,10 +61,15 @@ tune = { cmd = "python apps/laplab/tune.py" }
 tune-dry = { cmd = "python apps/laplab/tune.py --env kinematic" }
 # Common benchmark with GT noise (docs/04_benchmark_and_noise.md); offline only
 bench = { cmd = "python apps/laplab/bench.py" }
+# Smoke test of torch CUDA + ONNX + acados (README, Python env section)
+check-env = { cmd = "python tools/check_env.py" }
 night-mock = { cmd = "python apps/supervisor/supervisor.py --mock --plan ros2/src/ac_experiments/test/e2e_tiny_plan.json" }
 exp-pause = { cmd = "ros2 service call /ac/experiment/pause std_srvs/srv/Trigger" }
 exp-resume = { cmd = "ros2 service call /ac/experiment/resume std_srvs/srv/Trigger" }
 exp-stop = { cmd = "ros2 service call /ac/experiment/stop std_srvs/srv/Trigger" }
 
 [pypi-dependencies]
+# CUDA 13 build (conda-forge's onnxruntime CUDA build targets CUDA 12.9 and clashes with pytorch's 13.x)
 onnxruntime-gpu = ">=1.32.0, <2"
+# acados Python interface from the local acados build (third_party/acados is a junction, see README)
+acados_template = { path = "third_party/acados/interfaces/acados_template", editable = true }
