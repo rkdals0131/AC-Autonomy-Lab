@@ -91,11 +91,13 @@ class FakeSolver:
         self.u = np.zeros((self.N, NU))
         self.stats = {}
         self.dist = np.zeros(3)
+        self.grip = 1.0
+        self.dead = False
 
     def set_model(self, st, lim, cfg=None):
         pass
 
-    def solve(self, x0, stage, x_init=None, u_init=None, iters=1):
+    def solve(self, x0, stage, x_init=None, u_init=None, iters=1, deadline_s=None):
         self.calls += 1
         ok = self.calls <= self.ok_calls
         self.x = np.tile(x0, (self.N + 1, 1))
@@ -147,6 +149,124 @@ class TestDriverFallback(unittest.TestCase):
         cmd = drv.act(o)
         self.assertEqual(drv.log["mode"], "trim")
         self.assertGreater(cmd.throttle + cmd.brake, -1.0)
+
+
+class TestDriverTiming(unittest.TestCase):
+    """Frame-rate independence (the game's frame rate is not locked) and the shadow commit."""
+
+    def _driver(self):
+        from mpc.driver import MpcDriver
+        dyn = dyn_defaults()
+        env = DynEnv(dyn)
+        course = make_course("oval", env.vehicle, driver="trim")
+        p = {**default_params(), "mpc_v_on": -1.0}
+        path = course.path(p)
+        cfg = MpcConfig()
+        drv = MpcDriver(path, env.vehicle, p, course=course, st=initial_st(dyn), dyn=dyn, cfg=cfg,
+                        solver=FakeSolver(cfg, ok_calls=10 ** 6))
+        return env, course, path, drv
+
+    def test_observer_frame_rate_independent(self):
+        _, _, _, drv = self._driver()
+        out = {}
+        for hz in (60.0, 160.0):
+            drv.reset()
+            drv.mode, drv.first, drv.dt_step = "mpc", False, 1.0 / hz
+            x = np.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0])
+            drv.X = np.tile(x, (len(drv.t_nodes), 1))       # the plan holds vx = 10 m/s
+            for _ in range(int(round(0.5 * hz))):
+                x0 = x.copy()
+                # the car has 1 m/s^2 the model does not; the plan already carries the current estimate
+                x0[3] += (1.0 - drv.dist[0]) / hz
+                drv._observe(x0)
+            out[hz] = drv.dist[0]
+        expect = 1.0 - math.exp(-0.5 * float(drv.params["mpc_dist_k"]) / drv.DIST_TAU_S[0])
+        self.assertAlmostEqual(out[60.0], expect, delta=0.01)
+        self.assertAlmostEqual(out[160.0], expect, delta=0.01)
+
+    def test_set_path_mid_episode(self):
+        """perception.OnlineRefit swaps the path after a map refit: references and the trim shadow follow it."""
+        env, course, path, drv = self._driver()
+        o = env.reset(*course.start_pose(path))
+        drv.reset()
+        for _ in range(30):
+            o = env.step(drv.act(o))
+        new = course.path({**drv.params, "line_margin": float(drv.params.get("line_margin", 0.3)) + 0.05})
+        hint0 = drv.hint
+        drv.set_path(new)
+        self.assertIs(drv.path, new)
+        self.assertIs(drv.trim.track, new)
+        self.assertLess(abs(float(new.s[drv.hint]) - float(path.s[hint0])), 2.0)
+        for _ in range(30):
+            cmd = drv.act(o)
+            self.assertTrue(all(math.isfinite(v) for v in (cmd.steer, cmd.throttle, cmd.brake)))
+            o = env.step(cmd)
+
+    def test_fallback_steering_slew(self):
+        """The handover to trim moves the wheel angle at most ddelta_max x dt per frame."""
+        _, _, _, drv = self._driver()
+        drv.reset()
+        drv.dt_step = 1.0 / 60.0
+        drv.last = Command(steer=0.0, throttle=0.0, brake=0.0)
+        log = {}
+        out = drv._slew(Command(steer=0.8, throttle=0.3, brake=0.0), log)
+        step = drv.cfg.ddelta_max / 60.0
+        self.assertAlmostEqual(drv.st.steer_delta(out.steer), step, places=6)
+        self.assertEqual((out.throttle, log.get("slew")), (0.3, 1))
+        small = Command(steer=drv.st.steer_cmd(0.5 * step), throttle=0.0, brake=0.2)
+        self.assertIs(drv._slew(small, {}), small)
+
+    def test_shadow_takes_executed_command(self):
+        env, course, path, drv = self._driver()
+        o = env.reset(*course.start_pose(path))
+        drv.reset()
+        drv.act(o)
+        executed = Command(steer=0.3, throttle=0.0, brake=0.4)
+        self.assertTrue(drv.external_commit)
+        drv.commit_executed(executed)
+        o = env.step(executed)
+        x0, _ = drv.x0_from(o)
+        self.assertAlmostEqual(x0[6], drv.st.steer_delta(0.3), places=9)
+        self.assertAlmostEqual(x0[7], drv.pedals.force(0.0, 0.4, max(o.vx, 0.0)), places=6)
+
+
+class TestSolverGuard(unittest.TestCase):
+    """A solve that does not return (HPIPM stalled on a NaN QP once) must not freeze the driver."""
+
+    def test_deadline_marks_dead(self):
+        import time as _t
+        from mpc.ocp import STATUS_HUNG, MpcSolver
+        sol = MpcSolver.__new__(MpcSolver)            # no acados: only the guard
+        sol.dead, sol._job, sol.stats = False, None, {}
+        sol._solve = lambda *a: (_t.sleep(0.02), 0)[1]
+        self.assertEqual(sol.solve(None, None, deadline_s=1.0), 0)
+        sol._solve = lambda *a: (_t.sleep(2.0), 0)[1]
+        t0 = _t.perf_counter()
+        self.assertEqual(sol.solve(None, None, deadline_s=0.1), STATUS_HUNG)
+        self.assertLess(_t.perf_counter() - t0, 1.0)
+        self.assertTrue(sol.dead and sol.hung)
+        self.assertEqual(sol.solve(None, None, deadline_s=0.1), STATUS_HUNG)
+        sol.close()                                    # a dead instance is never freed (no exception)
+
+    def test_driver_trims_after_hang(self):
+        from mpc.driver import MpcDriver
+        from mpc.ocp import STATUS_HUNG
+        dyn = dyn_defaults()
+        env = DynEnv(dyn)
+        course = make_course("oval", env.vehicle, driver="trim")
+        p = {**default_params(), "mpc_v_on": -1.0}
+        path = course.path(p)
+        cfg = MpcConfig()
+        fake = FakeSolver(cfg, ok_calls=10 ** 6)
+        drv = MpcDriver(path, env.vehicle, p, course=course, st=initial_st(dyn), dyn=dyn, cfg=cfg, solver=fake)
+        o = env.reset(*course.start_pose(path))
+        drv.reset()
+        o = env.step(drv.act(o))
+        fake.dead = True
+        for _ in range(3):
+            o = env.step(drv.act(o))
+            self.assertEqual(drv.log["mode"], "trim")
+            self.assertEqual(drv.log["status"], STATUS_HUNG)
 
 
 @unittest.skipUnless(acados_available(), "acados / acados_template not available")

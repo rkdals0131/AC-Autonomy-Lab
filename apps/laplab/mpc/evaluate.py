@@ -131,12 +131,14 @@ def _parse_set(s: str) -> dict:
 
 
 def cmd_fit(args) -> int:
+    """Fits (and caches, as the driver would: run it before a game slot so the driver does not fit on its first
+    frame) the single-track model of each DynEnv model JSON and prints the fit quality."""
     from dynenv import default_params as dyn_defaults, load_params
-    from mpc.model_st import fit_st
+    from mpc.driver import fitted
     for m in args.models:
         dyn = dyn_defaults() if m == "default" else load_params(m)
         t0 = time.time()
-        st = fit_st(dyn)
+        st = fitted(dyn)
         print(f"{Path(m).name}: fitted in {time.time() - t0:.1f} s")
         print(json.dumps(st.fit, indent=1))
     return 0

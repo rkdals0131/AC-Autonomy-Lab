@@ -36,7 +36,9 @@ dynenv.default_params(). Fits are cached under bridge/recordings/models/mpc/ (gi
 Params (float, from the candidate's params; defaults below): mpc_v_on, mpc_lam, mpc_alpha_k (slip limit = k x the
 peak slip angle), mpc_clearance, mpc_v_scale, mpc_a_lat / mpc_a_acc / mpc_a_brake / mpc_v_max (speed profile
 overrides), mpc_ay_frac (factor on the steady-state lateral limit that caps the speed profile), mpc_budget_ms,
-mpc_slack_max, mpc_est_act, and runtime cost weights mpc_w_n / mpc_w_chi / mpc_w_v / mpc_w_r / mpc_w_ddelta /
+mpc_slack_max, mpc_est_act, mpc_dist_k (disturbance observer speed), mpc_grip_tau / mpc_grip_vref_max (online grip
+estimate), mpc_slide_deg, mpc_deadline_s (solver watchdog), mpc_fb_slew (steering rate on the fallback to trim, x
+ddelta_max), and runtime cost weights mpc_w_n / mpc_w_chi / mpc_w_v / mpc_w_r / mpc_w_ddelta /
 mpc_w_dfx / mpc_w_term / mpc_ddelta_max / mpc_dfx_max (same compiled solver).
 """
 from __future__ import annotations
@@ -49,6 +51,7 @@ import math
 import os
 import sys
 import time
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -62,15 +65,21 @@ import numpy as np  # noqa: E402
 
 from driver import Command, Obs, VehicleInfo, default_params  # noqa: E402
 from mpc import model_st  # noqa: E402
-from mpc.model_st import Pedals, StParams  # noqa: E402
-from mpc.ocp import IX, NU, NX, MpcConfig, MpcLimits, MpcSolver  # noqa: E402
+from mpc.model_st import NP, Pedals, StParams, st_terms  # noqa: E402
+from mpc.ocp import IX, NU, NX, STATUS_HUNG, MpcConfig, MpcLimits, MpcSolver  # noqa: E402
 from mpc.refs import PathRef, wrap_pi  # noqa: E402
 
 MODELS_DIR = REPO / "bridge" / "recordings" / "models"
 CACHE_DIR = MODELS_DIR / "mpc"
-DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 1.0, "mpc_clearance": 0.10, "mpc_v_scale": 1.0,
-            "mpc_ay_frac": 1.08, "mpc_budget_ms": 12.0, "mpc_slack_max": 0.6, "mpc_est_act": -1.0}
+# A2 choices (docs/10 section 7): slow disturbance observer (mpc_dist_k 0.3), online grip estimate (1 s, speed target
+# never raised by it), rear/front slip limit at 90 % of the fitted peak
+DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance": 0.10, "mpc_v_scale": 1.0,
+            "mpc_ay_frac": 1.08, "mpc_budget_ms": 12.0, "mpc_slack_max": 0.6, "mpc_est_act": -1.0,
+            "mpc_dist_k": 0.3, "mpc_grip_tau": 1.0, "mpc_grip_vref_max": 1.0, "mpc_slide_deg": 3.0,
+            "mpc_deadline_s": 0.25, "mpc_fb_slew": 1.0}
 _DEFAULT_CFG: MpcConfig | None = None    # process-wide override of MpcConfig() (experiments)
+GRIP_MIN, GRIP_MAX = 0.80, 1.15
+STATUS_SLIDE = -5                        # not solved: the car slides far beyond the rear slip limit
 RUNTIME_W = ("w_n", "w_chi", "w_v", "w_r", "w_ddelta", "w_dfx", "w_term", "ddelta_max", "dfx_max")
 TAIL_FRAMES = 3
 RECOVER_FRAMES = 10
@@ -155,8 +164,8 @@ def shared_solver(cfg: MpcConfig | None = None) -> MpcSolver:
     from mpc.ocp import structure_hash
     cfg = cfg or _DEFAULT_CFG or MpcConfig()
     h = structure_hash(cfg)
-    if h not in _SOLVERS:
-        _SOLVERS[h] = MpcSolver(cfg)
+    if h not in _SOLVERS or _SOLVERS[h].dead:
+        _SOLVERS[h] = MpcSolver(cfg)      # a dead (hung) instance is dropped, never freed
     return _SOLVERS[h]
 
 
@@ -182,6 +191,7 @@ class MpcDriver:
         self.st, self.dyn = st, dyn
         self.pedals = Pedals(dyn)
         self.cfg = cfg or _DEFAULT_CFG or MpcConfig()
+        self.own_solver = solver is None
         self.sol = solver or shared_solver(self.cfg)
         # runtime cost weights from the params (mpc_w_v, mpc_w_n, ...): a copy of the config, same structure
         over = {k: float(p[f"mpc_{k}"]) for k in RUNTIME_W if f"mpc_{k}" in p}
@@ -220,11 +230,15 @@ class MpcDriver:
 
     # ------------------------------------------------------------------ interface
     def reset(self) -> None:
+        if self.sol.dead and self.own_solver:
+            self.sol = shared_solver(self.cfg)   # a fresh instance (the hung one is dropped, never freed)
         self.trim.reset()
         if getattr(self, "est", None) is not None:
             self.est.reset()
+        self._pending = None
         self.last_t = None
         self.dt_meas = self.st.dt
+        self.dt_step = self.st.dt
         self.stop_mode = False
         self.mode = "launch"
         self.X = None
@@ -235,11 +249,30 @@ class MpcDriver:
         self.last = Command(steer=0.0, throttle=0.0, brake=1.0)
         self.first = True
         self.dist = np.zeros(3)
+        self.grip = 1.0
         self.frames: list[dict] = []
         self.log: dict = {}
 
     def predicted_time(self) -> float:
         return self.trim.predicted_time()
+
+    def set_path(self, path, course=None) -> None:
+        """New driver path mid-episode (perception.OnlineRefit after a map refit). The plan is relative to the
+        car's arc length, so it stays a valid warm start; the references are rebuilt and the projection hint moves to the
+        same arc length on the new path.
+        course: the course the path was built from (its corridor); None keeps the current course, whose corridor
+        course_corridor re-expresses relative to the new path (or the path width without one)."""
+        if course is not None:
+            self.course = course
+        if self.hint is not None:
+            # keep the projection local: a skidpad path drives each circle twice and a global search would jump
+            # to the first copy (the paths of two maps of one course have nearly the same arc length)
+            s_old = float(self.path.s[min(self.hint, len(self.path.s) - 1)])
+            self.hint = int(min(np.searchsorted(path.s, s_old), path.n - 1))
+        self.path = path
+        self.ref = PathRef.build(path, self.vehicle, self.params, self.course, lr=self.st.lr, ay_table=self.ay_tab)
+        self.trim.track = path
+        self.trim.profile = self.trim._profile(path, self.trim.params)
 
     @property
     def stop_mode(self) -> bool:
@@ -251,10 +284,22 @@ class MpcDriver:
         if hasattr(self, "trim"):
             self.trim.stop_mode = bool(v)
 
+    # drive.py calls commit_executed(cmd) on a shadow that has external_commit: the MPC then starts its next plan
+    # from the command the car really got (delta, Fx in x0; the internal estimator's history), not its own
+    external_commit = True
+
+    def commit_executed(self, cmd: Command) -> None:
+        """The command that was actually sent this frame (a shadow MPC: the primary's)."""
+        self.last = cmd
+        self._pending = cmd
+
     def act(self, o: Obs) -> Command:
         if self.est is not None:
+            # commit the previous frame's executed command (own, or the primary's via commit_executed) first
+            if self._pending is not None:
+                self.est.commit(self._pending)
             cmd = self._act(self.est.update(o))
-            self.est.commit(cmd)
+            self._pending = cmd
             return cmd
         return self._act(o)
 
@@ -264,6 +309,7 @@ class MpcDriver:
         if self.last_t is not None and o.t > self.last_t:
             step = min(max(o.t - self.last_t, 0.25 * self.st.dt), 4.0 * self.st.dt)
             self.dt_meas += 0.2 * (step - self.dt_meas)
+            self.dt_step = step
         self.last_t = o.t
         trim_cmd = self.trim.act(o)
         log = {"t": o.t, "mode": self.mode, "status": -1, "solve_ms": 0.0, "slack": 0.0, "fallback": 0}
@@ -275,11 +321,27 @@ class MpcDriver:
                 self.mode, self.first = "mpc", True
                 log["mode"] = "mpc"
             cmd = self._mpc(o, trim_cmd, log)
+            if log.get("fallback") and log.get("mode") in ("trim", "recover"):
+                cmd = self._slew(cmd, log)
         self.last = cmd
         log["wall_ms"] = (time.perf_counter() - w0) * 1e3
         self.log = log
         self.frames.append(log)
         return cmd
+
+    def _slew(self, cmd: Command, log: dict) -> Command:
+        """Fallback to trim: the wheel angle moves at most mpc_fb_slew x the MPC's own rate limit (ddelta_max) per
+        frame from the last executed command, so the handover does not jump the steering (0 = off)."""
+        k = float(self.params.get("mpc_fb_slew", 0.0))
+        if k <= 0.0:
+            return cmd
+        d_last, d_new = self.st.steer_delta(self.last.steer), self.st.steer_delta(cmd.steer)
+        step = k * self.cfg.ddelta_max * self.dt_step
+        if abs(d_new - d_last) <= step:
+            return cmd
+        d = d_last + math.copysign(step, d_new - d_last)
+        log["slew"] = 1
+        return replace(cmd, steer=float(np.clip(self.st.steer_cmd(d), -1.0, 1.0)))
 
     # ------------------------------------------------------------------ MPC step
     def x0_from(self, o: Obs) -> tuple[np.ndarray, float]:
@@ -324,19 +386,34 @@ class MpcDriver:
         return Command(steer=steer, throttle=thr, brake=brk, gear=gear)
 
     def _mpc(self, o: Obs, trim_cmd: Command, log: dict) -> Command:
+        if self.sol.dead:                 # a solve hung earlier this episode: trim until the next reset
+            log.update({"mode": "trim", "why": "dead", "fallback": 1, "status": STATUS_HUNG})
+            self.mode = "trim"
+            return trim_cmd
         if self.first:
             self.sol.set_model(self.st, self.limits, self.cfg)
         x0, s_abs = self.x0_from(o)
         self._observe(x0)
+        self._grip_update(x0)
         self.sol.dist = self.dist
+        self.sol.grip = self.grip
         Xg, Ug = self._guess(x0)
         stage = self.ref.stage(s_abs, Xg[:, IX["s"]])
+        if self.grip != 1.0:              # lateral limit ~ grip: speed target ~ sqrt(grip)
+            stage[:, 5] *= math.sqrt(min(self.grip, float(self.params["mpc_grip_vref_max"])))
         iters = 5 if self.first else 1
-        try:
-            status = self.sol.solve(x0, stage, Xg, Ug, iters=iters)
-            ok_num = bool(np.isfinite(self.sol.x).all() and np.isfinite(self.sol.u).all())
-        except Exception:  # noqa: BLE001
-            status, ok_num = -2, False
+        alpha_r = abs(math.atan2(x0[IX["vy"]] - self.st.lr * x0[IX["r"]], max(x0[IX["vx"]], 1.0)))
+        if alpha_r > self.limits.alim_r + math.radians(float(self.params["mpc_slide_deg"])):
+            # sliding far beyond the rear slip limit: outside the model's range, and the QPs from such states
+            # failed (max iterations, then NaN). Leave it to the trim driver; solve again once back in range.
+            status, ok_num = STATUS_SLIDE, False
+            self.sol.stats = {"status": STATUS_SLIDE, "time_s": 0.0, "slack_max": 0.0}
+        else:
+            try:
+                status = self.sol.solve(x0, stage, Xg, Ug, iters=iters, deadline_s=float(self.params["mpc_deadline_s"]))
+                ok_num = bool(np.isfinite(self.sol.x).all() and np.isfinite(self.sol.u).all())
+            except Exception:  # noqa: BLE001
+                status, ok_num = -2, False
         stats = self.sol.stats
         self.log = log
         slack_early = self._early_slack() if ok_num else float("inf")
@@ -345,8 +422,9 @@ class MpcDriver:
                     "slack_max": stats.get("slack_max", 0.0), "iters": iters, "s": s_abs,
                     "n": float(x0[IX["n"]]), "v_ref": float(stage[0, 5]), "vx": float(x0[IX["vx"]]),
                     "alpha_f0": self._alpha_f(x0), "delta0": float(x0[IX["delta"]]),
-                    "dax": float(self.dist[0]), "day": float(self.dist[1]), "dr": float(self.dist[2])})
-        why = ("nan" if not ok_num else "status" if status not in (0, 2) else
+                    "dax": float(self.dist[0]), "day": float(self.dist[1]), "dr": float(self.dist[2]),
+                    "grip": float(self.grip)})
+        why = ("hung" if status == STATUS_HUNG else "slide" if status == STATUS_SLIDE else "nan" if not ok_num else "status" if status not in (0, 2) else
                "time" if solve_ms > self.params["mpc_budget_ms"] * iters else
                "slack" if slack_early > self.params["mpc_slack_max"] else "")
         healthy = not why
@@ -383,19 +461,45 @@ class MpcDriver:
         log["mode"] = "trim"
         return trim_cmd
 
-    DIST_GAIN = (0.08, 0.04, 0.04)          # per frame, on (vx, vy, r) one-frame prediction errors
+    DIST_TAU_S = (0.21, 0.42, 0.42)         # time constants of the (vx, vy, r) disturbance estimates (s)
+    DIST_DECAY_S = 0.33                      # decay time constant while the observer is off (s)
     DIST_MAX = (3.0, 2.0, 2.0)               # m/s^2, m/s^2, rad/s^2
 
     def _observe(self, x0: np.ndarray) -> None:
-        """Offset-free tracking: low-passed one-frame prediction error of vx, vy, r as constant accelerations."""
+        """Offset-free tracking: the one-step prediction error of vx, vy, r over the step actually elapsed,
+        as an acceleration, low-passed with time constants DIST_TAU_S (frame-rate independent: the game's
+        frame rate is not locked)."""
+        h = self.dt_step
         if self.X is None or self.first or self.mode != "mpc" or x0[IX["vx"]] < 6.0:
-            self.dist *= 0.95
+            self.dist *= math.exp(-h / self.DIST_DECAY_S)
             return
-        pred = np.array([np.interp(self.dt_meas, self.t_nodes, self.X[:, j]) for j in (3, 4, 5)])
-        err = x0[3:6] - pred
+        pred = np.array([np.interp(h, self.t_nodes, self.X[:, j]) for j in (3, 4, 5)])
+        acc_err = (x0[3:6] - pred) / h
         for i in range(3):
-            self.dist[i] = float(np.clip(self.dist[i] + self.DIST_GAIN[i] * err[i] / self.dt_meas,
-                                         -self.DIST_MAX[i], self.DIST_MAX[i]))
+            a = 1.0 - math.exp(-h * float(self.params["mpc_dist_k"]) / self.DIST_TAU_S[i])
+            self.dist[i] = float(np.clip(self.dist[i] + a * acc_err[i], -self.DIST_MAX[i], self.DIST_MAX[i]))
+
+    def _grip_update(self, x0: np.ndarray) -> None:
+        """Online grip (friction scale) estimate, mpc_grip_tau > 0 (time constant, s): near the friction limit the
+        measured lateral acceleration (model + the observer's lateral disturbance) over the model's tells how much
+        of the modelled grip there is. One scale for both axles; it scales the runtime friction parameters and the
+        speed target (sqrt). Off (1.0) by default."""
+        tau = float(self.params["mpc_grip_tau"])
+        if tau <= 0.0 or self.X is None or self.first or self.mode != "mpc" or x0[IX["vx"]] < 6.0:
+            return
+        P = self.st.as_dict()
+        for k in ("mu_y_f", "mu_y_r", "mu_x_f", "mu_x_r"):
+            P[k] = P[k] * self.grip
+        T = st_terms(x0, (0.0, 0.0), P, 0.0, NP)
+        d = x0[IX["delta"]]
+        a_lat = float((T["fy_r"] + T["fx_f"] * math.sin(d) + T["fy_f"] * math.cos(d)) / P["m"])
+        ell = max(float(T["ell_f"]), float(T["ell_r"]))
+        w = min(max((ell - 0.7) / 0.25, 0.0), 1.0)
+        if w <= 0.0 or abs(a_lat) < 3.0:
+            return
+        target = self.grip * (a_lat + self.dist[1]) / a_lat
+        a = 1.0 - math.exp(-self.dt_step * w / tau)
+        self.grip = float(np.clip(self.grip + a * (target - self.grip), GRIP_MIN, GRIP_MAX))
 
     def _early_slack(self, horizon_s: float = 0.4) -> float:
         """Largest slack of the vehicle constraints (bounds, friction, slip, power; normalized, the Fx bound in kN)
@@ -432,7 +536,8 @@ class MpcDriver:
                 "wall_ms_p50": round(float(np.percentile(wall, 50)), 3),
                 "wall_ms_p99": round(float(np.percentile(wall, 99)), 3),
                 "status_bad": int(sum(f["status"] not in (0, 2) for f in fr)),
-                "slack_p99": round(float(np.percentile([f["slack"] for f in fr], 99)), 4)}
+                "slack_p99": round(float(np.percentile([f["slack"] for f in fr], 99)), 4),
+                "why": dict(Counter(f["why"] for f in fr if f.get("fallback") and f.get("why")))}
 
 
 def make(path, vehicle: VehicleInfo, params: dict, course=None) -> MpcDriver:

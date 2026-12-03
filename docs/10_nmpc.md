@@ -56,7 +56,9 @@ MPC 안의 모델은 축(axle) 단위 Magic Formula 타이어를 가진 단궤�
   - 콘 중심선에서 차 반폭, 콘 반경 0.12 m, 여유 `mpc_clearance` 0.10 m.
   - 바깥쪽으로 쓸려 나가는 앞 오버행.
   - 노드 간격(약 1 m)이 짧은 슬라롬 게이트를 건너뛰지 않도록, 각 점에서 차체 길이 구간 `[s − (lr + rear), s + (front − lr)]` 안의 가장 좁은 콘 선을 씁니다.
-- 외란(offset-free): `vx, vy, r`의 한 프레임 예측 오차를 저역 적분한 가속도 3개를 런타임 파라미터로 넣습니다.
+- 외란(offset-free): `vx, vy, r`의 한 스텝 예측 오차를 실제 지난 시간으로 나눈 가속도를 시정수(0.21 / 0.42 / 0.42 s를 `mpc_dist_k`로 나눈 값, 기본 `mpc_dist_k` 0.3이라 0.7 / 1.4 / 1.4 s)로 저역 적분해, 가속도 3개를 런타임 파라미터로 넣습니다. 이득은 `1 − exp(−h/τ)`(`h`는 실제 지난 시간)라 프레임률과 무관합니다(A2, 7절).
+- 그립 추정(`mpc_grip_tau` > 0, 기본 1 s; 0이면 끔): 마찰 한계 근처(축 마찰 타원 사용률 0.7 이상, 가중치가 0.95에서 1)에서 (모델 횡가속 + 횡 외란) / 모델 횡가속으로 그립 배율 하나를 시정수 `mpc_grip_tau`로 추정합니다. 배율은 런타임 마찰 파라미터(`mu_y`, `mu_x` 앞·뒤)에 곱하고, 목표 속도에는 √min(배율, `mpc_grip_vref_max`)를 곱합니다. 기본 상한 1.0이라 추정이 속도를 올리지는 않습니다(1.05로 두면 그립 +5 %·지연 +1에서 콘이 났습니다). 범위는 0.80–1.15입니다.
+- 슬립 한계는 적합 피크 × `mpc_alpha_k`(기본 0.9, A2)입니다.
 - 시간 격자(비균일, 26 구간, 2.05 s): 1/60 s × 3, 0.05 s × 6, 0.1 s × 17. ERK4는 한 스텝이 0.05 s를 넘지 않게 나눕니다.
 - 솔버: SQP_RTI(프레임당 1회 반복, 리셋·인계 직후 5회), PARTIAL_CONDENSING_HPIPM(cond N 6, SPEED 모드, QP 허용오차 1e-4), Levenberg–Marquardt 1e-4.
 
@@ -77,6 +79,8 @@ MPC 안의 모델은 축(axle) 단위 Magic Formula 타이어를 가진 단궤�
   - 풀이 시간이 예산(`mpc_budget_ms`, 반복당 12 ms)을 넘음.
   - 처음 0.4 s 안에 차량 제약(마찰·슬립·경계·출력)의 슬랙이 0.6을 넘음.
   - NaN.
+  - 풀이가 `mpc_deadline_s`(기본 0.25 s) 안에 돌아오지 않음. 풀이는 솔버의 작업 스레드에서 돌고(ctypes가 GIL을 풀어 줌), 시간을 넘기면 그 인스턴스를 죽음으로 표시하고 다시 쓰지도 해제하지도 않습니다. 그 에피소드는 trim이 끝까지 몰고, 다음 리셋에서 새 인스턴스를 불러옵니다. A2에서 실제로 본 일입니다: 뒤 그립 −5 %에서 차가 크게 미끄러진 상태(뒤 슬립 약 10°, `alim_r` 6°)로 QP를 풀자 최대 반복(status 4)이 두 번 난 뒤 NaN QP가 나왔고, 그다음 호출이 HPIPM 안에서 돌아오지 않아 프로세스가 멈췄습니다. 실패한 풀이 뒤에는 솔버 메모리를 리셋합니다(`reset(reset_qp_solver_mem=True)`). 입력(초기 상태, 파라미터, 초기 추정)이 유한하지 않으면 풀지 않습니다.
+  - 뒤 슬립이 `alim_r + mpc_slide_deg`(기본 3°)를 넘는 미끄러짐: 모델 범위 밖이라 풀지 않고 trim에 맡깁니다(`why` = `slide`).
 
   코리도 슬랙은 폴백 판정에서 뺐습니다. 콘 선을 넘는 계획도 경로로 돌아가는 최선의 길이고, 슬라롬 한가운데에서 trim이 넘겨받으면 오히려 콘을 쳤습니다(아래 5절).
 - 프레임 로그: 풀이 시간(acados `time_tot`), `act` 벽시계 시간, status, 슬랙(차량·코리도), 모드(mpc/tail/trim/recover/launch/stop), 폴백 여부, 이유. `summary()`가 모읍니다.
@@ -152,13 +156,216 @@ MPC 안의 모델은 축(axle) 단위 Magic Formula 타이어를 가진 단궤�
 
 ## 6. 남은 과제
 
-- **저그립·지연 시나리오의 슬라롬 콘.** endurance에서 모델당 3개입니다. MPC의 내부 모델은 명목 모델이고, 외란 관측기(가속도 오프셋)는 그립 저하를 천천히만 따라갑니다. 다음 후보가 있습니다.
-  - 슬라롬 구간의 속도를 코리도 폭에 맞춰 낮추기
-  - 그립 추정(관측기 → `lam`/`alim` 조정)
-  - 슬라롬용 경로를 MPC가 스스로 고르게(코리도만 주고 `w_n`을 낮춤) 하기
-- **W0 기준과의 차이.** W0는 trim+fc a14가 v0·v1 12개 모두 콘 0이라고 했습니다. 같은 params에 `est=st`로 돌리면(`robust.py --cand ...,est=st,fc=on` 와 `evaluate.py`가 같은 값) v1은 콘 6개, v0은 콘 18개(명목 35.68 s, 콘 2)였습니다. W0가 어떤 추정기 설정으로 돌렸는지 확인이 필요합니다.
+- ~~저그립·지연 시나리오의 슬라롬 콘~~: A2(7절)에서 느린 관측기 + 그립 추정 + 슬립 한계 90 %로 v0 0개, v1 1개(앞 그립 −5 %)로 줄었습니다. 남은 후보는 슬라롬 구간 속도를 코리도 폭에 맞춰 낮추기, 앞·뒤를 따로 보는 그립 추정입니다.
+- ~~W0 기준과의 차이~~: W0의 a14 콘 0은 추정기 없이 돈 결과였습니다. `est=st`에서 공정한 trim 기준은 `trim_fc_t8`(W0, `est=st`에서 콘 0)이고, 7.3 벤치에 넣었습니다.
 - **조향·타이어 이완 동역학이 없음.** DynEnv 모델의 유효 지연 2 프레임이 그 몫을 대신합니다. 게임에서는 전송 1 프레임에 이완을 따로 모델링하는 쪽이 맞습니다. 그러려면 이완 시정수를 모델 적합(dynfit)에서 함께 뽑아야 합니다.
-- **외란 관측기 이득이 "프레임당" 값.** 프레임률이 바뀌면 적분 속도가 따라 바뀝니다(160 Hz에서 약 2.7배). 시간 기준 이득으로 바꾸는 것이 다음 정리 대상입니다.
+- ~~외란 관측기 이득이 "프레임당" 값~~: A2에서 시간 기준 이득으로 바꿨습니다.
 - **게임 꺼짐 상태의 시간 측정**과 **게임 안 주행**은 하지 않았습니다(이 작업 범위 밖).
-- **bench 행에 MPC 요약 노출.** bench·robust 행에 `driver.summary()`(풀이 시간, 폴백 비율)를 넣으려면 하네스 쪽 변경이 필요합니다. 하네스 담당에게 요청할 일입니다.
+- ~~bench 행에 MPC 요약 노출~~: W0 c20baba에서 들어왔습니다.
+- **액추에이터 프로파일(진행 중인 다른 작업, `laplab-vehicle-profile/1`).** 들어오면 할 일: `ddelta_max` / `dfx_max`를 프로파일의 조향 속도(조향 맵으로 바퀴 각 rad/s로 바꾼 값)에서 가져오기(지금 값 3 rad/s, `dfx_max`는 기본값으로 유지). 폴백 때 trim의 조향 슬루를 같은 한계로 켜기(그때까지는 MPC 주행기가 폴백 명령에 같은 한계를 직접 겁니다, `mpc_fb_slew`). 'typical EPS'(속도 제한 + 2차) 프로파일로 A2 표에 한 줄 추가. 7.5의 컴플라이언스 민감도를 보면 EPS가 느릴 때는 조향 지연 상태가 필요할 수 있습니다.
+- **단궤도 모델의 속도 그립 항** (7.5): v2 증류 오차의 주원인입니다.
+- **t00080 같은 빠른 프로파일에서 MPC 슬랙 폴백** (7.6, 명목 2.9 %): MPC 속도 목표 상한(모델 한계 × `mpc_ay_frac`)과 게임의 실제 한계(19 m/s² 이상)가 어긋납니다. 게임 기록으로 한계를 다시 맞춘 뒤 볼 일입니다.
+- **하네스 요청(A2):** `EstimatedDriver`가 `external_commit`/`commit_executed`를 안쪽 주행기로 넘기지 않아, 섀도가 자기 추정기를 쓸 때 실행 명령이 섀도에 전달되지 않습니다. `drive.py`는 섀도 계산을 마친 뒤 명령을 보내므로 섀도 계산 시간이 그대로 지연에 더해집니다(명령을 먼저 보내고 섀도를 돌리는 순서가 맞습니다). `OnlineRefit._swap`은 `set_path(path)`만 부르므로, 새 지도의 course도 넘겨 주면(`set_path(path, course)`) MPC 코리도가 새 콘 지도를 씁니다(지금은 이전 지도의 콘 선을 새 경로 기준으로 다시 표현해 씁니다).
 
+
+## 7. A2: 관측기, 그립 추정, 벤치
+
+### 7.1 슬라롬 콘과 그립: 전후 비교 (endurance, v0, 12 시나리오, `est=st`, params `trim_fc_a14` + fc)
+
+| 설정 | DNF | 콘 합계 | 12개 평균 cost | 비고 |
+|---|---|---|---|---|
+| A1 기본 (관측기 프레임당 이득) | 0 | 3 | 32.45 | 그립 −5 %, 앞 −5 %, 지연 +1에서 콘 |
+| 시간 기준 관측기, `mpc_dist_k` 1 | 0 | 4 | 32.62 | 같은 동작(시정수만 시간 기준) |
+| `mpc_dist_k` 0.5 | 0 | 3 | 32.44 | |
+| `mpc_dist_k` 0.3 | **1** | 0 | — | 뒤 그립 −5 %: 빠른 코너에서 뒤가 빠져 스핀. 그 상태의 QP가 멈춤(3절 감시로 해결) |
+| `mpc_dist_k` 1 + 그립 추정 | 0 | 3 | 32.46 | |
+| `mpc_dist_k` 0.3 + 그립 추정 | **1** | 1 | — | 뒤 그립 −5 % 스핀은 그대로 |
+| `mpc_dist_k` 0.3 + 그립 추정 + `mpc_alpha_k` 0.9 (E) | 0 | 0 | 31.97 | 앞 슬립 피크 7.04° |
+| E + 그립 추정이 속도를 올리지 않음 (`mpc_grip_vref_max` 1.0) = **새 기본값** | 0 | **0** | **32.06** | 앞 슬립 피크 7.04° |
+
+v1과 skidpad에서 같은 비교(12 시나리오):
+
+| 코스, 모델 | A1 기본 | `mpc_dist_k` 1 (시간 기준) | E | 새 기본값 |
+|---|---|---|---|---|
+| endurance v1: DNF / 콘 / 평균 | 0 / 3 / 32.42 | 0 / 2 / 32.25 | 0 / 3 / 32.24 | 0 / 1 (앞 그립 −5 %)¹ |
+| skidpad v0 (FSK, `dyn_robust1`): DNF / 콘 / 평균 | 0 / 0 / 20.36 | — | 0 / 0 / 20.35 | 벤치 7.3 |
+
+¹ E에서 콘이 난 세 시나리오(앞 그립 −5 %, 뒤 그립 +5 %, 지연 +1)만 다시 돌린 값입니다. 뒤 +5 %와 지연 +1은 그립 추정이 1을 넘어 목표 속도를 올린 탓이었고, 상한 1.0으로 없어졌습니다. 앞 그립 −5 %의 슬라롬 콘 하나는 남았습니다. 전체 12개는 7.3 벤치의 model 조건에 들어 있습니다.
+
+- **주의 (C1, `docs/03` §8 끝):** 지금 DynEnv의 endurance는 게임을 예측하지 못합니다. 게임 DNF 위치가 3번에 1번만 재현됐고, DynEnv의 앞 슬립이 게임의 약 2배이며, 고속 그립을 낮게 봅니다. 그래서 endurance 숫자는 설정끼리의 상대 비교로만 쓰고, 판단은 skidpad에 더 무게를 둡니다.
+
+- 슬라롬 콘의 원인은 외란 관측기의 위상 지연이었습니다. 시정수 0.2–0.4 s의 관측기가 슬라롬(주기 약 2 s)의 과도 모델 오차를 따라가며 횡 외란이 ±0.6 m/s²로 흔들렸고, 이것이 늦게 되먹여져 횡오프셋 진동이 커졌습니다(+0.9 → −1.3 → +1.9 m). 관측기를 3배 느리게(`mpc_dist_k` 0.3) 하면 저그립 슬라롬 콘이 없어집니다.
+- 느린 관측기는 뒤 그립 저하를 늦게 잡아 빠른 코너에서 스핀을 냈습니다. 그립 추정만으로는 막지 못했습니다(앞·뒤 하나의 배율이라 뒤만의 저하를 덜 봅니다). 뒤 슬립 한계를 피크의 90 %로(`mpc_alpha_k` 0.9) 낮추면 막힙니다. 마찰 타원 `lam` 0.97도 막지만 명목이 0.04 s 더 느립니다.
+
+### 7.2 바꾼 것
+
+- **외란 관측기 이득을 시간 기준으로**: `a = 1 − exp(−h·k/τ)`, `h`는 관측 시계로 잰 실제 프레임 간격, `τ` = 0.21 / 0.42 / 0.42 s, `k` = `mpc_dist_k`. 감쇠도 `exp(−h/0.33 s)`. 60 Hz와 160 Hz에서 같은 0.5 s 계단 응답을 내는지 단위 테스트로 확인합니다(`TestDriverTiming`).
+- **그립 추정** (2절): 런타임 마찰 파라미터에 곱하는 배율 하나. 빌드를 바꾸지 않습니다.
+- **기본값**: `mpc_dist_k` 0.3, `mpc_grip_tau` 1 s, `mpc_grip_vref_max` 1.0, `mpc_alpha_k` 0.9. 명목 랩 비용은 skidpad 20.32 s(이전 20.35), endurance v0 31.98 s(이전 31.94)로 거의 같습니다.
+- **미끄러짐에서 풀지 않음, 솔버 감시** (3절 폴백): A2 탐색 중 HPIPM이 NaN QP에서 돌아오지 않아 평가 프로세스가 멈춘 일이 있었습니다. 지금은 그 시나리오가 `slide` 폴백(trim)으로 끝까지 갑니다. 게임에서 이런 멈춤은 차가 마지막 명령을 계속 받는 것과 같으므로, 감시 시간을 G1에서는 0.06 s로 줄입니다(8절).
+- **섀도로 돌 때 실행된 명령을 받음**: MPC 주행기에 `external_commit` / `commit_executed(cmd)`를 두었습니다. `drive.py`가 같은 추정기를 공유하는 섀도에 매 프레임 실제로 보낸 명령을 넘기면, MPC는 자기 명령 대신 그 명령을 `delta`·`Fx` 초기 상태와 내부 추정기에 씁니다. 섀도 MPC가 trim이 실제로 한 조향에서 출발하므로, 섀도 단계의 일치도가 인계 후 동작을 더 잘 예측합니다.
+- **`set_path`**: 온라인 지도 재적합(`perception.OnlineRefit`, bench의 perc 조건)이 주행 중 경로를 바꾸면 참조(곡률·코리도·속도 목표)와 trim 섀도를 새 경로로 다시 만듭니다. 계획은 차의 진행거리 기준 상대값이라 워밍스타트로 그대로 씁니다. 처음 벤치는 이것이 없어 perc 조건에서 멈췄습니다.
+- `summary()`에 폴백 이유별 프레임 수(`why`)를 넣었습니다.
+- **폴백 조향 슬루** (`mpc_fb_slew`, 기본 1): trim으로 넘긴 프레임에서 바퀴 각 변화를 `mpc_fb_slew × ddelta_max × 프레임 간격`으로 제한합니다. 인계 순간 조향이 튀지 않게 하려는 것이고, 프레임 로그에 `slew`로 남습니다.
+- **NaN QP에서 솔버 은퇴** (7.4): NaN QP 다음 호출을 하지 않고 그 인스턴스를 버립니다.
+- `evaluate.py fit`이 주행기와 같은 캐시를 만들게 했습니다(슬롯 전에 미리 적합).
+
+### 7.3 벤치: MPC 대 trim, 같은 추정기 (`est=st`), DynEnv v1
+
+`bench.py`, standard + latency + estimator 스위트의 합집합 39개 조건, 확률 조건은 시드 100–102(튜닝에 쓰지 않은 시드), 워커 2개. 모든 후보가 `est=st`입니다. DynEnv 평가에서 추정기의 지연은 모델 값(v1: 유효 2 프레임)이고, `est_delay`는 주지 않았습니다(게임용 `est_delay=1`은 8절). 결과: `bridge/recordings/bench/a2_mpc_v1/` (`results_merged.json`은 아래 수정 뒤 다시 돌린 real 행 18개를 합친 것).
+
+- skidpad: 게임 맵 KSAE skidpad(`acl_proving_ground-all`, clothoid). trim은 Set C(게임 19.82 s, 콘 0인 params), MPC는 Set C 위에 MPC 설정.
+- endurance: `acl_proving_ground-all` circuit, fc on. trim은 `trim_fc_t8`(`est=st` 기준선)과 `trim_fc_a14`(추정기 없이 튜닝됨), MPC는 a14 위에 MPC 설정.
+
+| 후보 | 실행 | DNF | 콘 합계 | 완주 평균 cost | 명목 cost (콘) | 지연 1→8 프레임 |
+|---|---|---|---|---|---|---|
+| **MPC skidpad** | 65 | **3** (real high) | **33** | 20.28 | **19.95 (0)** | 19.95 → 20.01, 콘 0 |
+| trim C skidpad | 65 | 3 (real high) | 166 | 20.34 | 20.08 (2) | 20.08 → 20.23, 매번 콘 2 |
+| **MPC endurance** | 38 | **0** | **10** | 32.47 | **31.88 (0)** | 31.88 → 31.93, 콘 0 |
+| trim t8 endurance | 38 | 0 | 13 | 35.67 | 34.95 (0) | 34.95 고정, 콘 0 |
+| trim a14 endurance | 38 | 0 | 30 | 33.48 | 31.85 (0) | 31.86–33.89, 콘 0–1 |
+
+조건 묶음별 콘(skidpad MPC / trim C): model 0 / 18, 위치 잡음 loc 19 / 71, 부분 잡음 8 / 43, 지각 perc 0 / 3, 실제적 real 6 / 3, 지연 0 / 22. endurance(MPC / t8 / a14): model 1 / 0 / 6, loc 8 / 8 / 11, 부분 잡음 1 / 5 / 7, 지연 0 / 0 / 6.
+
+수용 기준:
+- **DNF 비율 ≤ trim+st**: skidpad 3/65 = 3/65, endurance 0 = 0. 충족. 세 DNF는 모두 real high(지도 콘 14–17개뿐인 고잡음 지각)로 trim도 같은 세 시드에서 출발 13 m 안에 코스를 벗어납니다.
+- **지연 1→8 프레임에서 절벽 없음**: MPC는 skidpad +0.06 s, endurance +0.05 s, 콘 0. 충족.
+- **명목 폴백 < 1 %**: 두 코스 모두 0 %. 충족. 전체 실행에서 skidpad는 중앙값 0 %, 평균 1.7 %, 1 %를 넘은 실행 7개(loc high·real 조건, 이유는 거의 차량 제약 슬랙). 솔버 멈춤은 real high s100 출발 직후 1번이었고, 감시가 잡아 trim으로 넘겼습니다. endurance는 모든 실행에서 0 %.
+- 풀이 시간 p99: endurance 최대 2.2 ms, skidpad 대부분 2–3 ms(잡음 큰 실행 하나에서 27 ms).
+
+처음 실행에서 MPC skidpad는 real 조건에서 DNF 11개였습니다. 원인은 `set_path`가 투영 힌트를 지운 것이었습니다. skidpad 경로는 원을 두 번씩 돌기 때문에 전역 탐색이 첫 번째 원으로 뛰었고, 진행거리가 되돌아가 랩을 다시 돌거나(진행 272 m) 그 상태에서 QP가 멈췄습니다. 힌트를 새 경로의 같은 진행거리로 옮기도록 고친 뒤 real 18개를 다시 돌린 값이 위 표입니다(real low·mid 전부 완주).
+
+해석: skidpad(게임 예측력이 더 믿을 만한 쪽)에서 MPC는 명목에서 0.13 s 빠르고, 콘이 trim의 1/5입니다. 위치 잡음에는 둘 다 약하지만 MPC가 덜 칩니다. real 조건(온라인 지도 + 위치·지각 잡음)에서만 MPC 평균이 0.33 s 느리고 콘이 조금 더 많습니다. endurance 숫자는 C1의 경고대로 상대 비교로만 봅니다. 같은 추정기에서 공정한 기준인 t8 대비 MPC는 2.8 s 빠르고 콘이 비슷하거나 적습니다.
+
+### 7.4 같은 벤치, DynEnv v2 (C2의 구조 모델, 9778593)
+
+v2는 전송 지연 1 프레임 + 조향 컴플라이언스, 속도에 따른 그립을 물리 항으로 가집니다. 그래서 `est=st`가 모델 지연 1 프레임으로 예측하고, 이것이 게임에서 쓸 `est_delay=1`과 같은 설정입니다. MPC 내부 모델도 v2로 적합하고(`LAPLAB_MPC_MODEL`), 한계값은 v2와 v1 중 작은 값입니다. 후보, 조건, 시드는 7.3과 같습니다. 결과: `bridge/recordings/bench/a2_mpc_v2/`.
+
+| 후보 | 실행 | DNF | 콘 합계 | 완주 평균 cost | 명목 cost (콘) | 지연 1→8 프레임 |
+|---|---|---|---|---|---|---|
+| **MPC skidpad** | 65 | 3 (real high) | **36** | 20.01 | **19.67 (0)** | 19.66 → 19.67, 콘 0 |
+| trim C skidpad | 65 | 3 (real high) | 150 | 19.98 | 19.78 (2) | 19.60–19.78, 콘 0–2 |
+| MPC endurance | 38 | 0 | 10 | 32.55 | 31.94 (0) | 31.95 → 32.01, 콘 0 |
+| trim t8 endurance | 38 | 0 | 11 | 35.55 | 34.94 (0) | 34.94 고정, 콘 0 |
+| trim a14 endurance | 38 | 0 | 10 | 32.33 | 31.76 (0) | 31.77 → 31.79, 콘 0 |
+
+- 수용 기준은 v2에서도 충족합니다: DNF는 trim과 같고(skidpad 3 = 3, endurance 0), 지연 1→8 프레임에서 절벽이 없고, 명목 폴백은 두 코스 모두 0 %입니다.
+- skidpad: MPC 명목이 trim C보다 0.11 s 빠르고, 콘이 1/4입니다(model 0 / 17, loc 18 / 69). real 조건에서는 trim이 평균 0.49 s 빠르고 콘이 적습니다(6 / 1).
+- endurance: v2에서는 추정기 지연이 맞아서 a14가 `est=st`에서도 model 조건 콘 0입니다. MPC는 그립 −5 %, 앞 그립 −5 %, 지연 +1에서 슬라롬 콘이 하나씩 다시 나왔고(v1 새 기본값에서는 1개), 평균이 a14보다 0.22 s 느립니다. 즉 v2 endurance에서 MPC는 a14보다 낫지 않습니다. C1·C2의 경고대로 v2도 endurance DNF를 과대 예측하고(정밀도 0.21) 앞 슬립이 게임의 1.7–2.2배라, 이 차이를 게임 예측으로 읽지는 않습니다.
+- 솔버 멈춤: v2에서 2번(skidpad real high 출발, endurance loc high s102). 둘 다 실패한 QP 바로 뒤였고(앞서 본 경우와 endurance 경우는 NaN QP, status 1), 감시가 잡아 trim이 넘겨받았습니다(endurance는 완주). 멈춘 호출은 HPIPM 안에서 코어 하나를 계속 돌리므로, 이제는 NaN QP가 나오면 그 인스턴스를 그 자리에서 은퇴시키고(다음 호출을 하지 않음) 에피소드 끝까지 trim, 다음 리셋에 새 인스턴스를 씁니다. 은퇴한 인스턴스는 안에 걸린 호출이 없으므로 해제됩니다.
+
+### 7.5 단궤도 모델을 v2로 다시 적합 (컴플라이언스 상태가 필요한가)
+
+`evaluate.py fit`으로 v2를 증류했습니다(캐시: `bridge/recordings/models/mpc/`). 적합 지표(1 s 개루프, 같은 66개 조작):
+
+| 증류 대상 | 1 s 요 각 오차 p90 | 요레이트 p90 | 위치 p90 | 정상 횡가속 오차 평균 / p90 |
+|---|---|---|---|---|
+| v1 | 1.70° | 2.39 °/s | 0.24 m | 0.16 / 0.42 m/s² |
+| v2 | 2.46° | 2.73 °/s | 0.33 m | 0.21 / 0.61 m/s² |
+| v2, 컴플라이언스 뺌 | 2.46° | 2.73 °/s | 0.33 m | 0.21 / 0.61 |
+| v2, 이완 길이 뺌 | 2.46° | 3.08 °/s | 0.33 m | 0.21 / 0.60 |
+| v2, 속도별 그립 뺌 | 1.69° | 2.26 °/s | 0.22 m | 0.16 / 0.42 |
+
+- v2에서 단궤도 모델이 나빠진 이유는 **속도에 따른 그립**입니다. 단궤도 모델에는 이 항이 없어서 고속 한계를 낮게 봅니다(21 m/s에서 정상 한계 15.4 대 v2 16.0 m/s², 속도가 높을수록 차이가 커짐). 이완 길이는 단궤도 적합이 대부분 흡수합니다. 다음 작업으로 단궤도 타이어에 v2와 같은 꼴의 속도 그립 항을 런타임 파라미터로 넣는 것을 권합니다(빌드 하나 다시).
+- 증류용 시뮬레이션은 실제 바퀴 각을 입력으로 기록하므로 컴플라이언스는 적합 지표에 보이지 않습니다. 그래서 폐루프로 따로 쟀습니다. 환경(DynEnv v2)의 컴플라이언스 시정수만 바꾸고, MPC는 그대로(컴플라이언스 상태 없음) 돌렸습니다. 4개 시나리오(명목, 지연 +1, 그립 −5 %, 앞 그립 −5 %):
+
+  | 환경 컴플라이언스 τ | skidpad 평균 (콘) | endurance, t00080 params, 평균 (콘) |
+  |---|---|---|
+  | 0 | 19.89 (0) | 31.45 (4) |
+  | v2 적합값 (약 0.8 프레임) | 19.91 (0) | 32.01 (5) |
+  | 적합값의 3배 | 19.96 (0) | 37.31 (15) |
+
+  적합값에서는 skidpad가 0.02 s, endurance가 콘 하나 차이라, **지금은 컴플라이언스 상태 없이** 갑니다. 다만 공격적인 속도 프로파일의 슬라롬에서 3배가 되면 콘이 크게 늘어 민감도가 가파릅니다. 게임의 실제 조향 액추에이터(EPS 프로파일, 아래 6절 액추에이터 항목)가 이보다 느리면 단궤도 모델에 1차 조향 지연 상태를 넣어야 합니다(NX 8→9, 빌드 하나 다시).
+
+### 7.6 G1 구성 그대로 (DynEnv v2)
+
+게임에서 trim은 추정기 없이 튜닝·주행됐습니다(skidpad 세트 C 19.82 s, endurance `map_circuit_trim1` t00080 28.35 s, 둘 다 콘 0). 그래서 G1의 trim은 게임에서 달린 그대로(추정기 없음) 두고, MPC는 자기 내부 추정기(`mpc_est_act` 1 = 전송 1 프레임, 모델은 v2)를 씁니다. 이 구성이면 섀도가 원시 관측을 받는 MPC 주행기 자체라서 `drive.py`가 실제 보낸 명령을 `commit_executed`로 바로 넘깁니다(6절 하네스 제약을 피함). 결과: `bridge/recordings/bench/a2_g1_v2/`, 39개 조건.
+
+| 후보 | DNF | 콘 | 완주 평균 | 명목 (콘) | 명목 폴백 |
+|---|---|---|---|---|---|
+| MPC skidpad, 내부 추정기 | 3 (real high) | 35 | 20.01 | 19.67 (0) | 0 % |
+| trim C skidpad, 추정기 없음 | 9 | 231 | 20.58 | 19.54 (0) | — |
+| MPC endurance, t00080 params, 내부 추정기 | 0 | 52 | 32.08 | 31.24 (1) | 2.9 % |
+| MPC endurance, t00080 params, `est=st` | 0 | 54 | 32.18 | 31.24 (1) | 2.9 % |
+| trim t00080, 추정기 없음 | 0 | 501 | 69.64 | 35.23 (3) | — |
+| trim t00080, `est=st` | 0 | 106 | 35.18 | 32.87 (2) | — |
+
+- 내부 추정기와 bench `est=st`는 같은 결과입니다(같은 단궤도 예측, 같은 1 프레임).
+- 추정기 없는 trim C는 DynEnv에서 위치 지연 4 프레임부터 무너집니다(5f 콘 18, 7–8f DNF). MPC는 1→8 프레임에 0.01 s.
+- t00080은 게임에서 28.35 s, 콘 0인데 DynEnv v2에서는 명목 35.2 s에 콘 3, 지연·그립 조건에서 크게 무너집니다. 게임은 횡가속 19.3 m/s²을 견디는데 v2의 정상 한계는 그보다 낮습니다. **endurance는 DynEnv가 게임을 과소평가하는 영역**이라, 이 표의 endurance 숫자는 판단에 쓰지 않습니다.
+- t00080 params 위의 MPC는 명목에서 차량 제약 슬랙 폴백이 2.9 %라 수용 기준(1 %)을 넘습니다(MPC는 횡가속을 모델 한계 × 1.08로 자르므로 t00080의 빠른 프로파일과 계속 부딪힘). a14 params 위의 MPC는 v1·v2 모두 폴백 0 %입니다. 그래서 **G1 endurance MPC는 a14 params**로 하고, 비교 기준 trim은 t00080(게임 최고)으로 둡니다. 첫 슬롯은 안전 확인이 목적이고, MPC가 28.35 s보다 느린 것은 예상된 결과입니다.
+
+## 8. G1: 첫 MPC 게임 슬롯 프로토콜
+
+게임은 이 작업에서 몰지 않았습니다. 아래는 슬롯을 받으면 그대로 돌릴 절차입니다. 모든 명령은 PowerShell, 저장소 루트에서 실행합니다.
+
+### 준비
+
+- relay가 돌고, 게임은 ACL Proving Ground `all` 맵 Practice에 차가 서 있어야 합니다. `bridge/recordings/.game.lock`이 비어 있어야 합니다(`drive.py`가 잡고, 끝나면 풉니다).
+- 오프라인 작업은 낮은 우선순위로 워커 2개 이하로 줄입니다. 게임 PC에서 MPC 풀이 p99는 2.5 ms 정도(4절)입니다.
+- 모델: DynEnv v2(9778593)가 들어왔습니다. MPC 내부 모델은 v2로 적합하고 한계값은 v2와 v1 중 작은 값입니다.
+  ```powershell
+  $env:LAPLAB_MPC_MODEL = "bridge/recordings/models/ucm_2016_dyn_v2.json"
+  $env:LAPLAB_MPC_LIMIT_MODELS = "bridge/recordings/models/ucm_2016_dyn_v2.json;bridge/recordings/models/ucm_2016_dyn_v1.json"
+  pixi run python apps/laplab/mpc/evaluate.py fit --models bridge/recordings/models/ucm_2016_dyn_v2.json bridge/recordings/models/ucm_2016_dyn_v1.json
+  ```
+  마지막 줄은 슬롯 전에 한 번 돌려 적합 캐시를 만듭니다(없으면 첫 프레임에서 약 1분 적합이 돕니다). 같은 PowerShell 창에서 아래 명령을 이어서 돌립니다(환경 변수가 필요합니다).
+- 추정기: trim은 게임에서 튜닝·주행한 그대로 **추정기 없음**. MPC는 bench 추정기 없이 **내부 추정기**(`mpc_est_act` 1: 전송 1 프레임만큼 v2 단궤도로 예측)를 씁니다(7.6). 둘 다 `est=` 토큰이 없으므로 섀도는 원시 관측을 받고, 섀도 MPC는 `drive.py`가 보낸 trim 명령을 `commit_executed`로 받아 다음 계획의 `delta`, `Fx`와 내부 추정기 이력에 씁니다.
+- 파라미터 파일(`bridge/recordings/mpc/g1/`, git 제외):
+  - `skid_C.json`: skidpad 세트 C(`map_skid_dynrob1/best.json`, 게임 19.82 s, 콘 0).
+  - `skid_mpc.json`: 세트 C + MPC 기본값 + 아래 안전 설정 + `mpc_est_act` 1. `skid_mpc_v90.json`: 같은 것에 `mpc_v_scale` 0.9.
+  - `endu_trim.json`: `map_circuit_trim1` t00080(`best_t00080_replayed.json`, 게임 28.35 s, 콘 0).
+  - `endu_mpc.json`, `endu_mpc_v90.json`: `trim_fc_a14` + 같은 MPC 설정(7.6: t00080 params 위의 MPC는 DynEnv 명목 폴백 2.9 %).
+
+### 안전·폴백 설정 (MPC params)
+
+| 키 | 값 | 이유 |
+|---|---|---|
+| `mpc_budget_ms` | 8 | 160 Hz 프레임(6.25 ms)에도 계산이 프레임 하나를 넘지 않게. 넘으면 꼬리 3 프레임 뒤 trim |
+| `mpc_deadline_s` | 0.06 | 풀이가 이 시간 안에 안 돌아오면 그 솔버를 버리고(죽음 표시) 그 에피소드는 trim. 다음 에피소드에 새 인스턴스 |
+| `mpc_slide_deg` | 3 | 뒤 슬립이 `alim_r + 3°`를 넘는 미끄러짐에서는 풀지 않고 trim |
+| `mpc_est_act` | 1 | 내부 추정기, 전송 1 프레임 |
+| `mpc_fb_slew` | 1 (기본) | trim으로 넘길 때 바퀴 각 변화율을 MPC의 한계(`ddelta_max`)로 제한 |
+| `mpc_slack_max` | 0.6 | 차량 제약(마찰·슬립) 슬랙이 처음 0.4 s 안에서 크면 폴백 |
+| `mpc_v_on` | 4 | 출발은 trim(게임 출발 상태 고정 포함) |
+| `mpc_v_scale` | 0.9 → 1.0 | 이벤트마다 첫 MPC 에피소드는 목표 속도 90 % |
+| `mpc_lam` | 1.0 | DynEnv와 같음. 게임 앞 슬립이 DynEnv의 절반 정도(C1)라 여유가 있음 |
+| `mpc_dist_k` / `mpc_grip_tau` / `mpc_alpha_k` | 0.3 / 1 / 0.9 (기본값, 7절) | 느린 외란 관측기, 그립 추정, 슬립 한계 90 % |
+
+- 1단계에서는 `drive.py`가 섀도 MPC를 계산한 뒤에 trim 명령을 보내므로, trim의 지연에 MPC 계산(`act` 벽시계 p99 약 4–5 ms, 7.3·7.6)이 더해집니다. 1단계 trim 기록은 그만큼 감안해서 봅니다(하네스 순서 변경 요청, 6절).
+- 사람이 개입하면 `drive.py`가 멈춥니다(종료 코드 2). 시계 정지·프레임 끊김은 에피소드를 다시 돕니다.
+- **멈추는 기준:** MPC 주행 에피소드에서 콘 2개 이상, 폴백 비율 5 % 이상, 또는 앞 슬립 피크가 trim보다 3° 이상 크면 그 이벤트의 MPC 주행을 그만두고 섀도 기록만 남깁니다.
+
+### 1단계: 섀도 (trim 주행, MPC 섀도) — 이벤트마다 3회
+
+```powershell
+pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --episodes 3 --cand "name=C,driver=trim,params=bridge/recordings/mpc/g1/skid_C.json,transitions=clothoid" --shadow "name=mpc,driver=mpc.driver:make,params=bridge/recordings/mpc/g1/skid_mpc.json,transitions=clothoid" --record g1_shadow_skid --agent g1
+pixi run python apps/laplab/drive.py --env ros --event circuit:acl_proving_ground-all --episodes 3 --cand "name=T,driver=trim,fc=on,params=bridge/recordings/mpc/g1/endu_trim.json" --shadow "name=mpc,driver=mpc.driver:make,fc=on,params=bridge/recordings/mpc/g1/endu_mpc.json" --record g1_shadow_endu --agent g1
+```
+
+넘어가는 조건 (프레임 로그 `log__sh_mpc_*`로 확인):
+- 섀도 오류 0 (`shadow_errors`), MPC status 0/2가 99 % 이상.
+- `sh_mpc_solve_ms` p99 < 5 ms, `sh_mpc_wall_ms` p99 < 8 ms.
+- 섀도 조향과 실제 조향의 RMSE가 skidpad 원에서 작음(정상 선회에서 두 주행기가 같은 일을 함). 섀도 일치도는 `meta.json`에 있습니다.
+- MPC 예측 앞 슬립(`sh_mpc_alpha_f_pred`)과 실제 앞 슬립이 크게 어긋나지 않음.
+
+### 2단계: MPC 주행, trim과 번갈아 — 이벤트마다 4+4회
+
+에피소드 하나씩 번갈아 돕니다(MPC, trim, MPC, trim, ...). 첫 MPC 회차만 `_v90` 파일을 씁니다. MPC 주행 때는 trim을 섀도로 함께 기록합니다.
+
+```powershell
+# skidpad: MPC 회차 (i = 1..4; 첫 회차는 skid_mpc_v90.json)
+pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --episodes 1 --cand "name=mpc,driver=mpc.driver:make,params=bridge/recordings/mpc/g1/skid_mpc.json,transitions=clothoid" --shadow "name=C,driver=trim,params=bridge/recordings/mpc/g1/skid_C.json,transitions=clothoid" --record g1_skid_mpc_<i> --agent g1
+# skidpad: trim 회차
+pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --episodes 1 --cand "name=C,driver=trim,params=bridge/recordings/mpc/g1/skid_C.json,transitions=clothoid" --record g1_skid_trim_<i> --agent g1
+# endurance: 같은 방식
+pixi run python apps/laplab/drive.py --env ros --event circuit:acl_proving_ground-all --episodes 1 --cand "name=mpc,driver=mpc.driver:make,fc=on,params=bridge/recordings/mpc/g1/endu_mpc.json" --shadow "name=T,driver=trim,fc=on,params=bridge/recordings/mpc/g1/endu_trim.json" --record g1_endu_mpc_<i> --agent g1
+pixi run python apps/laplab/drive.py --env ros --event circuit:acl_proving_ground-all --episodes 1 --cand "name=T,driver=trim,fc=on,params=bridge/recordings/mpc/g1/endu_trim.json" --record g1_endu_trim_<i> --agent g1
+```
+
+### 기록할 것
+
+- `drive.py` 결과 줄(시간, 콘, 바퀴 시간, DNF 이유)과 `bridge/recordings/frames/g1_*`(60 Hz 프레임 로그).
+- MPC 프레임 로그(주행이면 `log__*`, 섀도면 `log__sh_mpc_*`): `solve_ms`, `wall_ms`, `status`, `mode`(mpc/tail/trim/recover/launch/stop), `why`(폴백 이유), `slack`, `corr_slack`, `alpha_f0`, `alpha_f_pred`, `dax`/`day`/`dr`, `grip`, `slew`, `n`, `v_ref`, `vx`. 에피소드 요약 `summary()`의 `why`(폴백 이유별 프레임 수).
+- 실제 앞·뒤 슬립각(바퀴 신호). MPC 내부 추정기는 프레임 로그에 따로 남지 않으므로, 오프라인에서 같은 기록으로 다시 돌려 봅니다.
+- 슬롯 뒤 오프라인: 같은 기록으로 DynEnv 재현(`gapeval.py`)과, MPC 내부 모델의 1초 예측 오차(게임 vs v2).

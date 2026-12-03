@@ -57,6 +57,9 @@ P_NAMES = ST_NAMES + STAGE_NAMES + DIST_NAMES
 NX, NU = 8, 2
 IX = {k: i for i, k in enumerate(["s", "n", "mu", "vx", "vy", "r", "delta", "Fx"])}
 NH = 6
+STATUS_BAD_INPUT = -3                   # solve() refused: non-finite initial state, parameters or guess
+STATUS_HUNG = -4
+STATUS_NAN = 1                      # acados ACADOS_NAN_DETECTED                        # a guarded solve did not return before its deadline (solver now dead)
 H_NAMES = ["corridor", "fric_f", "fric_r", "slip_f", "slip_r", "power"]
 def _build_root() -> Path:
     """Where generated solvers live: ACAC_BUILD_ROOT, else the data drive, else a per-user cache (never the repo)."""
@@ -345,6 +348,10 @@ class MpcSolver:
         self.t_nodes = cfg.node_times()
         self.veh = None
         self.dist = np.zeros(len(DIST_NAMES))
+        self.grip = 1.0                   # friction scale on the fitted model (online grip estimate)
+        self.dead = False                 # not usable any more: a guarded solve did not return in time (hung) or a
+        self.hung = False                 # NaN QP retired it (the call after one has hung HPIPM)
+        self._job = None
         self.x = np.zeros((self.N + 1, NX))
         self.u = np.zeros((self.N, NU))
         self.stats: dict = {}
@@ -376,6 +383,7 @@ class MpcSolver:
         if cfg is not None:
             self._apply_weights(cfg)
         self.veh = st.vector()
+        self._mu_cols = [ST_NAMES.index(k) for k in ("mu_y_f", "mu_y_r", "mu_x_f", "mu_x_r")]
         self.lim = lim
         sol = self.solver
         for k in range(1, self.N):
@@ -388,6 +396,8 @@ class MpcSolver:
         limits and disturbances from set_model / self.dist."""
         P = np.empty((self.N + 1, self.np))
         P[:, :len(ST_NAMES)] = self.veh
+        if self.grip != 1.0:              # online grip estimate (driver): scales the axle friction coefficients
+            P[:, self._mu_cols] *= self.grip
         P[:, len(ST_NAMES):len(ST_NAMES) + 6] = stage
         n0 = len(ST_NAMES) + 6
         P[:, n0:n0 + 4] = self._lim_stage
@@ -396,11 +406,52 @@ class MpcSolver:
 
     # ------------------------------------------------------------------ solve
     def solve(self, x0: np.ndarray, stage: np.ndarray, x_init: np.ndarray | None = None,
-              u_init: np.ndarray | None = None, iters: int = 1) -> int:
+              u_init: np.ndarray | None = None, iters: int = 1, deadline_s: float | None = None) -> int:
+        """One RTI step (iters SQP iterations). deadline_s: run it on the solver's worker thread and give up after
+        that long: the solver is then marked dead (STATUS_HUNG; ctypes releases the GIL, so the caller keeps
+        driving while the stuck call holds this instance, which is never used or freed again)."""
+        if self.dead:
+            return STATUS_HUNG
+        if deadline_s is None:
+            return self._solve(x0, stage, x_init, u_init, iters)
+        import threading
+        if self._job is None:
+            self._job = {"go": threading.Event(), "done": threading.Event()}
+            threading.Thread(target=self._worker, name="mpc-solver", daemon=True).start()
+        j = self._job
+        j["args"], j["out"] = (x0, stage, x_init, u_init, iters), None
+        j["done"].clear()
+        j["go"].set()
+        if not j["done"].wait(deadline_s):
+            self.dead = self.hung = True
+            self.stats = {"status": STATUS_HUNG, "time_s": deadline_s, "slack_max": 0.0}
+            return STATUS_HUNG
+        if isinstance(j["out"], BaseException):
+            raise j["out"]
+        return j["out"]
+
+    def _worker(self) -> None:
+        j = self._job
+        while True:
+            j["go"].wait()
+            j["go"].clear()
+            try:
+                j["out"] = self._solve(*j["args"])
+            except BaseException as e:  # noqa: BLE001 - handed to the caller
+                j["out"] = e
+            j["done"].set()
+
+    def _solve(self, x0: np.ndarray, stage: np.ndarray, x_init: np.ndarray | None = None,
+               u_init: np.ndarray | None = None, iters: int = 1) -> int:
         sol = self.solver
+        P = self.params(stage)
+        if not (np.isfinite(x0).all() and np.isfinite(P).all()
+                and (x_init is None or np.isfinite(x_init).all()) and (u_init is None or np.isfinite(u_init).all())):
+            self.stats = {"status": STATUS_BAD_INPUT, "time_s": 0.0, "slack_max": 0.0}
+            return STATUS_BAD_INPUT
         sol.constraints_set(0, "lbx", x0, api="new")
         sol.constraints_set(0, "ubx", x0, api="new")
-        sol.set_flat("p", self.params(stage).ravel())
+        sol.set_flat("p", P.ravel())
         if x_init is not None:
             sol.set_flat("x", np.ascontiguousarray(x_init, dtype=float).ravel())
         if u_init is not None:
@@ -417,12 +468,23 @@ class MpcSolver:
         sl, su = sol.get_flat("sl"), sol.get_flat("su")
         self.stats = {"status": int(status), "time_s": t_tot, "slack_max": float(max(sl.max(initial=0.0),
                                                                                       su.max(initial=0.0)))}
+        finite = bool(np.isfinite(self.x).all() and np.isfinite(self.u).all())
+        if status not in (0, 2) or not finite:
+            # a failed QP (max iterations, NaN) leaves its iterates / multipliers in the solver memory: start clean
+            sol.reset(reset_qp_solver_mem=True)
+            self.stats["reset"] = True
+            if status == STATUS_NAN or not finite:
+                # seen twice in A2 benches: the call after a NaN QP never returned from HPIPM (spinning a core), even
+                # after the reset. Retire the instance instead (dead, but nothing is stuck in it: close() frees it)
+                self.dead = True
         return status
 
     def slacks(self) -> tuple[np.ndarray, np.ndarray]:
         return self.solver.get_flat("sl"), self.solver.get_flat("su")
 
     def close(self) -> None:
+        if getattr(self, "hung", False):
+            return                        # a call is stuck inside this instance: never free it
         if getattr(self, "solver", None) is not None:
             del self.solver
             self.solver = None
