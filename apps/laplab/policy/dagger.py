@@ -74,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--episodes", type=int, default=100, help="episodes collected per iteration")
     ap.add_argument("--betas", default="0.5,0.25,0,0", help="beta per iteration (last value repeats)")
     ap.add_argument("--hold", type=int, default=30)
-    ap.add_argument("--sync", choices=["exec", "own"], default="exec")
+    ap.add_argument("--sync", choices=["exec", "own"], default="own")
     ap.add_argument("--twin", action="store_true")
     ap.add_argument("--est", default="st")
     ap.add_argument("--models", default="v0,v1")
@@ -103,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.start_iter > 0 and log_path.exists():
         old = json.loads(log_path.read_text(encoding="utf-8"))
         log["iters"] = old["iters"][:args.start_iter]
+        if log["iters"]:
+            args.frames0 = log["iters"][0]["frames"]      # epoch scaling relative to the BC data, as before
     data = list(args.bc_data)
     for it in log["iters"]:
         if it.get("dataset"):

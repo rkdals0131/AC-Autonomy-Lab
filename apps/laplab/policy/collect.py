@@ -15,11 +15,13 @@ By default the teacher sees the TRUE state (privileged; --teacher-obs seen: what
 est= if any). Its estimator (if any) is committed with the executed command.
 
 Teacher state in shadow (DAgger): a stateful teacher (trim: pedal slew state, integrators, slip filters) that only
-labels sees the student's trajectory with its own memory. --sync exec (default) sets the teacher's ACTUATOR memory
-to the executed command every frame (trim: the slewed throttle / brake; a driver may define
-sync_executed(cmd) instead); trajectory-driven state (integrals of the path error, slip filters, speed PI) follows
-the executed trajectory anyway. --sync own leaves the teacher's memory as its own commands made it. --twin runs a
-second teacher with the other sync mode and reports how far the two label sets differ (label_rmse_twin).
+labels sees the student's trajectory with its own memory. Trajectory-driven state (integrals of the path error,
+slip filters, speed PI) follows the executed trajectory anyway. --sync own (default) leaves the teacher's actuator
+memory as its own commands made it; --sync exec sets it to the executed command every frame (trim: the slewed
+throttle / brake; a driver may define sync_executed(cmd) instead). With trim, exec anchors the long label to the
+student's own pedal (one slew step away) and the student drifts slower over the iterations; own gave the better
+closed loop (docs/11 section 7). --twin runs a second teacher with the other sync mode and reports how far the two
+label sets differ (label_rmse_twin).
 
 Domain randomization per episode (sample_specs): model (v0 / v1 / ...), front and rear tyre friction, actuator
 delay +0/+1 frame, start pose, a sensing condition from bench.CONDITIONS (localization noise / latency; the
@@ -218,7 +220,7 @@ class ImitationDriver:
     clean). After the scored part the teacher brings the car to a stop."""
 
     def __init__(self, teacher, student=None, tap: TrueTap | None = None, beta: float = 1.0, hold: int = 30,
-                 rng=None, sync: str = "exec", teacher_obs: str = "true", twin=None, dart=(0.0, 0.0),
+                 rng=None, sync: str = "own", teacher_obs: str = "true", twin=None, dart=(0.0, 0.0),
                  dart_rho: float = 0.95):
         if sync not in ("exec", "own"):
             raise ValueError("sync must be 'exec' or 'own'")
@@ -394,7 +396,7 @@ def run_job(job: dict) -> dict:
         sc = bench.as_candidate(job["student"])
         student, _ = bench.driver_stack(sc, spath, veh, spar, scourse, base, external_commit=True)
     drv = ImitationDriver(teacher, student, tap, beta=job.get("beta", 1.0), hold=job.get("hold", 30), rng=r_mix,
-                          sync=job.get("sync", "exec"), teacher_obs=job.get("teacher_obs", "true"), twin=twin,
+                          sync=job.get("sync", "own"), teacher_obs=job.get("teacher_obs", "true"), twin=twin,
                           dart=tuple(job.get("dart", (0.0, 0.0))))
     est = job.get("est", "st")
     writer = DatasetWriter(job["root"], teacher=tc.spec(), obs_source=C.obs_source(est),
@@ -412,7 +414,7 @@ def run_job(job: dict) -> dict:
 
 
 def collect(name: str, specs: list[EpisodeSpec], teacher: str = DEFAULT_TEACHER, student: str | None = None,
-            est: str = "st", beta: float = 1.0, hold: int = 30, sync: str = "exec", teacher_obs: str = "true",
+            est: str = "st", beta: float = 1.0, hold: int = 30, sync: str = "own", teacher_obs: str = "true",
             twin: bool = False, dart=(0.0, 0.0), workers: int = 4, root: Path | None = None, prefix: str = "e",
             overwrite: bool = False, verbose: bool = True) -> dict:
     """Runs the episodes (worker processes at below-normal priority), indexes the dataset, writes episodes.jsonl
@@ -511,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--student", default="", help="student ONNX (DAgger) or a full bench spec")
     ap.add_argument("--beta", type=float, default=1.0, help="P(teacher drives a segment); 1 = BC")
     ap.add_argument("--hold", type=int, default=30, help="segment length of the beta mixture (frames)")
-    ap.add_argument("--sync", choices=["exec", "own"], default="exec", help="teacher actuator memory in shadow")
+    ap.add_argument("--sync", choices=["exec", "own"], default="own", help="teacher actuator memory in shadow")
     ap.add_argument("--twin", action="store_true", help="also run a teacher with the other sync mode (label diff)")
     ap.add_argument("--teacher-obs", choices=["true", "seen"], default="true")
     ap.add_argument("--dart", default="0,0", help="AR(1) noise std on the teacher's executed steer,long")

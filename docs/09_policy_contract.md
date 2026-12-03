@@ -144,7 +144,8 @@ $env:LAPLAB_POLICY_EST = "st"            # 선택: 모델의 obs_source와 다�
 pixi run python apps/laplab/bench.py --suite smoke --cand "name=pol,driver=policy.driver:make,est=st,events=skidpad" ...
 ```
 
-- 벤치 후보의 `params`는 숫자만 받으므로 모델 경로는 환경 변수로 줍니다(작업 프로세스가 물려받음).
+- 벤치 후보의 `params`는 숫자만 받으므로 모델 경로는 후보의 `model=` 칸(`--cand "...,driver=policy.driver:make,est=st,model=<x.onnx>"`, 벤치가 factory에 `model=`로 넘김)이나 환경 변수로 줍니다(작업 프로세스가 물려받음). 모방 학습 쪽은 `model=`을 씁니다([11_imitation.md](11_imitation.md)).
+- 정책이 섀도로 `act()`를 불렀는데 다른 명령이 실행됐으면 `PolicyDriver.replace_executed(cmd)`로 행동 기록 맨 앞을 실행된 명령으로 바꿉니다(DAgger의 beta 혼합).
 - 후보의 `est=`는 모델의 `obs_source` spec과 같아야 합니다. 벤치의 `EstimatedDriver`가 추정기를 돌리고 `PolicyDriver`는 그 출력을 받습니다.
 - Python: `PolicyDriver(model, path, vehicle, course=course, estimator=StateEstimator(...))`처럼 추정기를 직접 넘기면 `PolicyDriver`가 update/commit합니다. `factory(model, **kw)`는 벤치 형식의 factory를 돌려줍니다.
 - 종목은 `course.kind`에서, 코리도는 `course.corridor(path)`에서 가져옵니다(없으면 경로 폭).
