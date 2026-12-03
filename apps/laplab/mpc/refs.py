@@ -30,11 +30,122 @@ import numpy as np  # noqa: E402
 CONE_RADIUS_M = 0.12
 
 
+def _ray_disc(P, D, c, r):
+    """[t0, t1] where |P + t D - c| <= r (D unit), NaN where the line misses."""
+    d = P - c
+    b = np.einsum("ij,ij->i", d, D)
+    disc = b * b - (np.einsum("ij,ij->i", d, d) - r * r)
+    sq = np.sqrt(np.where(disc >= 0.0, disc, np.nan))
+    return -b - sq, -b + sq
+
+
+def _ray_slab(P, D, o, axis, lo, hi):
+    """[t0, t1] where lo <= (P + t D - o) . axis <= hi (whole line or NaN when parallel)."""
+    x0 = (P - o) @ axis
+    dv = D @ axis
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ta, tb = (lo - x0) / dv, (hi - x0) / dv
+    t0, t1 = np.minimum(ta, tb), np.maximum(ta, tb)
+    par = np.abs(dv) < 1e-12
+    inside = (x0 >= lo) & (x0 <= hi)
+    t0 = np.where(par, np.where(inside, -np.inf, np.nan), t0)
+    t1 = np.where(par, np.where(inside, np.inf, np.nan), t1)
+    return t0, t1
+
+
+def _cap(a, b):
+    lo, hi = np.maximum(a[0], b[0]), np.minimum(a[1], b[1])
+    bad = ~(lo <= hi)
+    return np.where(bad, np.nan, lo), np.where(bad, np.nan, hi)
+
+
+def skidpad_corridor_fast(course, path, max_m: float = 6.0, step_m: float = 0.02):
+    """skidpad.SkidpadCourse.corridor without scanning 300 offsets per point: the lanes (two annuli, the entry
+    and exit lanes as capsules, the box at the crossing) cut each normal ray into intervals, the first grid
+    offset outside them is found by walking the intervals, and inside_lanes_vec confirms the two grid points
+    around it (any ray that disagrees is scanned the original way). Same values as course.corridor(path)."""
+    from corridor import Corridor
+    g = course.geo
+    xy = np.asarray(path.xy, dtype=float)
+    nrm = np.stack([-path.seg_dir[:, 1], path.seg_dir[:, 0]], axis=1)
+    offs = np.arange(0.0, max_m + 1e-9, step_m)
+    n_off = len(offs)
+    X, fwd, u = np.asarray(g.crossing, float), np.asarray(g.forward, float), np.asarray(g.u_gate, float)
+    out = []
+    for sign in (1.0, -1.0):
+        D = sign * nrm
+        iv = []
+        for c in (np.asarray(g.c_right, float), np.asarray(g.c_left, float)):
+            a = _ray_disc(xy, D, c, g.r_outer)
+            e = _ray_disc(xy, D, c, g.r_inner)
+            no_e = np.isnan(e[0])
+            iv.append((a[0], np.where(no_e, a[1], np.minimum(a[1], e[0]))))
+            iv.append((np.where(no_e, np.nan, np.maximum(a[0], e[1])), np.where(no_e, np.nan, a[1])))
+        w = g.entry_half_width
+        for a_, b_ in ((np.asarray(course.start_pt, float), X), (X, np.asarray(g.finish, float) + course.run_out_m * fwd)):
+            ab = b_ - a_
+            L = float(np.hypot(*ab))
+            ah = ab / L
+            perp = np.array([-ah[1], ah[0]])
+            rect = _cap(_ray_slab(xy, D, a_, ah, 0.0, L), _ray_slab(xy, D, a_, perp, -w, w))
+            pieces = [rect, _ray_disc(xy, D, a_, w), _ray_disc(xy, D, b_, w)]
+            lo = np.fmin(np.fmin(pieces[0][0], pieces[1][0]), pieces[2][0])
+            hi = np.fmax(np.fmax(pieces[0][1], pieces[1][1]), pieces[2][1])
+            iv.append((lo, hi))
+        iv.append(_cap(_ray_slab(xy, D, X, fwd, -3.0, 3.0), _ray_slab(xy, D, X, u, -w, w)))
+        LO = np.stack([v[0] for v in iv], axis=1)
+        HI = np.stack([v[1] for v in iv], axis=1)
+        i = np.zeros(len(xy), dtype=int)
+        for _ in range(2 * LO.shape[1] + 2):        # walk: jump past every interval covering the grid point
+            t = offs[np.minimum(i, n_off - 1)][:, None]
+            cov = (LO <= t) & (t <= HI) & (i < n_off)[:, None]
+            if not cov.any():
+                break
+            hi_c = np.where(cov, np.minimum(HI, max_m + step_m), 0.0)   # inf / NaN never reach the cast
+            nxt = np.where(cov, np.floor(hi_c / step_m).astype(np.int64) + 1, 0).max(axis=1)
+            i = np.where(cov.any(axis=1), np.maximum(nxt, i + 1), i)
+            i = np.minimum(i, n_off)
+        while True:                                  # a grid point past hi can still sit at hi (rounding)
+            t = offs[np.minimum(i, n_off - 1)][:, None]
+            cov = ((LO <= t) & (t <= HI)).any(axis=1) & (i < n_off)
+            if not cov.any():
+                break
+            i = np.where(cov, i + 1, i)
+        fo = i
+        # confirm with the lanes themselves: offs[fo - 1] inside, offs[fo] outside
+        chk_in = fo > 0
+        chk_out = fo < n_off
+        pin = xy + (D * offs[np.maximum(fo - 1, 0)][:, None])
+        pout = xy + (D * offs[np.minimum(fo, n_off - 1)][:, None])
+        ok_in = np.where(chk_in, course.inside_lanes_vec(pin), True)
+        ok_out = np.where(chk_out, ~course.inside_lanes_vec(pout), True)
+        bad = np.flatnonzero(~(ok_in & ok_out))
+        fo = fo.copy()
+        if bad.size:                  # a boundary on a grid point (a tie): look at the few points around it
+            win = np.clip(fo[bad][:, None] + np.arange(-3, 3)[None, :], 0, n_off - 1)
+            pts = xy[bad][:, None, :] + offs[win][:, :, None] * D[bad][:, None, :]
+            ins = course.inside_lanes_vec(pts.reshape(-1, 2)).reshape(len(bad), win.shape[1])
+            k = np.argmin(ins, axis=1)
+            # trusted when the window starts inside (all before it is covered by a margin) and leaves it
+            good = ins[:, 0] & ~ins.all(axis=1)
+            fo[bad[good]] = win[good, k[good]]
+            bad = bad[~good]
+        if bad.size:
+            pts = xy[bad][:, None, :] + offs[None, :, None] * D[bad][:, None, :]
+            ins = course.inside_lanes_vec(pts.reshape(-1, 2)).reshape(len(bad), n_off)
+            fo[bad] = np.where(ins.all(axis=1), n_off, np.argmin(ins, axis=1))
+        edge = np.where(fo > 0, (fo - 0.5) * step_m, 0.0)
+        out.append(sign * np.minimum(edge, max_m))
+    return Corridor(s=np.asarray(path.s, dtype=float).copy(), left=out[0], right=out[1], closed=False,
+                    length=float(path.length))
+
+
 def course_corridor(course, path) -> tuple[np.ndarray, np.ndarray, str]:
     """(left, right) cone-line offsets at the path points and where they came from."""
     if course is not None and hasattr(course, "corridor"):
         try:
-            c = course.corridor(path)
+            fast = type(course).__name__ == "SkidpadCourse"
+            c = skidpad_corridor_fast(course, path) if fast else course.corridor(path)
             left = np.interp(path.s, c.s, c.left)
             right = np.interp(path.s, c.s, c.right)
             return left, right, "course"
@@ -66,22 +177,24 @@ class PathRef:
         """ay_table: (2, k) speed -> lateral acceleration limit; the profile's a_lat is capped at it (a fixed
         point over the profile speeds). steer_rate: wheel-angle rate limit (rad/s), a float or v -> rad/s;
         with rate_frac > 0 the speed is capped where the path's steering would need more than rate_frac of it."""
-        from driver import PathDriver
         p = dict(params)
         for k in ("a_lat", "a_acc", "a_brake", "v_max"):
             if f"mpc_{k}" in p:
                 p[k] = p[f"mpc_{k}"]
-        prof = PathDriver._profile(path, p)
+        prof = path_profile(path, p)
         if ay_table is not None:
             a0 = float(p["a_lat"])
             for _ in range(3):
-                p["a_lat"] = np.minimum(a0, np.interp(prof, ay_table[0], ay_table[1]))
-                prof = PathDriver._profile(path, p)
+                a_new = np.minimum(a0, np.interp(prof, ay_table[0], ay_table[1]))
+                if np.array_equal(np.broadcast_to(p["a_lat"], a_new.shape), a_new):
+                    break                 # a fixed point already: the profile would come out the same
+                p["a_lat"] = a_new
+                prof = path_profile(path, p)
         if steer_rate is not None and rate_frac > 0.0:
             cap = rate_cap(path, steer_rate, rate_frac, vehicle.wheelbase_m, float(p.get("k_us", 0.0)), prof)
             if np.isfinite(cap).any():
                 p["v_max"] = np.minimum(float(np.max(np.atleast_1d(p["v_max"]))), cap)
-                prof = PathDriver._profile(path, p)
+                prof = path_profile(path, p)
         prof = prof * float(v_scale if v_scale is not None else p.get("mpc_v_scale", 1.0))
         left, right, src = course_corridor(course, path)
         # the body spans [s - back, s + ahead] around the centre of gravity: a cone anywhere along it bounds the
@@ -132,6 +245,83 @@ class PathRef:
 
     def v_at(self, s: float) -> float:
         return float(self._interp(self.v_ref, np.array([s]))[0])
+
+
+def speed_profile_fast(track, a_lat, a_acc: float, a_brake: float, v_max, v_min: float = 3.0,
+                       friction_circle: bool = False) -> np.ndarray:
+    """driver.speed_profile, the same operations in the same order on Python floats (numpy scalar indexing in
+    the passes was most of its time): the same values, 5-10x faster."""
+    from driver import FC_FLOOR
+    k = np.abs(track.curvature)
+    v = np.minimum(v_max, np.sqrt(a_lat / np.maximum(k, 1e-6)))
+    v = np.maximum(v, v_min).tolist()
+    n = int(track.n)
+    ds = np.asarray(track.seg_len, dtype=float).tolist()
+    kl = k.tolist()
+    al = np.maximum(np.broadcast_to(np.asarray(a_lat, dtype=float), (n,)), 1e-6).tolist()
+    sqrt = math.sqrt
+    fl = float(FC_FLOOR)
+    # share (friction circle) inlined: u = min(1, v^2 k / max(a_lat, 1e-6)), max(FC_FLOOR, sqrt(max(0, 1 - u^2)))
+    fc = bool(friction_circle)
+    closed = getattr(track, "closed", True)
+    ab2, aa2 = 2.0 * a_brake, 2.0 * a_acc
+    for _ in range(2 if closed else 1):
+        for i in range(n - 1 if closed else n - 2, -1, -1):
+            j = i + 1 if i + 1 < n else 0
+            vj = v[j]
+            v2 = vj * vj
+            if fc:
+                x = v2 * kl[j] / al[j]
+                u = x if x < 1.0 else 1.0
+                y = 1.0 - u * u
+                r = sqrt(y if y > 0.0 else 0.0)
+                c = sqrt(v2 + ab2 * (r if r > fl else fl) * ds[i])
+            else:
+                c = sqrt(v2 + ab2 * 1.0 * ds[i])
+            if c < v[i]:
+                v[i] = c
+    if not closed:
+        v[0] = min(v[0], v_min)
+    for _ in range(2 if closed else 1):
+        for i in (range(n) if closed else range(1, n)):
+            j = i - 1 if i > 0 else n - 1
+            vj = v[j]
+            v2 = vj * vj
+            if fc:
+                x = v2 * kl[j] / al[j]
+                u = x if x < 1.0 else 1.0
+                y = 1.0 - u * u
+                r = sqrt(y if y > 0.0 else 0.0)
+                c = sqrt(v2 + aa2 * (r if r > fl else fl) * ds[j])
+            else:
+                c = sqrt(v2 + aa2 * 1.0 * ds[j])
+            if c < v[i]:
+                v[i] = c
+    return np.array(v, dtype=float)
+
+
+def path_profile(track, p: dict) -> np.ndarray:
+    """driver.PathDriver._profile (ramp windows, friction-circle flag) on speed_profile_fast."""
+    windows = [w for w in (getattr(track, "ramp_windows", None) or []) if p.get(w[0], 1.0) < 1.0]
+
+    def a_lat_with(ws):
+        a = np.full(track.n, p["a_lat"])
+        for name, s0, s1, after_only in ws:
+            f = np.clip((track.s - s0) / max(s1 - s0, 1e-6), 0.0, 1.0)
+            scale = p[name] + (1.0 - p[name]) * f
+            if after_only:
+                scale = np.where(track.s >= s0, scale, 1.0)
+            a = np.minimum(a, p["a_lat"] * scale)
+        return a
+
+    fc = bool(getattr(track, "friction_circle", False))
+    prof = speed_profile_fast(track, a_lat_with(windows), p["a_acc"], p["a_brake"], p["v_max"], friction_circle=fc)
+    for w in windows:
+        if w[3]:
+            free = speed_profile_fast(track, a_lat_with([x for x in windows if x is not w]), p["a_acc"],
+                                      p["a_brake"], p["v_max"], friction_circle=fc)
+            prof = np.where(track.s < w[1], free, prof)
+    return prof
 
 
 def rate_cap(path, steer_rate, rate_frac: float, wheelbase: float, k_us: float, prof: np.ndarray,

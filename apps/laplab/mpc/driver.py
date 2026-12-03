@@ -72,11 +72,11 @@ if str(LAPLAB) not in sys.path:
 
 import numpy as np  # noqa: E402
 
-from driver import Command, Obs, VehicleInfo, default_params  # noqa: E402
+from driver import Command, Obs, PathDriver, VehicleInfo, default_params  # noqa: E402
 from mpc import model_st  # noqa: E402
 from mpc.model_st import NP, Pedals, StParams, st_terms  # noqa: E402
 from mpc.ocp import IX, LAG_OFF, NU, NX, STATUS_HUNG, MpcConfig, MpcLimits, MpcSolver  # noqa: E402
-from mpc.refs import PathRef, wrap_pi  # noqa: E402
+from mpc.refs import PathRef, path_profile, wrap_pi  # noqa: E402
 
 MODELS_DIR = REPO / "bridge" / "recordings" / "models"
 CACHE_DIR = MODELS_DIR / "mpc"
@@ -516,7 +516,10 @@ class MpcDriver:
         self.path = path
         self.ref = self._build_ref()
         self.trim.track = path
-        self.trim.profile = self.trim._profile(path, self.trim.params)
+        # the trim's profile: PathDriver._profile unless a subclass changed it (refs.path_profile: same values)
+        same = type(self.trim)._profile is PathDriver._profile
+        self.trim.profile = path_profile(path, self.trim.params) if same else self.trim._profile(path,
+                                                                                                  self.trim.params)
 
     @property
     def stop_mode(self) -> bool:
