@@ -1,8 +1,8 @@
 """Fit the DynEnv vehicle model (dynenv.py) to logged game data and validate it.
 
-  pixi run -e sysid python apps/laplab/dynfit.py <a.npz> [<b.npz> ...] -o bridge/recordings/models/<car>_v0.json
+  pixi run python apps/laplab/dynfit.py <a.npz> [<b.npz> ...] -o bridge/recordings/models/<car>_v0.json
       [--holdout <c.npz>] [--holdout-tail 0.25] [--closed-loop skid_night1,skid_night2,launch_night1]
-  pixi run -e sysid python apps/laplab/dynfit.py --validate-only <model.json> <a.npz> ... --closed-loop ...
+  pixi run python apps/laplab/dynfit.py --validate-only <model.json> <a.npz> ... --closed-loop ...
 
 Inputs are bagdata.py outputs (one row per game frame). Episodes are the armed stretches; the last
 --holdout-tail of each kind of episode (skidpad laps, launch sprints) in every file is held out, as are whole

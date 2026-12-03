@@ -12,6 +12,9 @@ ros-jazzy-rmw-fastrtps-cpp = "*"
 ros-jazzy-vision-msgs = "*"
 ros-jazzy-foxglove-bridge = "*"
 ros-jazzy-rosbag2-storage-mcap = "*"
+# offline analysis: dynamics identification (dynfit.py) and trajectory optimisation
+scipy = "*"
+casadi = "*"
 ros-jazzy-ament-cmake-gtest = "*"
 colcon-common-extensions = "*"
 compilers = "*"
@@ -48,13 +51,3 @@ night-mock = { cmd = "python apps/supervisor/supervisor.py --mock --plan ros2/sr
 exp-pause = { cmd = "ros2 service call /ac/experiment/pause std_srvs/srv/Trigger" }
 exp-resume = { cmd = "ros2 service call /ac/experiment/resume std_srvs/srv/Trigger" }
 exp-stop = { cmd = "ros2 service call /ac/experiment/stop std_srvs/srv/Trigger" }
-
-# Offline analysis without ROS: dynamics identification and trajectory optimisation.
-[feature.sysid.dependencies]
-python = "3.14.*"
-numpy = "*"
-scipy = "*"
-casadi = "*"
-
-[environments]
-sysid = { features = ["sysid"], no-default-feature = true }

@@ -333,9 +333,9 @@ pure pursuit는 앞의 한 점을 보고 반응만 하므로, 한계 선회에�
   - 바퀴 회전: 바퀴마다 상태 하나, semi-implicit 적분이라 게임 프레임 주기에서도 헛돎이 안정적입니다.
   - 구동: 앞바퀴 토크 맵, 뒤축 토크 맵 + 점성 LSD. 조향은 다항식(Ackermann 포함)과 지연 프레임입니다.
   - 게임이 보고하는 슬립 비는 relaxation length만큼 늦으므로, 관측값에도 같은 지연을 넣습니다(TC가 이 값에 반응).
-- **맞추기 (`dynfit.py`, `sysid` 환경):** bag을 npz로 바꾼 기록에서 바퀴별 타이어 힘, 하중, 구동계를 차례로 맞추고, 마지막에 개루프 rollout으로 마찰계수 배율을 다듬습니다.
+- **맞추기 (`dynfit.py`):** bag을 npz로 바꾼 기록에서 바퀴별 타이어 힘, 하중, 구동계를 차례로 맞추고, 마지막에 개루프 rollout으로 마찰계수 배율을 다듬습니다.
   ```powershell
-  pixi run -e sysid python apps/laplab/dynfit.py <a.npz> <b.npz> --holdout <c.npz> --rollout-mu --car-id ucm_2016 --closed-loop <세션들>
+  pixi run python apps/laplab/dynfit.py <a.npz> <b.npz> --holdout <c.npz> --rollout-mu --car-id ucm_2016 --closed-loop <세션들>
   ```
 - **검증:** 학습에 쓰지 않은 기록으로 개루프 오차를 보고, 기록된 튜너 시도를 모델에서 같은 파라미터로 다시 달려 순위(Spearman)·DNF 재현율·랩타임 오차를 봅니다.
 - **v0 결과 (ucm_2016, 학습 bag 2개):**
