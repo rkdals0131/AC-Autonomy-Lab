@@ -579,7 +579,8 @@ def _run(args, cands, ros: bool) -> int:
             if sh_sum:
                 row["shadow_driver"] = sh_sum
             if type(sd.primary).__name__ == "EstimatedDriver" or (type(sd.primary).__name__ == "ActuatedDriver"
-                                                                  and getattr(sd.primary, "est", None) is not None):
+                                                                  and hasattr(getattr(sd.primary, "est", None), "summary")):
+                # (hasattr: under ActuatedDriver the lookup can fall through to OnlineRefit.est, a CourseEstimator)
                 row["est"] = sd.primary.est.summary()
             if type(sd.primary).__name__ == "ActuatedDriver":
                 row["act"] = sd.primary.act_summary()
