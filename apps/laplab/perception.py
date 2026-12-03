@@ -221,12 +221,12 @@ def _right(h: float) -> np.ndarray:
 
 
 def _template_search(cones: np.ndarray, pose: tuple[float, float, float], tpl: dict = FS_SKIDPAD,
-                     sigma: float = 0.4) -> tuple[np.ndarray, np.ndarray, float]:
-    """Best two-circle template placement in front of the car: crossing at distance d along the heading, lateral
-    offset l, gate rotation th. Returns (c_right, c_left, score)."""
+                     sigma: float = 0.4, d_range: tuple[float, float] = (3.0, 45.0)) -> tuple[np.ndarray, np.ndarray, float]:
+    """Best two-circle template placement in front of the car: crossing at distance d along the heading (d_range),
+    lateral offset l, gate rotation th. Returns (c_right, c_left, score)."""
     x, y, yaw = pose
     p0 = np.array([x, y])
-    D = np.arange(3.0, 45.01, 0.5)
+    D = np.arange(d_range[0], d_range[1] + 0.01, 0.5)
     Lo = np.arange(-4.0, 4.01, 0.5)
     Th = np.radians(np.arange(-20.0, 20.01, 2.5))
     h0 = np.array([math.cos(yaw), math.sin(yaw)])
@@ -311,19 +311,98 @@ def skidpad_layout(geo: SkidpadGeometry) -> dict:
             "entry_half_width": geo.entry_half_width}
 
 
+# Layout prior (A4): the car is staged with its front at the start line (layout "stage_m" = vehicle front overhang
+# from base_link), and the rules put the start line `-layout["start"][0]` (15 m) before the crossing. The crossing
+# is searched for, and accepted, only near that point ahead of the car's start pose: with few cones (a short static
+# look) the unconstrained search placed the template one ring pitch off (11-13 m; randomized layouts, real high).
+PRIOR_SEARCH_M = 3.0               # template search: crossing distance within +-this of the prior
+PRIOR_GATE_M = (3.0, 3.0)          # accepted fit: crossing within (along, lateral) of the prior, m
+PRIOR_GATE_DEG = 12.0              # accepted fit: centre line within this of square to the start heading
+PRIOR_CENTRE_M = 3.0               # accepted fit: each centre within this of its prior placement
+PRIOR_R_TOL_M = 1.0                # accepted fit: ring radii / centre distance within this of the rule template
+
+
+def prior_crossing(pose: tuple[float, float, float], layout: dict) -> tuple[float, float]:
+    """(distance ahead, lateral offset to the left) of the crossing from the start pose, by the layout."""
+    st = layout["start"]
+    return -float(st[0]) + float(layout.get("stage_m", 0.0)), -float(st[1])
+
+
+def prior_centres(pose: tuple[float, float, float], layout: dict, tpl: dict = FS_SKIDPAD
+                  ) -> tuple[np.ndarray, np.ndarray]:
+    """The rule template placed at the prior crossing, gate along the car's heading."""
+    d, l = prior_crossing(pose, layout)
+    h = np.array([math.cos(pose[2]), math.sin(pose[2])])
+    n, r = np.array([-h[1], h[0]]), np.array([h[1], -h[0]])
+    X = np.array(pose[:2]) + d * h + l * n
+    return X + tpl["half_d"] * r, X - tpl["half_d"] * r
+
+
+def prior_check(cR: np.ndarray, cL: np.ndarray, pose: tuple[float, float, float], layout: dict,
+                r_in: float | None = None, r_out: float | None = None, tpl: dict = FS_SKIDPAD) -> str:
+    """'' when the circles agree with the layout prior seen from the start pose, else why not."""
+    d0, l0 = prior_crossing(pose, layout)
+    h = np.array([math.cos(pose[2]), math.sin(pose[2])])
+    rel = 0.5 * (np.asarray(cR) + np.asarray(cL)) - np.array(pose[:2])
+    along, lat = float(rel @ h), float(rel @ np.array([-h[1], h[0]]))
+    if abs(along - d0) > PRIOR_GATE_M[0] or abs(lat - l0) > PRIOR_GATE_M[1]:
+        return f"crossing off the layout prior ({along:.1f} m ahead, {lat:+.1f} m lateral; expected ~{d0:.1f} m)"
+    u = np.asarray(cR) - np.asarray(cL)
+    rot = math.degrees(math.atan2(float(u @ h), float(u @ np.array([h[1], -h[0]]))))
+    if abs(rot) > PRIOR_GATE_DEG:
+        return f"gate rotated {rot:+.0f} deg from the start heading"
+    pR, pL = prior_centres(pose, layout, tpl)
+    e = max(float(np.linalg.norm(np.asarray(cR) - pR)), float(np.linalg.norm(np.asarray(cL) - pL)))
+    if e > PRIOR_CENTRE_M:
+        return f"a centre {e:.1f} m from its prior placement"
+    if abs(float(np.linalg.norm(np.asarray(cR) - np.asarray(cL))) - 2.0 * tpl["half_d"]) > 2.0 * PRIOR_R_TOL_M:
+        return "centre distance off the template"
+    for r, r0 in ((r_in, tpl["r_in"]), (r_out, tpl["r_out"])):
+        if r is not None and abs(r - r0) > PRIOR_R_TOL_M:
+            return f"ring radius {r:.2f} m off the template {r0:.2f} m"
+    return ""
+
+
 def fit_skidpad(cones: np.ndarray, labels: list[str], pose: tuple[float, float, float], layout: dict,
                 init: tuple[np.ndarray, np.ndarray] | None = None, ring_tol_m: float = 0.5,
                 track_id: str = "") -> tuple[SkidpadGeometry, dict]:
     """Skidpad geometry from estimated cones. pose: the car's estimated pose when the map was started (the
-    template search looks ahead of it); init: previous centres (online refits skip the search)."""
+    template search looks ahead of it, within the layout prior); init: previous centres (online refits skip the
+    search). A first fit whose rings disagree with the prior falls back to the template placement ("prior" in
+    diag["gate"]); a refit that disagrees raises ValueError (OnlineRefit keeps the previous course)."""
     if len(cones) < 6:
         raise ValueError(f"too few cones for a skidpad fit ({len(cones)})")
+    has_prior = "start" in layout
     if init is None:
-        cR0, cL0, score = _template_search(cones, pose)
+        if has_prior:
+            d0 = prior_crossing(pose, layout)[0]
+            rng = (max(3.0, d0 - PRIOR_SEARCH_M), d0 + PRIOR_SEARCH_M)
+        else:
+            rng = (3.0, 45.0)
+        cR0, cL0, score = _template_search(cones, pose, d_range=rng)
     else:
         (cR0, cL0), score = init, float("nan")
-    cR, cL, din, dout, n_out = _ring_fit(cones, cR0, cL0, ring_tol_m)
-    if len(din) < 3 or len(dout) < 3:
+
+    def attempt(c1, c2):
+        a, b, i, o, k = _ring_fit(cones, c1, c2, ring_tol_m)
+        why = ("rings not found" if len(i) < 3 or len(o) < 3 else
+               prior_check(a, b, pose, layout, float(i.max()), float(o.min())) if has_prior else "")
+        return (a, b, i, o, k), why
+
+    (cR, cL, din, dout, n_out), bad = attempt(cR0, cL0)
+    gate = "fit"
+    if bad and init is not None:
+        raise ValueError(f"refit rejected: {bad}")
+    if bad and has_prior:
+        # the search's placement disagrees with the prior: a ring fit from the prior placement, else the prior itself
+        pR, pL = prior_centres(pose, layout)
+        (cR2, cL2, din2, dout2, n2), bad2 = attempt(pR, pL)
+        if not bad2:
+            cR, cL, din, dout, n_out, gate = cR2, cL2, din2, dout2, n2, "prior_fit"
+        else:
+            cR, cL, gate = pR, pL, "prior"
+            din, dout = np.array([FS_SKIDPAD["r_in"]]), np.array([FS_SKIDPAD["r_out"]])
+    elif bad:
         raise ValueError(f"rings not found (inner {len(din)}, outer {len(dout)} cones)")
     u = cR - cL
     u = u / np.linalg.norm(u)
@@ -338,7 +417,9 @@ def fit_skidpad(cones: np.ndarray, labels: list[str], pose: tuple[float, float, 
                           cones_xy=np.asarray(cones), cone_sides=list(labels),
                           entry_half_width=layout.get("entry_half_width", 1.4), track_id=track_id)
     diag = {"cones": int(len(cones)), "inner": int(len(din)), "outer": int(len(dout)), "outliers": n_out,
-            "template_score": round(score, 2) if score == score else None}
+            "template_score": round(score, 2) if score == score else None, "gate": gate}
+    if bad:
+        diag["gate_why"] = bad
     return geo, diag
 
 
@@ -423,7 +504,7 @@ class CourseEstimator:
         self.gt, self.vehicle = gt_course, vehicle
         if isinstance(gt_course, SkidpadCourse):
             self.kind = "skidpad"
-            self.layout = skidpad_layout(gt_course.geo)
+            self.layout = {**skidpad_layout(gt_course.geo), "stage_m": vehicle.front_m}   # staged front at the line
         elif isinstance(gt_course, AccelCourse):
             self.kind = "accel"
             self.layout = accel_layout(gt_course)
