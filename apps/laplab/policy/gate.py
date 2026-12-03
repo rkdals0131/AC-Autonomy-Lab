@@ -8,6 +8,9 @@ runs alongside every frame, and every policy command is checked before it is sen
          >= clip(path clearance - MARGIN_DEV, MARGIN_FLOOR, MARGIN) where the path clearance is the reference path's
          own room at that point (corridor width - half width; Skidpad racing line ~0.23 m, so a fixed 0.10 m left
          the policy 0.13 m); defaults 0.20 m / 0.0 m / 0.10 m;
+      2b. no predicted footprint touching a known cone (clearance >= CONE_MARGIN, 0 m; the timing's cone-hit box
+         test as a distance): the course's cones (make(): course_cones), or a perception map via set_cones; the
+         corridor alone missed cones at the Skidpad crossing (G2b, docs/11 11.5–11.7);
       3. slip under the limit: |front slip| <= alpha_pk_front + 1 deg, |rear slip| <= alpha_pk_rear + 1 deg (v > 3 m/s);
       4. close to the reference: |steer_p - steer_r| <= 0.15, |long_p - long_r| <= 0.5;
       5. any violation: the reference's command is sent; after a trip at least HOLD frames (0.25 s) of reference,
@@ -41,6 +44,7 @@ ENV_REF = "LAPLAB_GATE_REF"
 ENV_MODEL = "LAPLAB_GATE_MODEL"
 ENV_CFG = "LAPLAB_GATE_CFG"            # JSON object of GateConfig fields to override, e.g. {"blend": 0}
 DEFAULT_MODEL = "bridge/recordings/models/ucm_2016_dyn_v3c.json"
+CONE_RADIUS_M = 0.12                   # the timing's cone-hit radius (skidpad / accel / timing)
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,7 @@ class GateConfig:
     margin_m: float = 0.10         # the most margin asked for (wide courses)
     margin_dev_m: float = 0.20     # how far the policy may move from the reference path's clearance towards the edge
     margin_floor_m: float = 0.0    # the least margin asked for (narrow courses)
+    cone_margin_m: float = 0.0     # least predicted footprint-to-cone clearance (the cone-hit box test); < 0: off
     alpha_extra_deg: float = 1.0
     min_v_slip: float = 3.0
     steer_dev: float = 0.15
@@ -62,7 +67,8 @@ class GateConfig:
 class GatedDriver:
     external_commit = False
 
-    def __init__(self, policy: PolicyDriver, reference, model_params: dict, cfg: GateConfig = GateConfig()):
+    def __init__(self, policy: PolicyDriver, reference, model_params: dict, cfg: GateConfig = GateConfig(),
+                 cones=None):
         from estimator import VehicleGeom, make_model
         self.policy, self.ref, self.cfg = policy, reference, cfg
         self.path, self.corridor, self.vehicle = policy.path, policy.corridor, policy.vehicle
@@ -72,6 +78,9 @@ class GatedDriver:
         apk = _alpha_pk(model_params)
         self.alpha_max = (apk[0] + math.radians(cfg.alpha_extra_deg), apk[1] + math.radians(cfg.alpha_extra_deg))
         self.half_w = float(getattr(self.vehicle, "half_width_m", 0.70))
+        self.box = (float(getattr(self.vehicle, "front_m", 2.1)), float(getattr(self.vehicle, "rear_m", 0.45)),
+                    self.half_w)
+        self.set_cones(cones)
         self._stop = False
         self.reset()
 
@@ -99,6 +108,12 @@ class GatedDriver:
     def predicted_time(self) -> float:
         f = getattr(self.ref, "predicted_time", None)
         return float(f()) if callable(f) else float("nan")
+
+    def set_cones(self, xy) -> None:
+        """The cone positions the gate keeps the footprint clear of (world frame, (n, 2)); None or empty: no cone
+        check. make() passes the course's cones; a perception stack calls this with its map as it updates."""
+        a = None if xy is None else np.asarray(xy, dtype=float).reshape(-1, 2)
+        self.cones = a if a is not None and len(a) else None
 
     def set_actuator(self, profile) -> None:
         """actuator.notify_actuator: the reference (an actuator-aware MPC) learns the car's actuator."""
@@ -166,6 +181,8 @@ class GatedDriver:
         hint = self.policy.hist.hint
         margin_min, af_max, ar_max, worst = math.inf, 0.0, 0.0, math.inf
         dt = self.geom.dt
+        near = self._near_cones(s, dt * c.horizon) if c.cone_margin_m >= 0.0 else None
+        cone_min = math.inf
         for k in range(1, c.horizon + 1):
             self.model.frame(s, u, thr, brk, dt)
             if k % c.stride and k != c.horizon:
@@ -177,11 +194,17 @@ class GatedDriver:
             m = min(float(wl[0]) - pr.d, float(wr[0]) + pr.d) - self.half_w
             margin_min = min(margin_min, m)
             worst = min(worst, m - self.required_margin(float(wl[0]), float(wr[0])))
+            if near is not None:
+                cone_min = min(cone_min, cone_clearance(near, x, y, s.psi, self.box))
             if s.vx > c.min_v_slip:
                 af, ar = self.geom.slip(s, u)            # degrees (estimator.single_track_slip)
                 af_max, ar_max = max(af_max, math.radians(abs(af))), max(ar_max, math.radians(abs(ar)))
         info.update({"margin_min_m": round(margin_min, 3), "margin_excess_m": round(worst, 3),
                      "alpha_f_max_deg": round(math.degrees(af_max), 2), "alpha_r_max_deg": round(math.degrees(ar_max), 2)})
+        if near is not None:
+            info["cone_clear_m"] = round(cone_min, 3)
+            if cone_min < c.cone_margin_m:
+                return False, "cones", info
         if worst < 0.0:
             return False, "corridor", info
         if af_max > self.alpha_max[0]:
@@ -191,11 +214,43 @@ class GatedDriver:
         return True, "", info
 
 
+    def _near_cones(self, s, horizon_s: float):
+        """The cones the predicted footprint can reach within the horizon (None: none)."""
+        if self.cones is None:
+            return None
+        x, y = self.geom.to_xy(s)
+        reach = math.hypot(s.vx, s.vy) * horizon_s + self.box[0] + 1.0
+        d2 = (self.cones[:, 0] - x) ** 2 + (self.cones[:, 1] - y) ** 2
+        sel = self.cones[d2 < reach * reach]
+        return sel if len(sel) else None
+
     def required_margin(self, wl: float, wr: float) -> float:
         """The corridor margin asked for where the path has wl / wr to the edges (relative to the course)."""
         c = self.cfg
         clear = min(wl, wr) - self.half_w
         return min(c.margin_m, max(c.margin_floor_m, clear - c.margin_dev_m))
+
+
+def cone_clearance(cones: np.ndarray, x: float, y: float, psi: float, box: tuple) -> float:
+    """Least clearance from the footprint box (front, rear, half width around the rear axle at x, y, heading psi)
+    to the cones: max(bx - front, -rear - bx, |by| - half width) - cone radius, the cone-hit test of the timing
+    (skidpad / accel / timing._cones) as a distance (< 0: touching)."""
+    front, rear, half_w = box
+    dx, dy = cones[:, 0] - x, cones[:, 1] - y
+    cp, sp = math.cos(psi), math.sin(psi)
+    bx, by = cp * dx + sp * dy, -sp * dx + cp * dy
+    d = np.maximum(np.maximum(bx - front, -rear - bx), np.abs(by) - half_w) - CONE_RADIUS_M
+    return float(d.min())
+
+
+def course_cones(course):
+    """The course's cone positions (n, 2) for the cone check: SkidpadCourse.geo, AccelCourse, CircuitCourse's
+    centerline track (None: a course without cones)."""
+    for obj in (course, getattr(course, "geo", None), getattr(course, "centerline", None)):
+        xy = getattr(obj, "cones_xy", None) if obj is not None else None
+        if xy is not None and len(xy):
+            return np.asarray(xy, dtype=float).reshape(-1, 2)
+    return None
 
 
 def _blend(cr, cp, w: float):
@@ -232,7 +287,8 @@ def make(path, vehicle, params, course=None, model=None):
     ref_name = os.environ.get(ENV_REF, "trim")
     ref_name = "mpc.driver:make" if ref_name == "mpc" else ref_name
     ref = bench.make_factory(ref_name)(path, vehicle, params, course=course)
-    return GatedDriver(pol, ref, model_json(os.environ.get(ENV_MODEL, DEFAULT_MODEL)), gate_config())
+    return GatedDriver(pol, ref, model_json(os.environ.get(ENV_MODEL, DEFAULT_MODEL)), gate_config(),
+                       cones=course_cones(course))
 
 
 def gate_config(text: str | None = None) -> GateConfig:

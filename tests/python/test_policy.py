@@ -374,6 +374,47 @@ class OnnxTests(unittest.TestCase):
         np.testing.assert_allclose(ws, [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0])
         self.assertEqual(g3.summary()["gate"]["trips"], 1)                    # the first frame trips (policy had it)
 
+    def test_gate_cones(self):
+        """policy.gate cone check: the footprint box clearance (the timing's cone-hit test as a distance), the course's
+        cones, and a trip on a predicted footprint over a cone; no cones (or cone_margin_m < 0): no cone check."""
+        import math
+        from types import SimpleNamespace as NS
+        from dynenv import default_params as dyn_defaults
+        from policy.gate import GateConfig, GatedDriver, cone_clearance, course_cones
+        box = (2.1, 0.45, 0.70)
+        self.assertAlmostEqual(cone_clearance(np.array([[1.0, 0.82]]), 0.0, 0.0, 0.0, box), 0.0)
+        self.assertAlmostEqual(cone_clearance(np.array([[3.0, 0.0], [1.0, 0.82]]), 0.0, 0.0, 0.0, box), 0.0)
+        self.assertAlmostEqual(cone_clearance(np.array([[3.0, 0.0]]), 0.0, 0.0, 0.0, box), 0.78)
+        self.assertAlmostEqual(cone_clearance(np.array([[0.0, 3.0]]), 0.0, 0.0, math.pi / 2, box), 0.78)
+        self.assertLess(cone_clearance(np.array([[1.0, 0.0]]), 0.0, 0.0, 0.0, box), 0.0)
+        xy = np.array([[1.0, 2.0], [3.0, 4.0]])
+        for c in (NS(cones_xy=xy), NS(geo=NS(cones_xy=xy)), NS(centerline=NS(cones_xy=xy))):
+            np.testing.assert_allclose(course_cones(c), xy)
+        self.assertIsNone(course_cones(None))
+        self.assertIsNone(course_cones(NS(cones_xy=np.zeros((0, 2)))))
+        trk = oval_track()
+        env = DynEnv()
+        x0, y0 = trk.point_at(0.0)
+        h = float(trk.seg_heading[0])
+        o = env.reset(x0, y0, h)
+        ahead = np.array([[x0 + 1.5 * math.cos(h), y0 + 1.5 * math.sin(h)]])
+        cmd = Command(steer=0.0, throttle=0.2)
+
+        def gate(cfg=GateConfig(), cones=ahead):
+            return GatedDriver(PolicyDriver(self.path, trk, env.vehicle), PathDriver(trk, env.vehicle, default_params()),
+                               dyn_defaults(), cfg, cones=cones)
+        ok, reason, info = gate().check(o, cmd, cmd)
+        self.assertEqual((ok, reason), (False, "cones"))
+        self.assertLess(info["cone_clear_m"], 0.0)
+        far = np.array([[x0 - 50.0, y0 - 50.0]])
+        for g in (gate(cones=None), gate(GateConfig(cone_margin_m=-1.0)), gate(cones=far)):
+            ok, reason, info = g.check(o, cmd, cmd)
+            self.assertNotEqual(reason, "cones")
+            self.assertNotIn("cone_clear_m", info)
+        g = gate(cones=None)
+        g.set_cones(ahead)                       # e.g. a perception map arriving later
+        self.assertEqual(g.check(o, cmd, cmd)[1], "cones")
+
     def test_inference_timing(self):
         trk = oval_track()
         d = PolicyDriver(self.path, trk, VehicleInfo())

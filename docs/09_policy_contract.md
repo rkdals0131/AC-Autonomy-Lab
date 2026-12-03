@@ -182,7 +182,7 @@ pixi run python apps/laplab/bench.py --suite smoke --cand "name=pol,driver=polic
 {"t": 12.35, "frame": 741, "obs": [74개], "act": [0.21, 0.63], "cmd": {"steer": 0.21, "throttle": 0.63, "brake": 0.0},
  "exec": {"source": "trim", "steer": 0.19, "throttle": 0.70, "brake": 0.0},
  "gate": {"ok": true, "reason": "", "margin_min_m": 0.42, "alpha_f_max_deg": 6.8, "alpha_r_max_deg": 3.1,
-          "steer_dev": 0.02, "long_dev": 0.07},
+          "steer_dev": 0.02, "long_dev": 0.07, "cone_clear_m": 0.31},
  "agree": {"frames": 741, "steer_within_band": 733, "gate_ok": 739}}
 ```
 
@@ -192,6 +192,10 @@ pixi run python apps/laplab/bench.py --suite smoke --cand "name=pol,driver=polic
 
 1. 정책 명령을 0.5 s(30프레임) 유지한다고 보고 `est.rollout_from_now([cmd] * 30)`로 예측합니다(정책을 30번 다시 돌리는 폐루프 예측은 비싸서 쓰지 않음).
 2. 예측한 모든 상태가 코리도 안: 차 가장자리에서 코리도 경계까지 ≥ 요구 여유. 요구 여유는 코스 기준입니다(2026-12-04): clip(그 점에서 경로 자체의 여유 − 0.20 m, 0, 0.10 m). 경로 자체의 여유 = min(왼쪽 폭, 오른쪽 폭) − 차 반폭입니다. Skidpad의 경주선은 여유가 0.23 m뿐이라 고정 0.10 m이면 정책이 경로에서 0.13 m만 벗어나도 트립이 났습니다(G2 코리도 트립의 예측 여유 0.07–0.099 m). 넓은 코스에서는 그대로 0.10 m입니다.
+2b. 예측한 차체가 알려진 콘에 닿지 않음(2026-12-04): 차체 상자(뒤 차축 기준 앞 `front_m`, 뒤 `rear_m`, 반폭)에서 콘까지 여유 ≥ `cone_margin_m`(0 m)입니다.
+   - 여유는 timing의 콘 접촉 판정(상자를 콘 반경 0.12 m만큼 넓힘)을 거리로 바꾼 값입니다: max(bx − front, −rear − bx, |by| − 반폭) − 0.12.
+   - 콘은 `make()`가 코스에서 가져옵니다(`course_cones`: Skidpad `geo`, Accel, 회로의 중심선 트랙). 지각 지도(`/ac/perception/map`)는 `GatedDriver.set_cones(xy)`로 넣습니다. 콘이 없거나 `cone_margin_m` < 0이면 이 확인은 꺼집니다.
+   - 이유: 코리도는 경로 기준 좌우 폭 하나여서 Skidpad 교차부의 콘을 보지 못했습니다(docs/11 11.5–11.7).
 3. 슬립 한계 아래: 앞 슬립각 ≤ `alpha_pk` + 1°(v1 모델 8.7°), 뒤 슬립각 ≤ `rear_cap`. 모델이 둘이면 작은 한계(min(v0, v1)).
 4. 참조 명령(MPC, 없으면 trim; 섀도로 계속 돌림)과 가까움: |조향 차이| ≤ 0.15, |long 차이| ≤ 0.5.
 5. 하나라도 어기면 그 프레임은 참조 명령을 씁니다(fallback). 한 번 넘어가면 최소 15프레임(0.25 s) 참조로 가고, 6프레임 연속 통과한 뒤 12프레임에 걸쳐 섞어서 돌려줍니다(명령 = (1 − w)·참조 + w·정책, w가 선형으로 오름; 섞는 동안 확인에 실패하면 다시 참조). 넘어간 횟수와 정책 비율(w의 합)을 기록합니다(G2 기준: 게이트 트립 < 5 %).
