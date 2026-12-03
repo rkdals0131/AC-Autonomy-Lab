@@ -353,6 +353,47 @@ class TestSolverGuard(unittest.TestCase):
             self.assertEqual(drv.log["status"], STATUS_HUNG)
 
 
+    def test_rearm_after_hang(self):
+        """A4: a spare swaps in after the hang, solves in shadow for mpc_rearm_s, then drives; at most mpc_rearm_max."""
+        import mpc.driver as D
+        dyn = dyn_defaults()
+        env = DynEnv(dyn)
+        course = make_course("oval", env.vehicle, driver="trim")
+        p = {**default_params(), "mpc_v_on": -1.0, "mpc_rearm_max": 1.0, "mpc_rearm_s": 0.5}
+        path = course.path(p)
+        cfg = MpcConfig()
+        first, spares, asked = FakeSolver(cfg, ok_calls=10 ** 6), [FakeSolver(cfg, ok_calls=10 ** 6)], []
+        saved = D.shared_solver, D.prefetch_spare, D.take_spare
+        D.shared_solver = lambda c=None: first
+        D.prefetch_spare = lambda c: asked.append(1)
+        D.take_spare = lambda c: spares.pop() if spares else None
+        try:
+            drv = D.MpcDriver(path, env.vehicle, p, course=course, st=initial_st(dyn), dyn=dyn, cfg=cfg)
+            self.assertTrue(drv.own_solver and asked)
+            o = env.reset(*course.start_pose(path))
+            drv.reset()
+            o = env.step(drv.act(o))
+            first.dead = True
+            o = env.step(drv.act(o))
+            self.assertEqual(drv.log.get("rearm"), 1)
+            self.assertIsNot(drv.sol, first)
+            need = int(round(0.5 / drv.st.dt))
+            modes = []
+            for _ in range(need + 5):
+                o = env.step(drv.act(o))
+                modes.append(drv.log["mode"])
+            self.assertNotIn("mpc", modes[:need - 2])            # shadow (recover) for ~mpc_rearm_s
+            self.assertEqual(modes[-1], "mpc")
+            s = drv.summary()
+            self.assertEqual((s["rearms"], s["rearmed"]), (1, 1))
+            drv.sol.dead = True                                  # the re-arms are used up: trim until reset
+            for _ in range(3):
+                o = env.step(drv.act(o))
+                self.assertEqual(drv.log.get("why"), "dead")
+        finally:
+            D.shared_solver, D.prefetch_spare, D.take_spare = saved
+
+
 @unittest.skipUnless(acados_available(), "acados / acados_template not available")
 class TestOcpOval(unittest.TestCase):
     def test_build_and_drive_oval(self):
@@ -375,6 +416,25 @@ class TestOcpOval(unittest.TestCase):
         self.assertLess(s["fallback_share"], 0.05)
         self.assertEqual(s["status_bad"], 0)
         self.assertLess(s["solve_ms_p50"], 20.0)
+
+    def test_hang_rearm_with_real_spare(self):
+        """A4: a real missed deadline (mpc_hang_at) on the own solver; the background spare takes over."""
+        from mpc.driver import MpcDriver
+        cfg = MpcConfig()
+        dyn = dyn_defaults()
+        env = DynEnv(dyn)
+        course = make_course("oval", env.vehicle, driver="trim")
+        p = {**default_params(), "mpc_hang_at": 3.0}
+        path = course.path(p)
+        st = fit_st(dyn, seconds=4.0, validate=False)
+        drv = MpcDriver(path, env.vehicle, p, course=course, st=st, dyn=dyn, cfg=cfg)
+        sol0 = drv.sol
+        res = run_episode(env, drv, course.make_timer(path), course.start_pose(path), EpisodeConfig(traj_hz=0.0))
+        self.assertEqual(res["status"], "ok", res.get("reason"))
+        s = drv.summary()
+        self.assertEqual((s["hangs"], s["rearms"], s["rearmed"]), (1, 1, 1))
+        self.assertTrue(sol0.dead and drv.sol is not sol0 and not drv.sol.dead)
+        self.assertLess(s["fallback_share"], 0.1)
 
 
 if __name__ == "__main__":

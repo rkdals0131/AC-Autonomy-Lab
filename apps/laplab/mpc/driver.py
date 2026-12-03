@@ -24,7 +24,11 @@ Per frame (act):
 - fallback: solver status not in {0, 2}, over the time budget, a large slack of the vehicle constraints (friction,
   slip, bounds, power; not the corridor) in the first 0.4 s, or a non-finite result -> the previous plan's
   shifted tail for at most 3 frames, then the trim driver until the MPC has been
-  healthy again for `RECOVER_FRAMES` frames (the MPC keeps solving in shadow).
+  healthy again for `RECOVER_FRAMES` frames (the MPC keeps solving in shadow);
+- solver watchdog: a solve that does not return within mpc_deadline_s retires the instance (it is never freed). A
+  spare instance, loaded on a worker thread when the driver is made, is swapped in at the next frame; it solves in
+  shadow and takes over after mpc_rearm_s of clean solves; at most mpc_rearm_max re-arms per episode (0 = trim
+  until the next reset, as before A4). The next spare loads in the background after each swap.
 Per-frame `log` (and `frames`, a list of them): solve time (acados time_tot), wall time of act, status, slack,
 fallback flag, mode; summary() aggregates them.
 
@@ -54,6 +58,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from collections import Counter
 from dataclasses import replace
@@ -80,7 +85,8 @@ CACHE_DIR = MODELS_DIR / "mpc"
 DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance": 0.10, "mpc_v_scale": 1.0,
             "mpc_ay_frac": 1.08, "mpc_budget_ms": 12.0, "mpc_slack_max": 0.6, "mpc_est_act": -1.0,
             "mpc_dist_k": 0.3, "mpc_grip_tau": 1.0, "mpc_grip_vref_max": 1.0, "mpc_slide_deg": 3.0,
-            "mpc_deadline_s": 0.25, "mpc_fb_slew": 1.0, "mpc_speed_grip": 0.0,
+            "mpc_deadline_s": 0.25, "mpc_fb_slew": 1.0, "mpc_speed_grip": 0.0, "mpc_rearm_max": 3.0,
+            "mpc_rearm_s": 0.5, "mpc_hang_at": -1.0,
             "mpc_vref_reach": 1.0, "mpc_rate_frac": 0.7, "mpc_steer_tau": -1.0}
 _DEFAULT_CFG: MpcConfig | None = None    # process-wide override of MpcConfig() (experiments)
 GRIP_MIN, GRIP_MAX = 0.80, 1.15
@@ -177,11 +183,51 @@ def shared_solver(cfg: MpcConfig | None = None) -> MpcSolver:
     return _SOLVERS[h]
 
 
+_SPARES: dict[str, dict] = {}
+
+
+def prefetch_spare(cfg: MpcConfig) -> dict:
+    """Starts loading a spare solver instance for this structure on a worker thread (once per structure until it is
+    taken). Returns the spare record: {"done": Event, "sol": MpcSolver | None, "err": str}."""
+    from mpc.ocp import structure_hash
+    h = structure_hash(cfg)
+    sp = _SPARES.get(h)
+    if sp is None:
+        sp = _SPARES[h] = {"done": threading.Event(), "sol": None, "err": ""}
+
+        def load():
+            try:
+                sp["sol"] = MpcSolver(cfg, chdir=False)
+            except Exception as e:  # noqa: BLE001 - reported in the frame log
+                sp["err"] = repr(e)
+            sp["done"].set()
+        threading.Thread(target=load, name="mpc-spare", daemon=True).start()
+    return sp
+
+
+def take_spare(cfg: MpcConfig) -> MpcSolver | None:
+    """The loaded spare (it becomes the shared solver of its structure), or None while it is still loading / failed
+    (a failed one is dropped, so the next prefetch retries)."""
+    from mpc.ocp import structure_hash
+    h = structure_hash(cfg)
+    sp = _SPARES.get(h)
+    if sp is None or not sp["done"].is_set():
+        return None
+    _SPARES.pop(h)
+    if sp["sol"] is not None:
+        _SOLVERS[h] = sp["sol"]
+    return sp["sol"]
+
+
 @atexit.register
 def release_solvers() -> None:
     """Unloads every solver DLL of this process (Windows locks a loaded DLL)."""
     for k in list(_SOLVERS):
         _SOLVERS.pop(k).close()
+    for k in list(_SPARES):
+        sp = _SPARES.pop(k)
+        if sp["done"].is_set() and sp["sol"] is not None:
+            sp["sol"].close()
 
 
 # ----------------------------------------------------------------------------------------------- driver
@@ -231,6 +277,8 @@ class MpcDriver:
         self.actp = None                  # actuator profile (set_actuator): input-rate bounds per solve
         self.cfg0 = self.cfg
         self.stop_mode = False
+        if self.own_solver and float(p["mpc_rearm_max"]) > 0:
+            prefetch_spare(self.sol.cfg)   # a spare for the watchdog (loads in the background)
         self.reset()
 
     def _ay_table(self) -> np.ndarray:
@@ -244,7 +292,13 @@ class MpcDriver:
     # ------------------------------------------------------------------ interface
     def reset(self) -> None:
         if self.sol.dead and self.own_solver:
-            self.sol = shared_solver(self.cfg)   # a fresh instance (the hung one is dropped, never freed)
+            self.sol = take_spare(self.sol.cfg) or shared_solver(self.sol.cfg)   # the hung one is dropped, never freed
+            if float(self.params["mpc_rearm_max"]) > 0:
+                prefetch_spare(self.sol.cfg)
+        self.rearms = 0
+        self.recover_frames = RECOVER_FRAMES
+        self.rearm_pending = False
+        self.hang_done = False
         self.trim.reset()
         if getattr(self, "est", None) is not None:
             self.est.reset()
@@ -511,8 +565,27 @@ class MpcDriver:
         gear = 1 if o.gear <= 0 else -2
         return Command(steer=steer, throttle=thr, brake=brk, gear=gear)
 
+    def _rearm(self, log: dict) -> bool:
+        """The solver was retired (hung / NaN): swap in the spare if it is loaded (then it solves in shadow until
+        mpc_rearm_s of clean solves); False while there is none (or the re-arms are used up)."""
+        if not self.own_solver or self.rearms >= int(float(self.params["mpc_rearm_max"])):
+            return False
+        sol = take_spare(self.sol.cfg)
+        if sol is None:
+            prefetch_spare(self.sol.cfg)
+            return False
+        self.sol = sol
+        self.rearms += 1
+        prefetch_spare(sol.cfg)            # the next spare
+        self.first, self.X, self.U, self.healthy, self.mode = True, None, None, 0, "fallback"
+        self.recover_frames = max(RECOVER_FRAMES, int(round(float(self.params["mpc_rearm_s"]) / self.st.dt)))
+        self.rearm_pending = True
+        log["rearm"] = self.rearms
+        return True
+
     def _mpc(self, o: Obs, trim_cmd: Command, log: dict) -> Command:
-        if self.sol.dead:                 # a solve hung earlier this episode: trim until the next reset
+        if self.sol.dead and not self._rearm(log):
+            # a solve hung earlier this episode and there is no spare (yet / any more): trim
             log.update({"mode": "trim", "why": "dead", "fallback": 1, "status": STATUS_HUNG})
             self.mode = "trim"
             return trim_cmd
@@ -540,8 +613,11 @@ class MpcDriver:
             status, ok_num = STATUS_SLIDE, False
             self.sol.stats = {"status": STATUS_SLIDE, "time_s": 0.0, "slack_max": 0.0}
         else:
+            deadline = float(self.params["mpc_deadline_s"])
+            if 0.0 <= float(self.params["mpc_hang_at"]) <= o.t and not self.hang_done:
+                self.sol.stall_next, self.hang_done = deadline + 0.2, True   # test hook: a real missed deadline
             try:
-                status = self.sol.solve(x0, stage, Xg, Ug, iters=iters, deadline_s=float(self.params["mpc_deadline_s"]))
+                status = self.sol.solve(x0, stage, Xg, Ug, iters=iters, deadline_s=deadline)
                 ok_num = bool(np.isfinite(self.sol.x).all() and np.isfinite(self.sol.u).all())
             except Exception:  # noqa: BLE001
                 status, ok_num = -2, False
@@ -566,7 +642,10 @@ class MpcDriver:
             self.healthy += 1
         else:
             self.healthy = 0
-        if healthy and (self.mode == "mpc" or self.healthy >= RECOVER_FRAMES):
+        if healthy and (self.mode == "mpc" or self.healthy >= self.recover_frames):
+            if self.rearm_pending:
+                log["rearmed"] = 1         # back on a re-armed solver
+            self.recover_frames, self.rearm_pending = RECOVER_FRAMES, False
             self.mode = "mpc"
             self.tail = 0
             self.X, self.U = self.sol.x.copy(), self.sol.u.copy()
@@ -670,7 +749,9 @@ class MpcDriver:
                 "wall_ms_p99": round(float(np.percentile(wall, 99)), 3),
                 "status_bad": int(sum(f["status"] not in (0, 2) for f in fr)),
                 "slack_p99": round(float(np.percentile([f["slack"] for f in fr], 99)), 4),
-                "why": dict(Counter(f["why"] for f in fr if f.get("fallback") and f.get("why")))}
+                "why": dict(Counter(f["why"] for f in fr if f.get("fallback") and f.get("why"))),
+                "hangs": int(sum(f.get("why") == "hung" for f in fr)), "rearms": int(sum(1 for f in fr if f.get("rearm"))),
+                "rearmed": int(sum(1 for f in fr if f.get("rearmed")))}
 
 
 def make(path, vehicle: VehicleInfo, params: dict, course=None) -> MpcDriver:

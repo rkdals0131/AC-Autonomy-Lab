@@ -333,7 +333,9 @@ class MpcLimits:
 class MpcSolver:
     """Loaded solver (one per driver / process). Not thread safe."""
 
-    def __init__(self, cfg: MpcConfig, verbose: bool = False):
+    def __init__(self, cfg: MpcConfig, verbose: bool = False, chdir: bool = True):
+        """chdir=False: load without changing the process cwd (a spare loaded on a worker thread; loading a built
+        solver writes nothing into the cwd)."""
         from acados_template import AcadosOcpSolver
         self.cfg = cfg
         self.info = ensure_built(cfg, verbose=verbose)
@@ -341,11 +343,13 @@ class MpcSolver:
         name = self.info["name"]
         ocp = build_ocp(cfg, name, d)
         cwd = os.getcwd()
-        os.chdir(d)
+        if chdir:
+            os.chdir(d)
         try:
             self.solver = AcadosOcpSolver(ocp, generate=False, build=False, verbose=False, check_reuse_possible=False)
         finally:
-            os.chdir(cwd)
+            if chdir:
+                os.chdir(cwd)
         self.N = cfg.N
         self.np = len(P_NAMES)
         self.t_nodes = cfg.node_times()
@@ -446,6 +450,9 @@ class MpcSolver:
         while True:
             j["go"].wait()
             j["go"].clear()
+            stall, self.stall_next = getattr(self, "stall_next", 0.0), 0.0
+            if stall > 0.0:               # test hook (driver mpc_hang_at): this call misses its deadline
+                time.sleep(stall)
             try:
                 j["out"] = self._solve(*j["args"])
             except BaseException as e:  # noqa: BLE001 - handed to the caller
