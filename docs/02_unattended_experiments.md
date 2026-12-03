@@ -81,7 +81,7 @@ pixi run exp-stop     # 현재 런을 안전 정지한 뒤 종료
 - **AC 설정:**
   - 차량 손상(damage)을 0%로 둡니다. 연속 리셋 실험에서 손상이 누적되지 않게 합니다.
   - 타이어 마모와 연료 소모 배수는 실험 목적에 맞게 정합니다. 리셋할 때 `fuel_mult`로 연료를 채웁니다.
-- **디스크 공간:** MCAP은 상태 토픽만으로 시간당 수백 MB 수준입니다.
+- **디스크 공간:** MCAP은 `zstd_fast` 프리셋(청크 zstd 압축)으로 녹화하며, 상태 토픽만으로 시간당 수백 MB 수준입니다.
   - 카메라·LiDAR는 녹화하지 않습니다. 필요하면 `RECORD_TOPICS`를 바꿉니다.
 
 ## 3. 런 상태 기계
@@ -292,7 +292,7 @@ WAIT_STATE → [RESET] → ARM → PREP → EXCITE → RECOVER → DISARM → �
 | `events.jsonl` | 모든 이벤트입니다. `/ac/experiment/event`와 같은 내용입니다. |
 | `status.json` | 현재 상태입니다. 단계, 일시정지 사유, 리셋 방법 통계, capability 탐지 결과가 들어 있습니다. |
 | `plan.json`, `session.json` | 사용한 계획 사본과 시작 이력 |
-| `bags/bag_NNN/*.mcap` | 상태 토픽과 실험 마커 녹화입니다. 기본 15분마다 분할합니다. |
+| `bags/bag_NNN/*.mcap` | 상태 토픽과 실험 마커 녹화입니다(`-s mcap --storage-preset-profile zstd_fast`). 기본 15분마다 분할합니다. |
 | `logs/*.log`, `supervisor.log`, `ALERT.txt` | 프로세스 로그와 경고 |
 | `REPORT.md` | 아침 보고서입니다. 기동별 ok/aborted, 중단 사유, 리셋 방법, disarm 사유, 일시정지, 재시작, 파일 목록을 담습니다. |
 

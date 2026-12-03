@@ -161,7 +161,8 @@ class StackManager:
             bag_dir.parent.mkdir(parents=True, exist_ok=True)
             spawn(
                 "rosbag2",
-                ["ros2", "bag", "record", "-s", "mcap", "-o", str(bag_dir), *STATE_TOPICS],
+                ["ros2", "bag", "record", "-s", "mcap", "--storage-preset-profile", "zstd_fast", "-o", str(bag_dir),
+                 *STATE_TOPICS],
             )
 
     def stop(self) -> None:

@@ -1,7 +1,7 @@
 """Overnight supervisor for unattended AC-Autonomy-Lab experiments (Windows, run through pixi).
 
-Starts and watches ac_relay, experiment_runner, an MCAP recorder (ros2 bag record -s mcap, split by
-duration), optionally foxglove_bridge and (mock mode) mock_ac. Restarts crashed processes, watches
+Starts and watches ac_relay, experiment_runner, an MCAP recorder (ros2 bag record -s mcap with the
+zstd_fast preset, split by duration), optionally foxglove_bridge and (mock mode) mock_ac. Restarts crashed processes, watches
 Assetto Corsa (acs.exe alive + the bridge's state frame_index advancing, read-only), keeps Windows
 awake, and writes REPORT.md (runs per maneuver, aborts, resets, disarm reasons, restarts, data files).
 
@@ -393,7 +393,7 @@ class Supervisor:
             out = self.bag_root / f"bag_{self.bag_index:03d}"
             if not out.exists():
                 break
-        return ["ros2", "bag", "record", "-s", "mcap", "-o", str(out),
+        return ["ros2", "bag", "record", "-s", "mcap", "--storage-preset-profile", "zstd_fast", "-o", str(out),
                 "--max-bag-duration", str(int(self.args.bag_split_minutes * 60)), *RECORD_TOPICS]
 
     def foxglove_argv(self) -> list[str]:

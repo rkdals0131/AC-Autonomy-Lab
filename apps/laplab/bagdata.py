@@ -1,10 +1,13 @@
-"""Convert a ros2 bag (sqlite3) of the relay's topics into frame-aligned numpy arrays for dynamics identification.
+"""Convert a ros2 bag (MCAP or sqlite3) of the relay's topics into frame-aligned numpy arrays for dynamics identification.
 
   pixi run python apps/laplab/bagdata.py bridge/recordings/bags/<bag> [-o out.npz] [--runs <runs.jsonl> ...]
 
 One row per ground-truth frame (/ac/ground_truth/ego/odom), joined by header stamp with /ac/vehicle/state and
 /ac/wheels/state. The last /ac/drive/command and /ac/drive/state received before the frame are attached (the
 command that was being applied). The bag is opened read-only, so a bag that is still being recorded can be read.
+Storage: MCAP (any chunk compression, e.g. the zstd_fast preset the recorders use) through rosbag2_py, or the older
+sqlite3 .db3 directly; picked from metadata.yaml or, without it (bag still recording / recorder killed), from the
+files present. A bag directory is read file by file in split order (_0, _1, ..., _10), so no metadata.yaml is needed.
 Needs the ROS environment (message deserialization); the output .npz does not.
 --runs (maneuvers.py runs.jsonl files) adds `man_kind`: the maneuver kind of each frame inside a run's sim-time
 window ('' elsewhere); dynfit.py uses it to tell maneuvers from tuning laps.
@@ -14,6 +17,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import math
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -29,30 +33,74 @@ def _stamp(h) -> float:
     return h.stamp.sec + h.stamp.nanosec * 1e-9
 
 
+def _split_index(p: Path) -> tuple[int, str]:
+    m = re.search(r"_(\d+)$", p.stem)
+    return (int(m.group(1)) if m else -1, p.name)
+
+
+def bag_files(path: Path) -> list[Path]:
+    """The storage files of a bag directory in split order, or [path] for a single .mcap/.db3 file."""
+    if not path.is_dir():
+        if not path.exists():
+            raise FileNotFoundError(path)
+        return [path]
+    exts = (".mcap", ".db3")
+    meta = path / "metadata.yaml"
+    if meta.exists():
+        m = re.search(r"storage_identifier:\s*(\w+)", meta.read_text(encoding="utf-8", errors="replace"))
+        if m and m.group(1) in ("mcap", "sqlite3"):
+            exts = (".mcap",) if m.group(1) == "mcap" else (".db3",)
+    for ext in exts:
+        files = sorted(path.glob("*" + ext), key=_split_index)
+        if files:
+            return files
+    raise FileNotFoundError(f"no .mcap or .db3 in {path}")
+
+
+def _read_db3(f: Path, topics: list[str]) -> list[tuple[str, int, bytes]]:
+    """(topic, receive stamp ns, serialized data) of one sqlite3 file, in timestamp order."""
+    con = sqlite3.connect(f"file:{f.as_posix()}?mode=ro", uri=True)
+    try:
+        ids = {i: n for i, n in con.execute("select id, name from topics") if n in topics}
+        return [(ids[tid], ts, data) for tid, ts, data in
+                con.execute("select topic_id, timestamp, data from messages order by timestamp") if tid in ids]
+    finally:
+        con.close()
+
+
+def _read_mcap(f: Path, topics: list[str]) -> list[tuple[str, int, bytes]]:
+    """Same for one MCAP file through rosbag2_py (the storage plugin decompresses the chunks). A file that is still
+    being written has no message index yet and is read in file order, so the rows are sorted by receive stamp here."""
+    import rosbag2_py
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(f), storage_id="mcap"), rosbag2_py.ConverterOptions("", ""))
+    reader.set_filter(rosbag2_py.StorageFilter(topics=topics))
+    rows = []
+    while reader.has_next():
+        n, data, ts = reader.read_next()
+        rows.append((n, ts, data))
+    del reader
+    rows.sort(key=lambda r: r[1])
+    return rows
+
+
 def read_bag(path: Path) -> dict[str, np.ndarray]:
     from rclpy.serialization import deserialize_message
     from ac_msgs.msg import DriveCommand, DriveState, VehicleState, WheelState
     from nav_msgs.msg import Odometry
 
-    dbs = sorted(Path(path).glob("*.db3")) if Path(path).is_dir() else [Path(path)]
-    if not dbs:
-        raise FileNotFoundError(f"no .db3 in {path}")
-    msgs: dict[str, list] = {"odom": [], "vs": [], "wheels": [], "cmd": [], "ds": []}
     names = {"/ac/ground_truth/ego/odom": ("odom", Odometry), "/ac/vehicle/state": ("vs", VehicleState),
              "/ac/wheels/state": ("wheels", WheelState), "/ac/drive/command": ("cmd", DriveCommand),
              "/ac/drive/state": ("ds", DriveState)}
-    for db in dbs:
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
-        topics = {i: n for i, n in con.execute("select id, name from topics")}
-        for tid, ts, data in con.execute("select topic_id, timestamp, data from messages order by timestamp"):
-            n = topics.get(tid)
-            if n in names:
-                key, typ = names[n]
-                try:
-                    msgs[key].append((ts * 1e-9, deserialize_message(data, typ)))
-                except Exception:  # noqa: BLE001 - a row being written while we read
-                    pass
-        con.close()
+    msgs: dict[str, list] = {"odom": [], "vs": [], "wheels": [], "cmd": [], "ds": []}
+    for f in bag_files(Path(path)):
+        rows = _read_mcap(f, list(names)) if f.suffix == ".mcap" else _read_db3(f, list(names))
+        for n, ts, data in rows:
+            key, typ = names[n]
+            try:
+                msgs[key].append((ts * 1e-9, deserialize_message(data, typ)))
+            except Exception:  # noqa: BLE001 - a row being written while we read
+                pass
 
     vs_by = {round(_stamp(m.header), 4): m for _, m in msgs["vs"]}
     wh_by = {round(_stamp(m.header), 4): m for _, m in msgs["wheels"]}
@@ -119,7 +167,7 @@ def label_runs(t: np.ndarray, runs_files: list[str]) -> np.ndarray:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("bag", help="bag directory or .db3 file")
+    ap.add_argument("bag", help="bag directory, .mcap or .db3 file")
     ap.add_argument("-o", "--output", default="", help="output .npz (default: <bag>.npz next to the bag)")
     ap.add_argument("--runs", nargs="*", default=[], help="maneuvers.py runs.jsonl files: adds man_kind")
     a = ap.parse_args(argv)
