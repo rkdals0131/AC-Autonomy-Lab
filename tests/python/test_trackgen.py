@@ -230,6 +230,34 @@ class LayoutGeometry(unittest.TestCase):
                 self.assertTrue(L.inside_pad(x, y, margin=5.0))
                 self.assertAlmostEqual(h, math.pi / 2)
 
+    def test_timing_gate_off_the_driven_area(self):
+        """'all'/'open': AC_TIME_0 on the grass where nothing drives (AC crashed when a car first crossed the
+        old line hours into a session); single-event layouts keep their own start lines."""
+        P, oa, a = L.PAD, L.OPEN_AREA, L.APRON_M
+        driven = []                                    # every course line, spawn and the open area samples
+        for name in ("accel", "skidpad", "endurance"):
+            d = self.ev[name].data
+            driven.append(d["centerline"]["xy"] if "centerline" in d else d["centerline_xy"])
+        gx, gy = np.meshgrid(np.arange(oa["x_min"], oa["x_max"] + 0.1, 2.0), np.arange(oa["y_min"], oa["y_max"] + 0.1, 2.0))
+        driven.append(np.c_[gx.ravel(), gy.ravel()])
+        for layout in ("all", "open"):
+            sp = generate.spawns(layout, self.ev)
+            driven.append(np.array([[x, y] for x, y, _ in sp["pits"] + sp["starts"]]))
+            gl, gr = sp["gate"]
+            seg = gl + np.linspace(0.0, 1.0, 21)[:, None] * (gr - gl)
+            for x, y in seg:
+                self.assertFalse(L.inside_pad(x, y, margin=-8.0), (layout, x, y))     # >= 8 m off the pad
+                self.assertTrue(P["x_min"] - a < x < P["x_max"] + a and P["y_min"] - a < y < P["y_max"] + a)
+                self.assertTrue(P["x_min"] - 20 < x < P["x_max"] + 20 and P["y_min"] - 20 < y < P["y_max"] + 20)  # minimap
+            pts = np.vstack(driven)
+            d = np.min(np.hypot(pts[:, None, 0] - seg[None, :, 0], pts[:, None, 1] - seg[None, :, 1]))
+            self.assertGreater(d, 10.0, layout)
+            self.assertGreater(float(np.linalg.norm(gr - gl)), 3.0)
+            self.assertLess(gl[0], gr[0])               # left end west of the right end for a car heading north
+        for layout in ("accel", "skidpad", "endurance"):
+            gl, gr = generate.spawns(layout, self.ev)["gate"]
+            self.assertTrue(np.allclose(gl, self.ev[layout].gate[0]) and np.allclose(gr, self.ev[layout].gate[1]))
+
 
 class LabJson(unittest.TestCase):
     @classmethod
@@ -317,6 +345,13 @@ class TrackFolder(unittest.TestCase):
             self.assertLess(total, 8e6)
             for p in res["root"].rglob("*.json"):
                 self.assertNotRegex(p.read_text(encoding="utf-8"), r"(?i)fsk|formula student")
+            ac = Path(tmp) / "ac"
+            dst = generate.install(res["root"], ac, replace=False)
+            (dst / "stale.txt").write_text("x", encoding="utf-8")
+            self.assertEqual(generate.install(res["root"], ac, replace=True), dst)
+            self.assertTrue((dst / generate.MANIFEST).is_file())
+            self.assertFalse((dst / "stale.txt").exists())
+            self.assertEqual(sorted(p.name for p in dst.parent.iterdir()), [dst.name])
 
 
 if __name__ == "__main__":

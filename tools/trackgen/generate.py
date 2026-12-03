@@ -118,6 +118,15 @@ def layout_events(layout: str, events: dict[str, L.Event]) -> list[L.Event]:
             "endurance_import": [events.get("endurance_import")]}[layout]
 
 
+# AC_TIME_0 of the multi-event layouts ('all', 'open'): on the grass apron beyond the pad's south-east corner,
+# where no event, open-area maneuver or spawn drives (a car would have to be >= 10 m off the pad on both axes).
+# AC crashed (fail-fast in msvcr120, CSP on the stack) the first time a car crossed the old line (the
+# endurance start line) 7 h 41 min into a session; at 57 min the same crossing was fine. With the gate parked
+# here AC never completes a lap on these layouts; the lab times everything from GT, so nothing is lost.
+# Left end first (to the left of a car heading north). Stays inside the minimap (pad + 20 m margin).
+PARKED_GATE = (np.array([250.0, -170.0]), np.array([256.0, -170.0]))
+
+
 def spawns(layout: str, events: dict[str, L.Event]) -> dict:
     """AC_PIT_n / AC_START_n / AC_HOTLAP_START_0 poses and the AC_TIME_0 gate for a layout."""
     north = L.NORTH
@@ -132,10 +141,9 @@ def spawns(layout: str, events: dict[str, L.Event]) -> dict:
         return {"pits": row, "starts": row, "hotlap": ev.start, "gate": ev.gate}
     if layout == "all":
         ev = events["endurance"]
-        return {"pits": open_row, "starts": [ev.start] + open_row[1:], "hotlap": ev.start, "gate": ev.gate}
+        return {"pits": open_row, "starts": [ev.start] + open_row[1:], "hotlap": ev.start, "gate": PARKED_GATE}
     if layout == "open":
-        return {"pits": open_row, "starts": open_row, "hotlap": open_row[0],
-                "gate": (np.array([30.0, -100.0]), np.array([90.0, -100.0]))}
+        return {"pits": open_row, "starts": open_row, "hotlap": open_row[0], "gate": PARKED_GATE}
     raise ValueError(layout)
 
 
@@ -366,7 +374,21 @@ def install(src: Path, ac_root: Path, replace: bool) -> Path:
             raise SystemExit(f"{dst} already exists; not touching it (use --replace to overwrite a folder this tool made)")
         if not (dst / MANIFEST).exists():
             raise SystemExit(f"{dst} exists but has no {MANIFEST}: it was not made by this tool, refusing to replace it")
-        shutil.rmtree(dst)
+        # Stage the new copy next to it and swap by renames, so a file the game holds open fails the swap
+        # (folder rename refused) instead of leaving a half-deleted install.
+        new, old = dst.with_name(dst.name + ".new"), dst.with_name(dst.name + ".old")
+        for p in (new, old):
+            if p.exists():
+                shutil.rmtree(p)
+        shutil.copytree(src, new)
+        try:
+            dst.rename(old)
+        except OSError as e:
+            shutil.rmtree(new, ignore_errors=True)
+            raise SystemExit(f"{dst} is in use ({e}); close Assetto Corsa and install again") from e
+        new.rename(dst)
+        shutil.rmtree(old, ignore_errors=True)
+        return dst
     shutil.copytree(src, dst)
     return dst
 
