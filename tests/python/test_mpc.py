@@ -302,6 +302,7 @@ class TestDriverTiming(unittest.TestCase):
 
     def test_shadow_takes_executed_command(self):
         env, course, path, drv = self._driver()
+        drv.params["mpc_exec_band"] = 0.0                  # exactly the executed command (13.10: within the band)
         o = env.reset(*course.start_pose(path))
         drv.reset()
         drv.act(o)
@@ -312,6 +313,39 @@ class TestDriverTiming(unittest.TestCase):
         x0, _ = drv.x0_from(o)
         self.assertAlmostEqual(x0[6], drv.st.steer_delta(0.3), places=9)
         self.assertAlmostEqual(x0[7], drv.pedals.force(0.0, 0.4, max(o.vx, 0.0)), places=6)
+
+    def test_exec_band(self):
+        """A4 13.10: with mpc_exec_band the plan's steering state is the own command within the band of the
+        executed one (noise is not integrated); the lag state follows the executed command; 0 = as before."""
+        env, course, path, drv = self._driver()
+        o = env.reset(*course.start_pose(path))
+        drv.params["mpc_steer_tau"] = 0.1
+        drv.lag = drv._lag()
+        drv.reset()
+        st = drv.st
+        own = Command(steer=0.20, throttle=0.0, brake=0.4)
+        for band, exe, want in ((0.0, 0.25, 0.25), (0.05, 0.25, 0.20), (0.05, 0.60, None)):
+            drv.params["mpc_exec_band"] = band
+            drv.last = drv.own = own
+            drv.delta_a = st.steer_delta(0.25)
+            drv.commit_executed(Command(steer=exe, throttle=0.0, brake=0.4))
+            x0, _ = drv.x0_from(o)
+            d_exe = st.steer_delta(exe)
+            if want is None:                 # far from the executed: followed to within the band
+                self.assertAlmostEqual(x0[6], d_exe - 0.05, places=9)
+            else:
+                self.assertAlmostEqual(x0[6], st.steer_delta(want), places=9)
+            # the wheel angle moves toward the executed command (not the own one)
+            d0 = st.steer_delta(0.25)
+            self.assertGreaterEqual(x0[8], d0 - 1e-12)
+            self.assertLessEqual(x0[8], d_exe + 1e-12)
+            if exe > 0.25:
+                self.assertGreater(x0[8], d0)
+        # without an external commit the own command is the executed one
+        drv.params["mpc_exec_band"] = 0.05
+        drv.reset()
+        drv.act(o)
+        self.assertIs(drv.own, drv.last)
 
 
 class TestSolverGuard(unittest.TestCase):
@@ -416,6 +450,38 @@ class TestOcpOval(unittest.TestCase):
         self.assertLess(s["fallback_share"], 0.05)
         self.assertEqual(s["status_bad"], 0)
         self.assertLess(s["solve_ms_p50"], 20.0)
+
+    def test_warm_up_neutral(self):
+        """A4 13.10: the cold-start warm-up (dummy solves, then a solver memory reset) leaves the commands unchanged."""
+        from mpc.driver import MpcDriver
+        from mpc.ocp import MpcSolver
+        cfg = MpcConfig()
+        dyn = dyn_defaults()
+        st = fit_st(dyn, seconds=4.0, validate=False)
+        out = []
+        for n in (0, 5):
+            env = DynEnv(dyn)
+            course = make_course("oval", env.vehicle, driver="trim")
+            p = {**default_params(), "mpc_warmup": float(n)}
+            path = course.path(p)
+            sol = MpcSolver(cfg)
+            try:
+                drv = MpcDriver(path, env.vehicle, p, course=course, st=st, dyn=dyn, cfg=cfg, solver=sol)
+                self.assertEqual(drv.warm_ms is not None, n > 0)
+                self.assertEqual(bool(getattr(sol, "warm", False)), n > 0)
+                self.assertIsNone(drv.warm_up(n))           # once per solver
+                o = env.reset(*course.start_pose(path))
+                drv.reset()
+                cmds = []
+                for _ in range(200):
+                    c = drv.act(o)
+                    cmds.append((c.steer, c.throttle, c.brake))
+                    o = env.step(c)
+                self.assertGreater(sum(1 for f in drv.frames if f["mode"] == "mpc"), 50)
+                out.append(np.array(cmds))
+            finally:
+                sol.close()
+        np.testing.assert_array_equal(out[0], out[1])
 
     def test_hang_rearm_with_real_spare(self):
         """A4: a real missed deadline (mpc_hang_at) on the own solver; the background spare takes over."""

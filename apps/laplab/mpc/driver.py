@@ -44,7 +44,9 @@ mpc_slack_max, mpc_est_act, mpc_dist_k (disturbance observer speed), mpc_grip_ta
 estimate), mpc_slide_deg, mpc_deadline_s (solver watchdog), mpc_fb_slew (steering rate on the fallback to trim, x
 ddelta_max), mpc_speed_grip (1: the single-track tyres carry the model's speed-dependent grip, a separate fit; default
 0, docs/10 section 10), mpc_steer_tau (steering lag state time constant, s; < 0 auto: actuator profile / model
-compliance, 0 off), mpc_rate_frac (speed cap where the path's steering needs more than this share of the rate limit,
+compliance, 0 off), mpc_exec_band (the plan's steering state from the own last command within this band, rad, of
+the executed one; 0 the executed), mpc_warmup (dummy solves on a fresh solver; docs/10 section 13.10), mpc_rate_frac
+(speed cap where the path's steering needs more than this share of the rate limit,
 0 off), mpc_vref_reach (speed target capped at the speed reachable at full throttle + this, m/s; 0 off) (A4,
 docs/10 section 11), and runtime cost weights mpc_w_n / mpc_w_chi / mpc_w_v / mpc_w_r / mpc_w_ddelta /
 mpc_w_dfx / mpc_w_term / mpc_ddelta_max / mpc_dfx_max (same compiled solver).
@@ -102,7 +104,16 @@ DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance"
             # traction control on the executed throttle (0 = off): cut when the largest wheel slip ratio passes
             # mpc_tc_slip (the car drives all four wheels; at low grip a full-throttle launch spins them for
             # seconds and the front loses its lateral force - the unknown-grip study's x0.7 DNFs)
-            "mpc_tc_slip": 0.0, "mpc_tc_gain": 5.0}
+            "mpc_tc_slip": 0.0, "mpc_tc_gain": 5.0,
+            # A4 command noise (docs/10 section 13.10): the OCP's steering state starts from this driver's own
+            # last command, kept within mpc_exec_band (rad of wheel angle) of the command that was really executed
+            # (commit_executed); the wheel-angle lag state follows the executed one. 0 = the executed command
+            # (noise added to the executed command is then integrated by the plan: with the example EPS the loop
+            # lost the car from 0.02 noise)
+            "mpc_exec_band": 0.05,
+            # cold start (13.10): dummy solves when a driver gets a solver that has not solved yet (the first solves
+            # in a fresh process were slow in the game: fallbacks to trim in the first run); 0 = off
+            "mpc_warmup": 5.0}
 _DEFAULT_CFG: MpcConfig | None = None    # process-wide override of MpcConfig() (experiments)
 GRIP_MIN, GRIP_MAX = 0.80, 1.15                # A2 estimate
 MU_MIN, MU_MAX = 0.5, 1.7                      # posterior estimate (mpc_grip_bayes)
@@ -376,9 +387,39 @@ class MpcDriver:
                 self.post = [mu, var, 0.0]   # the unsaturated bound is a fact of one run: not carried
         self.ay_cap1 = np.stack([self.ay_tab[0], [model_st.steady_ay_max(st, float(v), st.apk_f, st.apk_r, 1.0)
                                                   for v in self.ay_tab[0]]])   # lateral limit at grip 1, full slip
+        self.warm_ms = self.warm_up(int(round(float(p["mpc_warmup"]))))
         if self.own_solver and float(p["mpc_rearm_max"]) > 0:
             prefetch_spare(self.sol.cfg)   # a spare for the watchdog (loads in the background)
         self.reset()
+
+    def warm_up(self, n: int) -> float | None:
+        """Cold start: n solves on a stand-in state (straight, 10 m/s, at the start of the path) through the guarded
+        path (it also starts the solver thread), then the solver memory is reset, so the first real solve starts as
+        from a fresh instance. Once per solver instance; returns the wall time (ms), None if nothing was done."""
+        sol = self.sol
+        if n <= 0 or not isinstance(sol, MpcSolver) or sol.dead or getattr(sol, "warm", False):
+            return None
+        w0 = time.perf_counter()
+        N = self.cfg.N
+        x0 = np.zeros(NX)
+        x0[IX["vx"]] = 10.0
+        Xg = np.tile(x0, (N + 1, 1))
+        Xg[:, IX["s"]] = 10.0 * self.t_nodes
+        stage = self.ref.stage(0.0, Xg[:, IX["s"]])
+        try:
+            sol.set_model(self.st, self.limits, self.cfg)
+            for _ in range(n):
+                sol.solve(x0, stage, Xg, np.zeros((N, NU)), iters=1, deadline_s=float(self.params["mpc_deadline_s"]))
+                if sol.dead:
+                    return (time.perf_counter() - w0) * 1e3
+            sol.solver.reset(reset_qp_solver_mem=True)
+        except Exception:  # noqa: BLE001 - a warm-up is optional
+            return None
+        sol.x[:] = 0.0
+        sol.u[:] = 0.0
+        sol.stats = {}
+        sol.warm = True
+        return (time.perf_counter() - w0) * 1e3
 
     def _ay_table(self) -> np.ndarray:
         v = np.arange(2.0, 36.0, 2.0)
@@ -413,7 +454,8 @@ class MpcDriver:
         self.hint = None
         self.tail = 0
         self.healthy = 0
-        self.last = Command(steer=0.0, throttle=0.0, brake=1.0)
+        self.last = Command(steer=0.0, throttle=0.0, brake=1.0)    # executed (own or commit_executed's)
+        self.own = None                   # this driver's own last command (mpc_exec_band)
         self.first = True
         self.dist = np.zeros(3)
         self.delta_a = None               # actual wheel angle estimate (steering lag, A4)
@@ -596,7 +638,7 @@ class MpcDriver:
                 cmd = self._slew(cmd, log)
         if float(self.params["mpc_tc_slip"]) > 0.0 and not self.stop_mode:
             cmd = self._tc(cmd, o, log)
-        self.last = cmd
+        self.last = self.own = cmd
         log["wall_ms"] = (time.perf_counter() - w0) * 1e3
         self.log = log
         self.frames.append(log)
@@ -635,14 +677,20 @@ class MpcDriver:
         pr = self.path.project(X, Y, self.hint)
         self.hint = pr.index
         vy = o.vy - o.yaw_rate * (st.obs_ref - st.lr)
-        delta = st.steer_delta(self.last.steer)
+        d_exec = st.steer_delta(self.last.steer)
+        delta = d_exec
+        band = float(self.params["mpc_exec_band"])
+        if band > 0.0 and self.own is not None:
+            # the plan continues this driver's own command (an executed command that differs by noise is not
+            # integrated); a larger difference (another driver drove, a hand-back) is followed to within the band
+            delta = d_exec + min(max(st.steer_delta(self.own.steer) - d_exec, -band), band)
         fx = self.pedals.force(self.last.throttle, self.last.brake, max(o.vx, 0.0))
         # actual wheel angle: the executed commands through the lag (first order, k_lag), the command itself
         # without a lag
         if self.lag[0] <= 0.0 or self.delta_a is None:
             self.delta_a = delta
         else:
-            self.delta_a += (1.0 - math.exp(-self.dt_step * self.lag[1])) * (delta - self.delta_a)
+            self.delta_a += (1.0 - math.exp(-self.dt_step * self.lag[1])) * (d_exec - self.delta_a)
         x0 = np.array([0.0, pr.d, wrap_pi(o.yaw - pr.heading), o.vx, vy, o.yaw_rate, delta, fx, self.delta_a])
         return x0, pr.s
 
