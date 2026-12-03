@@ -1,0 +1,86 @@
+{
+ "format": "laplab-vehicle-spec/1",
+ "name": "fs_spec_example",
+ "notes": "ILLUSTRATION ONLY: invented round numbers for a generic 4WD hub-motor electric formula-student car. Not measured on any car, not derived from any game file. Shows every block of the schema (minimal tyre set on the rear, an MF block on the front).",
+ "source": "invented",
+ "chassis": {
+  "mass_kg": {"value": 270.0, "unc": {"abs": 5.0}, "source": "scales (car + 75 kg driver)"},
+  "front_weight_fraction": {"value": 0.46, "unc": {"abs": 0.01}, "source": "scales"},
+  "cg_height_m": {"value": 0.28, "unc": {"abs": 0.03}, "source": "cad"},
+  "iz_kgm2": {"value": 120.0, "unc": {"rel": 0.15}, "source": "cad"},
+  "ix_kgm2": {"value": 25.0, "source": "cad"},
+  "wheelbase_m": 1.53,
+  "track_front_m": 1.20,
+  "track_rear_m": 1.18
+ },
+ "dimensions": {"width_m": 1.40, "front_overhang_m": 0.60, "rear_overhang_m": 0.40, "height_m": 1.20},
+ "suspension": {"roll_stiffness_front_share": {"value": 0.55, "unc": {"abs": 0.05}, "source": "cad (springs + ARB)"},
+                "load_tau_s": 0.03},
+ "tyres": {
+  "front": {
+   "name": "invented 16 inch slick, MF reduced",
+   "mf": {"FNOMIN": 800.0, "PCY1": 1.40, "PDY1": 2.40, "PDY2": -0.40, "PEY1": -0.30, "PKY1": -40.0, "PKY2": 1.8,
+          "PCX1": 1.55, "PDX1": 2.50, "PDX2": -0.35, "PEX1": 0.0, "PKX1": 45.0, "LMUY": 1.0, "LMUX": 1.0,
+          "unc_rel": 0.12},
+   "surface_mu_scale": {"value": 0.65, "unc": {"abs": 0.08}, "source": "estimate (TTC belt -> asphalt)"},
+   "relax_length_m": {"value": 0.20, "unc": {"abs": 0.08}},
+   "radius_m": 0.200,
+   "wheel_inertia_kgm2": 0.20
+  },
+  "rear": {
+   "name": "invented 16 inch slick, minimal set",
+   "mu_y_peak": {"value": 1.55, "unc": {"rel": 0.12}, "source": "datasheet x road factor"},
+   "mu_x_peak": {"value": 1.60, "unc": {"rel": 0.12}},
+   "fz_ref_n": 800.0,
+   "load_sens_exp_y": 0.82,
+   "load_sens_exp_x": 0.84,
+   "cornering_stiffness_n_per_rad": {"value": 30000.0, "unc": {"rel": 0.15}},
+   "kappa_peak": 0.11,
+   "relax_length_m": 0.20,
+   "radius_m": 0.200,
+   "wheel_inertia_kgm2": 0.20
+  }
+ },
+ "aero": {"cla_m2": {"value": 3.5, "unc": {"rel": 0.2}, "source": "cfd"}, "cda_m2": {"value": 1.4, "unc": {"rel": 0.2}},
+          "balance_front": {"value": 0.45, "unc": {"abs": 0.06}}, "air_density_kg_m3": 1.2,
+          "rolling_resistance_coeff": 0.015},
+ "powertrain": {
+  "front": {"motors": 2, "motor_on": "wheel", "gear_ratio": 13.0, "efficiency": 0.95,
+            "torque_curve_rpm": [0, 8000, 12000, 16000, 20000], "torque_curve_nm": [25.0, 25.0, 20.0, 14.0, 10.0],
+            "rotor_inertia_kgm2": 0.0003, "coast_regen_nm": 2.0},
+  "rear": {"motors": 2, "motor_on": "wheel", "gear_ratio": 13.0, "efficiency": 0.95,
+           "torque_curve_rpm": [0, 8000, 12000, 16000, 20000], "torque_curve_nm": [25.0, 25.0, 20.0, 14.0, 10.0],
+           "rotor_inertia_kgm2": 0.0003, "coast_regen_nm": 2.0},
+  "power_limit_kw": 80.0,
+  "power_efficiency": 0.90,
+  "rear_coupling": "independent",
+  "pedal_map": "torque_linear"
+ },
+ "brakes": {"front_nm": {"value": 600.0, "unc": {"rel": 0.1}}, "rear_nm": {"value": 400.0, "unc": {"rel": 0.1}}},
+ "steering": {"max_wheel_angle_deg": 25.0, "ratio": 5.0, "ackermann_pct": {"value": 30.0, "unc": {"abs": 20.0}},
+              "compliance_tau_s": 0.01},
+ "actuator": {
+  "notes": "invented EPS / steering-motor limits in road-wheel units; converted to the normalized profile",
+  "steer": {"delay_s": 0.02, "model": "second_order", "wn_rad_s": 25.0, "zeta": 0.8, "rate_max_deg_s": 50.0,
+            "rate_derate": {"k_v": 0.01, "k_ay": 0.02, "min_frac": 0.35, "v_knots": [0.0, 2.0, 5.0], "v_scale": [0.6, 0.9, 1.0]},
+            "backlash_deg": 0.1, "deadzone_deg": 0.05},
+  "throttle": {"delay_s": 0.01, "tau_s": 0.03, "rate_up": 8.0, "rate_down": 12.0},
+  "brake": {"delay_s": 0.03, "tau_s": 0.08, "rate_up": 4.0, "rate_down": 6.0},
+  "dr": {"steer.delay_s": {"add": [0.0, 0.034]}, "steer.rate_max_deg_s": {"range": [35.0, 65.0]},
+         "steer.zeta": {"range": [0.6, 1.0]}, "throttle.tau_s": {"scale": [0.5, 2.0], "log": true}}
+ },
+ "sensors": {
+  "mount_unc_m": 0.01,
+  "mount_unc_deg": 0.3,
+  "imu": {"frame_id": "imu_link", "mount_pos_base_m": [0.70, 0.0, 0.25], "mount_rpy_deg": [0.0, 0.0, 0.0],
+          "accel_noise_std_mps2": 0.02, "gyro_noise_std_radps": 0.002},
+  "gnss": {"frame_id": "gnss_link", "mount_pos_base_m": [0.40, 0.0, 1.05], "rate_hz": 20.0, "rtk_sigma_xy_m": 0.015},
+  "cameras": [{"name": "C_FRONT", "frame_id": "camera_front_optical_frame", "enabled": true, "width": 1280, "height": 720,
+               "fov_deg": 70.0, "near_m": 0.2, "far_m": 80.0, "target_hz": 30.0,
+               "mount_pos_base_m": [0.45, 0.0, 1.05], "mount_rpy_deg": [0.0, 6.0, 0.0]}],
+  "lidars": [{"name": "L_NOSE", "frame_id": "lidar_nose_link", "enabled": true, "rings": 32, "min_elev_deg": -16.0,
+              "max_elev_deg": 15.0, "horiz_fov_deg": 120.0, "horiz_samples": 512, "min_range_m": 0.3, "max_range_m": 60.0,
+              "mount_pos_base_m": [2.00, 0.0, 0.15], "mount_rpy_deg": [0.0, 0.0, 0.0]}]
+ },
+ "simulator": {"frame_dt_s": 0.016666666666666666, "transport_delay_frames": 1}
+}
