@@ -403,6 +403,14 @@ def act_pick(seed: int, frac: float) -> bool:
     return frac >= 1.0 or (frac > 0.0 and float(np.random.default_rng([int(seed), 0xAC7]).random()) < frac)
 
 
+def dart_for(job: dict, actuated: bool) -> tuple:
+    """The DART noise of an episode: none in actuator-DR episodes unless job['dart_act'] (the MPC teacher with the
+    example EPS loses the car from 0.02 steering noise: 4 of 4 episodes off course, 0 of 4 without the actuator or
+    without the noise; the loop is marginally stable)."""
+    d = tuple(float(x) for x in job.get("dart", (0.0, 0.0)))
+    return d if (not actuated or job.get("dart_act")) else (0.0, 0.0)
+
+
 def run_job(job: dict) -> dict:
     """One episode (top level for worker processes). job: spec (EpisodeSpec dict), teacher (spec), student (spec
     or None), est, root, prefix, beta, hold, sync, teacher_obs, twin, dart."""
@@ -479,7 +487,7 @@ def run_job(job: dict) -> dict:
                 "smooth": smoothness(tap.trace), "wall_s": round(time.time() - w0, 2)}
     drv = ImitationDriver(teacher, student, tap, beta=job.get("beta", 1.0), hold=job.get("hold", 30), rng=r_mix,
                           sync=job.get("sync", "own"), teacher_obs=job.get("teacher_obs", "true"), twin=twin,
-                          dart=tuple(job.get("dart", (0.0, 0.0))))
+                          dart=dart_for(job, act_draw is not None))
     est = job.get("est", "st")
     if not job.get("root"):
         # reference run of the teacher (validation): nothing recorded
