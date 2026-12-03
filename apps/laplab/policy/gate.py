@@ -19,7 +19,8 @@ After the scored part (stop_mode) the reference drives. The executed command goe
 
 Bench / drive.py candidate (module:attr; the reference is the trim driver with the candidate's params, or
 LAPLAB_GATE_REF='mpc' for the MPC with them (then params= is an MPC params file, e.g. A4's skid_mpc_grip_hi_store);
-the model from model=; the prediction model from LAPLAB_GATE_MODEL or the v3c DynEnv model; the policy is checked
+the model from model=; the prediction model from LAPLAB_GATE_MODEL or the v3c DynEnv model; GateConfig overrides
+from LAPLAB_GATE_CFG (JSON, e.g. '{"margin_dev_m": 0, "blend": 0}' = the G2 gate); the policy is checked
 against LAPLAB_POLICY_CONTRACT / _STEER_RATE / _PROFILE as policy.driver.make does). set_actuator (actuator.
 notify_actuator, a virtual actuator) is passed on to the reference.
     --cand "name=gated,driver=policy.gate:make,est=st,model=<x.onnx>,params=<teacher params.json>,transitions=clothoid"
@@ -38,6 +39,7 @@ from policy.driver import PolicyDriver
 
 ENV_REF = "LAPLAB_GATE_REF"
 ENV_MODEL = "LAPLAB_GATE_MODEL"
+ENV_CFG = "LAPLAB_GATE_CFG"            # JSON object of GateConfig fields to override, e.g. {"blend": 0}
 DEFAULT_MODEL = "bridge/recordings/models/ucm_2016_dyn_v3c.json"
 
 
@@ -230,4 +232,19 @@ def make(path, vehicle, params, course=None, model=None):
     ref_name = os.environ.get(ENV_REF, "trim")
     ref_name = "mpc.driver:make" if ref_name == "mpc" else ref_name
     ref = bench.make_factory(ref_name)(path, vehicle, params, course=course)
-    return GatedDriver(pol, ref, model_json(os.environ.get(ENV_MODEL, DEFAULT_MODEL)))
+    return GatedDriver(pol, ref, model_json(os.environ.get(ENV_MODEL, DEFAULT_MODEL)), gate_config())
+
+
+def gate_config(text: str | None = None) -> GateConfig:
+    """GateConfig with the overrides of $LAPLAB_GATE_CFG (or text): a JSON object of field values."""
+    import json
+    from dataclasses import fields, replace
+    text = os.environ.get(ENV_CFG, "") if text is None else text
+    if not text.strip():
+        return GateConfig()
+    d = json.loads(text)
+    known = {f.name: f.type for f in fields(GateConfig)}
+    bad = sorted(set(d) - set(known))
+    if bad:
+        raise ValueError(f"{ENV_CFG}: unknown gate fields {bad} (have {sorted(known)})")
+    return replace(GateConfig(), **{k: (int(v) if known[k] in (int, "int") else float(v)) for k, v in d.items()})
