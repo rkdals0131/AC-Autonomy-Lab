@@ -61,6 +61,22 @@ def gen_layout(kind: str, seed: int, jitter: float, out_dir: Path = RAND_DIR) ->
     return tid
 
 
+# P1's calibrated detector table (docs/17; data/, gitignored), x2 as P1 recommends for robustness runs: the bench
+# 'perc mid / high' presets are 5-8x more pessimistic than a LiDAR pipeline on the skidpad course fit.
+PERC_TABLE = REPO / "data" / "recordings" / "perception" / "eval" / "table_hoop_real" / "perc_table.json"
+
+
+def conditions() -> dict:
+    """bench.CONDITIONS plus 'real <loc> table2': localization noise <loc>, the table detector x2, online refits,
+    no wheel signals (as bench 'real <l>' otherwise)."""
+    import bench
+    out = dict(bench.CONDITIONS)
+    for loc in ("mid", "high"):
+        out[f"real {loc} table2"] = {"group": "real_table", "loc": loc, "perc": f"table:{PERC_TABLE.as_posix()}*2",
+                                     "privileged": False, "slip_est": True, "protocol": "online"}
+    return out
+
+
 def _patch() -> None:
     """In this process: 'rand_*' track ids load from RAND_DIR (the default tracks/ for everything else)."""
     from skidpad import SkidpadGeometry
@@ -124,7 +140,8 @@ def cmd_run(a) -> int:
             if a.only and not any(tid.startswith(x) for x in a.only.split(",")):
                 continue
             events.append(bench.parse_event(f"{kinds[k]}:{tid}" + (":ksae" if k == "skid" else "")))
-    conds = {n.strip(): bench.CONDITIONS[n.strip()] for n in a.conds.split(",") if n.strip()}
+    known = conditions()
+    conds = {n.strip(): known[n.strip()] for n in a.conds.split(",") if n.strip()}
     envs = [bench.parse_env(f"dyn:{a.model}")]
     jobs = bench.make_jobs(cands, events, envs, conds, a.seeds, a.seed0)
     print(f"{len(jobs)} runs on {len(events)} layouts, {a.workers} workers", flush=True)

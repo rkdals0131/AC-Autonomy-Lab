@@ -466,3 +466,7 @@ class TestRandEval(unittest.TestCase):
         rows = [{"candidate": "a", "layout": "x", "condition": "nominal", "status": "ok", "time": 30.0, "cones": 0},
                 {"candidate": "a", "layout": "x", "condition": "grip", "status": "dnf", "reason": "off", "cones": 2}]
         self.assertIn("1 (50 %)", RE.report(rows))
+        c = RE.conditions()                    # bench conditions + P1's table detector (x2) with localization noise
+        self.assertIn("nominal", c)
+        self.assertTrue(c["real mid table2"]["perc"].startswith("table:") and c["real mid table2"]["perc"].endswith("*2"))
+        self.assertEqual(c["real high table2"]["loc"], "high")
