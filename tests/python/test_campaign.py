@@ -271,6 +271,7 @@ class CampaignTests(unittest.TestCase):
                 os.utime(f, (t0 + 1800 * (i + 1), t0 + 1800 * (i + 1)))
             pieces = cp.bag_pieces(bags)
             self.assertEqual([p["start"] for p in pieces], [t0, t0 + 1800, t0 + 3600])
+            self.assertEqual([p["last"] for p in pieces], [False, False, True])
             root = Path(td) / "s"
             root.mkdir()
             runs = [{"run": "a", "wall_t0": t0 + 2000, "wall_t1": t0 + 2100},

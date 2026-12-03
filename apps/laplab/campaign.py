@@ -718,6 +718,9 @@ def _parse_stamp(name: str) -> float | None:
         return None
 
 
+PIECE_S = 2400.0                 # bag recorder piece length (30 min) + margin
+
+
 def bag_pieces(bags_root: Path) -> list[dict]:
     """Every .mcap piece under bags_root/<bag>/ with its wall-clock span: end = file mtime, start = the previous
     piece's mtime (or the bag directory's timestamp for piece _0)."""
@@ -735,7 +738,8 @@ def bag_pieces(bags_root: Path) -> list[dict]:
         for f in files:
             stt = f.stat()
             start = prev if prev is not None else stt.st_ctime
-            out.append({"path": str(f), "bag": bag.name, "start": start, "end": stt.st_mtime, "size": stt.st_size})
+            out.append({"path": str(f), "bag": bag.name, "start": start, "end": stt.st_mtime, "size": stt.st_size,
+                        "last": f == files[-1]})
             prev = stt.st_mtime
     return out
 
@@ -770,9 +774,12 @@ def post_convert(root: Path, bags_root: Path = BAGS_ROOT, log=print, slack_s: fl
         key = f"{p['bag']}/{Path(p['path']).name}"
         out = root / "npz" / f"{p['bag']}__{Path(p['path']).stem}.npz"
         old = res["pieces"].get(key)
-        if old and old.get("size") == p["size"] and old.get("mtime") == p["end"] and out.exists() and old.get("ok"):
+        if (old and old.get("size") == p["size"] and old.get("mtime") == p["end"] and out.exists() and old.get("ok")
+                and not (old.get("partial") and not p.get("last"))):
             continue
-        partial = time.time() - p["end"] < 90.0
+        # still being written: the newest piece of its bag, modified within a piece length (on Windows the mtime of
+        # an open file can lag far behind its writes); a newer piece in the bag means the recorder has closed it
+        partial = bool(p.get("last")) and time.time() - p["end"] < PIECE_S
         log(f"post: {key} -> {out.name}{' (still being written)' if partial else ''}")
         cmd = [sys.executable, str(HERE / "bagdata.py"), p["path"], "-o", str(out), "--runs", str(root / "runs.jsonl")]
         try:
