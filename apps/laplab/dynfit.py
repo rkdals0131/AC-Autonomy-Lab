@@ -23,6 +23,10 @@ lateral speed grip term mu_y (1 + k vx^2) fitted with the tyres from the per-whe
 front's k: the rear never reaches its peak at speed). --limit-session then calibrates k (both axles) on the
 circle-ramp limit table of an identification session (bridge/recordings/sysid/<session>), the same maneuvers
 gapeval uses.
+
+--sensors realcar (with --sensor-ref <privileged model>): fit only from signals a real car has (realcar.py emulates
+IMU, GNSS/INS, wheel speeds, steering encoder, inverter torque and brake from the log, with noise, and hides wheel
+loads, slip angles, slip ratios and tyre forces); validation still runs on the game's own channels.
 """
 from __future__ import annotations
 
@@ -675,8 +679,9 @@ def simulate(params: dict, datas, starts, horizon_f: int):
     if model.steer_tau > 0.0:      # format /2 lag states start at the logged wheel angles / slip angles
         wa = np.array([np.nan_to_num(datas[di]["w_steering_angle_rad"][i]) for di, i in starts])
         s.delta_c = np.c_[wa[:, :2], np.zeros((B, 2))]
-    if model.relax_on:
-        s.alpha_rel = np.array([np.nan_to_num(datas[di]["alpha"][i]) for di, i in starts])
+    if model.relax_on:     # realcar data has no slip angles: NaN starts the lag at the model's own slip angle
+        s.alpha_rel = np.array([datas[di]["alpha"][i] if datas[di].get("sensors") == "realcar"
+                                else np.nan_to_num(datas[di]["alpha"][i]) for di, i in starts])
     keys = ("x", "y", "yaw", "vx", "vy", "r")
     pred = {k: np.zeros((B, horizon_f + 1)) for k in keys}
     true = {k: np.zeros((B, horizon_f + 1)) for k in keys}
@@ -761,13 +766,14 @@ def transient_starts(datas, part: str, horizon_f: int, every_f: int = 6, max_n: 
 
 
 def fit_rollout_structured(params: dict, datas, horizon_s: float = 1.0, n_starts: int = 400,
-                           relax_grid=(0.0, 0.1, 0.2, 0.3, 0.45, 0.6), min_transient: int = 50) -> tuple[dict, dict]:
+                           relax_grid=(0.0, 0.1, 0.2, 0.3, 0.45, 0.6), min_transient: int = 50,
+                           fit_lf: bool = True) -> tuple[dict, dict]:
     """Format /2: the delays stay at the transport delay (1 frame).
     Relaxation length (both axles): when the data has at least `min_transient` start points in steering-transient
     maneuvers (step / ramp / chirp / PRBS / sine-dwell / lane change), it is chosen on those alone (0.5 s rollouts:
     the relaxation length shows in the transient response; long rollouts from fast steady corners otherwise
     dominate the loss), then lf and Iz by the general 1 s rollout loss. Without such data: grid, then lf, Iz and
-    the relaxation length together (Nelder-Mead)."""
+    the relaxation length together (Nelder-Mead). fit_lf=False keeps lf (measured on scales)."""
     from scipy.optimize import minimize
     H = int(round(horizon_s / FRAME))
     starts = rollout_starts(datas, "train", H, every_f=15, max_n=n_starts, seed=1, min_speed=3.0)
@@ -804,6 +810,8 @@ def fit_rollout_structured(params: dict, datas, horizon_s: float = 1.0, n_starts
         x0 = np.array([params["chassis"]["lf"], params["chassis"]["iz"], sg0])
         scale = np.array([0.05, 40.0, 0.1])
         lo, hi = np.array([0.55, 40.0, 0.0]), np.array([1.0, 500.0, 1.0])
+    if not fit_lf:
+        names, x0, scale, lo, hi = names[1:], x0[1:], scale[1:], lo[1:], hi[1:]
     nd = len(names)
 
     def f(z):
@@ -837,9 +845,22 @@ def limit_table_game(session: str) -> dict:
     sdir = Path(session) if Path(session).is_dir() else ge.SYSID / session
     runs = [json.loads(l) for l in (sdir / "runs.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     meta = json.loads((sdir / "meta.json").read_text(encoding="utf-8"))
-    radii = sorted({float(r["params"]["r"]) for r in runs if r.get("kind") == "circle" and r.get("status") == "ok"
-                    and r.get("ay_max")})
-    return {"game": ge.game_limit_table(runs, radii or ge.DEFAULT_RADII), "area": meta.get("area")}
+    ok = [r for r in runs if r.get("kind") == "circle" and r.get("status") == "ok" and r.get("ay_max")]
+    radii = sorted({float(r["params"]["r"]) for r in ok})
+    # a large circle whose ramp ended at the car's top speed measured the top speed, not the grip: leave it out
+    # (campaign sessions store the probed top speed in probe.json)
+    dropped = []
+    probe = sdir / "probe.json"
+    if probe.exists():
+        v_top = float(json.loads(probe.read_text(encoding="utf-8")).get("v_top") or 0.0)
+        if v_top > 0:
+            for R in list(radii):
+                vm = np.median([r["v_max"] for r in ok if float(r["params"]["r"]) == R and r.get("v_max")] or [0.0])
+                if vm >= 0.93 * v_top:
+                    radii.remove(R)
+                    dropped.append(R)
+    return {"game": ge.game_limit_table(runs, radii or ge.DEFAULT_RADII), "area": meta.get("area"),
+            "speed_limited_radii": dropped}
 
 
 def _limit_job(job):
@@ -868,10 +889,12 @@ def model_limit_table(params: dict, lt: dict, workers: int = 4) -> dict[float, f
     return out
 
 
-def calibrate_speed_grip(params: dict, session: str, workers: int = 4, log=print) -> tuple[dict, dict]:
+def calibrate_speed_grip(params: dict, session: str, workers: int = 4, log=print,
+                         peak_range: float = 0.05) -> tuple[dict, dict]:
     """Calibrates the lateral limit on the game's limit table: a common scale c of the peak (mu_y and alpha_pk
     together, both axles: same cornering stiffness) and the speed coefficient k (both axles), by least squares on
-    the limit lateral acceleration at every radius (two unknowns, four radii). Small changes only (c within +-5 %)."""
+    the limit lateral acceleration at every radius (two unknowns, four or more radii). Small changes only (c within
+    +-peak_range: 5 % by default; the realcar fit, whose peak comes from reconstructed axle forces, allows more)."""
     lt = limit_table_game(session)
     radii = sorted(lt["game"])
     g = np.array([lt["game"][R]["ay_med"] for R in radii])
@@ -910,7 +933,8 @@ def calibrate_speed_grip(params: dict, session: str, workers: int = 4, log=print
             dz[j] = steps[j]
             J[:, j] = (res(z + dz) - e) / steps[j]
         dzn = np.linalg.solve(J.T @ J + 0.05 * np.eye(2), -J.T @ e)
-        z_new = np.clip(z + dzn, [-1.0, -3.0], [1.0, 4.0])
+        zc = peak_range / 0.05
+        z_new = np.clip(z + dzn, [-zc, -3.0], [zc, 4.0])
         e_new = res(z_new)
         if np.sum(e_new ** 2) >= np.sum(e ** 2):
             break
@@ -918,7 +942,8 @@ def calibrate_speed_grip(params: dict, session: str, workers: int = 4, log=print
     best = min(hist, key=lambda h: float(np.sum(np.square(h["err"]))))
     z = np.array(best["z"])
     p = p_of(z)
-    return p, {"session": session, "radii": radii, "game_ay": g.round(3).tolist(), "steps": hist,
+    return p, {"session": session, "radii": radii, "speed_limited_radii": lt.get("speed_limited_radii", []),
+               "game_ay": g.round(3).tolist(), "steps": hist,
                "mu_scale": round(1.0 + 0.05 * float(z[0]), 4), "speed_coef_change": round(1e-4 * float(z[1]), 8),
                "final_err": best["err"]}
 
@@ -1357,6 +1382,14 @@ def main(argv=None) -> int:
     ap.add_argument("--prior-car", default="",
                     help="optional car data folder (plain INI/LUT, acdata.py): initial values for the tyre fit, Iz and "
                          "the relaxation length; the fit stays data-driven")
+    ap.add_argument("--sensors", choices=["game", "realcar"], default="game",
+                    help="realcar: fit only from signals a real car has (realcar.py: emulated IMU / INS / wheel speeds "
+                         "/ steering encoder / inverter torque / brake, with noise); validation still uses the game data")
+    ap.add_argument("--sensor-ref", default="",
+                    help="realcar: privileged model of the same car that plays the inverter and the design data")
+    ap.add_argument("--sensor-noise", type=float, default=1.0, help="realcar: scale of the sensor noise model")
+    ap.add_argument("--sensor-seed", type=int, default=0)
+    ap.add_argument("--realcar-iters", type=int, default=2, help="realcar: tyre / rollout iterations")
     ap.add_argument("--rear-shape", choices=["shared", "free"], default="shared",
                     help="rear tyre lateral curve shape (peak slip, C, E): shared with the front, or fitted freely")
     args = ap.parse_args(argv)
@@ -1371,9 +1404,30 @@ def main(argv=None) -> int:
         log(f"data {row['file']} {row['part']}: {row['frames']} frames, {row['episodes_skidpad']} skidpad + "
             f"{row['episodes_launch']} launch + {row.get('episodes_maneuver', 0)} maneuver episodes")
 
+    truth = datas
     if args.validate_only:
         params = json.loads(Path(args.validate_only).read_text(encoding="utf-8"))
         out_path = Path(args.output) if args.output != ap.get_default("output") else Path(args.validate_only)
+    elif args.sensors == "realcar":
+        import realcar
+        if not args.sensor_ref:
+            ap.error("--sensors realcar needs --sensor-ref <privileged model JSON>")
+        ref = realcar.ref_params(args.sensor_ref)
+        datas = realcar.emulate_all(truth, ref, args.sensor_noise, args.sensor_seed)
+        params, info = realcar.fit(datas, truth, ref, args, log)
+        if args.limit_session:
+            params, cinfo = calibrate_speed_grip(params, args.limit_session, workers=args.workers or 4, log=log,
+                                                 peak_range=0.15)
+            info["limit_calibration"] = cinfo
+            log(f"limit calibration {cinfo['mu_scale']} {cinfo['final_err']}")
+        params["meta"] = {"model": Path(args.output).stem, "car_id": args.car_id,
+                          "fit_date": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                          "data": [Path(p).name for p in paths], "holdout":
+                              {"files": [Path(h).name for h in args.holdout], "tail_fraction": args.holdout_tail},
+                          "data_summary": data_summary, "fit_info": info, "sensors": "realcar",
+                          "sensor_ref": Path(args.sensor_ref).name,
+                          "notes": "fitted by apps/laplab/dynfit.py --sensors realcar; game-derived, do not publish"}
+        out_path = Path(args.output)
     else:
         params = default_params()
         info = {}
@@ -1456,7 +1510,8 @@ def main(argv=None) -> int:
                           "notes": "fitted by apps/laplab/dynfit.py; game-derived, do not publish"}
         out_path = Path(args.output)
 
-    # ---- validation
+    # ---- validation (always on the game's own data, also for a realcar fit)
+    datas = truth
     val = {}
     val["tyre_r2"] = validate_tyres(params, datas, "test")
     val["load_r2"] = validate_loads(params, datas, "test")
