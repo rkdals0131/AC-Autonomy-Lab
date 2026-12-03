@@ -415,6 +415,7 @@ pure pursuit는 앞의 한 점을 보고 반응만 하므로, 한계 선회에�
   - 공터 끝에 닿기 전에 멈추고(`truncated`), 차체 슬립 35°를 넘으면 중단합니다.
   - `bridge/recordings/sysid/<세션>/runs.jsonl`에 런마다 종류·파라미터·시뮬 시각 구간·DriveControl epoch·요약을 남깁니다.
   - `bagdata.py --runs <runs.jsonl>`이 프레임마다 기동 종류를 붙이고, dynfit은 이를 에피소드 종류 `maneuver`로 다룹니다(`launch` 기동은 `launch`).
+  - 공터에서 할 수 있는 식별 기동 전체를 무인으로 한 번에 도는 캠페인(probe로 차에 맞춤, 체크포인트·재개, bag 후처리)은 `campaign.py`입니다(docs/13).
 
 - **Sim gap 평가 (`gapeval.py`):** 모델을 바꿀 때마다 같은 잣대로 DynEnv와 게임의 차이를 잽니다. 기록된 튜너 시도(Skidpad·발진·가속·Endurance 세션)를 같은 코스·주행기·파라미터로 DynEnv에서 다시 달리고, 식별 기동의 원선회도 DynEnv에서 다시 돕니다.
   ```powershell
