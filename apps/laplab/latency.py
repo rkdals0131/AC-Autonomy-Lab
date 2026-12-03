@@ -190,6 +190,7 @@ class Recorder:
     frames: dict = field(default_factory=dict)        # frame index -> parsed state + t_read_ns
     psim_to_frame: dict = field(default_factory=dict)
     vs_rx: dict = field(default_factory=dict)         # frame index -> VehicleState receive ns
+    vs_n: dict = field(default_factory=dict)          # frame index -> VehicleState messages received (> 1: duplicate)
     odom_rx: dict = field(default_factory=dict)       # stamp (us) -> odom receive ns
     marks: list = field(default_factory=list)
     last_frame: int = -1
@@ -200,10 +201,14 @@ class Recorder:
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         rel = QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE)
         n = self.env.node
-        n.create_subscription(VehicleState, "/ac/vehicle/state",
-                              lambda m: self.vs_rx.setdefault(int(m.frame_index), time.perf_counter_ns()), rel)
+        n.create_subscription(VehicleState, "/ac/vehicle/state", self._on_vs, rel)
         n.create_subscription(Odometry, "/ac/ground_truth/ego/odom",
                               lambda m: self.odom_rx.setdefault(_us(m.header), time.perf_counter_ns()), rel)
+
+    def _on_vs(self, m) -> None:
+        f = int(m.frame_index)
+        self.vs_rx.setdefault(f, time.perf_counter_ns())
+        self.vs_n[f] = self.vs_n.get(f, 0) + 1
 
     def poll(self) -> None:
         b = self.shm.read()
@@ -407,14 +412,20 @@ def analyse(rec: Recorder) -> tuple[list[dict], dict]:
     contiguous = np.diff(fidx) == 1
     cls = np.array([hz_class(v * 1e3) for v in dsim])
     vs_rx = np.array([rec.vs_rx.get(f, 0) for f in fr], dtype=np.int64)
+    vs_n = np.array([rec.vs_n.get(f, -1) for f in fr], dtype=np.int64)    # -1: not counted (older recordings)
     summary = {"frames": len(fr), "missed_by_reader": int(fidx[-1] - fidx[0] + 1 - len(fr)),
                "qpc_offset_s": offset * 1e-9, "frame_rates": {}, "steps": {}}
     for hz in sorted(set(cls[contiguous].tolist())):
         sel = contiguous & (cls == hz)
         rx = (vs_rx[1:] - t_write[1:])[sel & (vs_rx[1:] > 0)] * 1e-6
-        summary["frame_rates"][str(hz)] = {"frames": int(sel.sum()), "frame_wall_ms": percentiles(dw[sel]),
-                                           "frame_wall_ms_p10": round(float(np.percentile(dw[sel], 10)), 2),
-                                           "frame_sim_ms": percentiles(dsim[sel]), "write_to_ros_rx_ms": percentiles(rx)}
+        r = {"frames": int(sel.sum()), "frame_wall_ms": percentiles(dw[sel]),
+             "frame_wall_ms_p10": round(float(np.percentile(dw[sel], 10)), 2),
+             "frame_sim_ms": percentiles(dsim[sel]), "write_to_ros_rx_ms": percentiles(rx),
+             # frames the game wrote (and the MMF reader saw) that never arrived as /ac/vehicle/state
+             "ros_missed": int(np.sum(sel & (vs_rx[1:] == 0)))}
+        if (vs_n >= 0).any():
+            r["ros_duplicated"] = int(np.sum(sel & (vs_n[1:] > 1)))
+        summary["frame_rates"][str(hz)] = r
     for kind in sorted({f"{s['kind']}@{s['hz']}Hz" for s in steps}):
         ss = [s for s in steps if f"{s['kind']}@{s['hz']}Hz" == kind]
         d = {"n": len(ss), "pickup_frames": percentiles([s["pickup_frames"] for s in ss]),
@@ -459,7 +470,8 @@ def print_summary(s: dict) -> None:
         fw = r["frame_wall_ms"]
         print(f"  {hz} Hz: {r['frames']} frames; interval wall median {fw.get('median')} p10 {r['frame_wall_ms_p10']} "
               f"p90 {fw.get('p90')} max {fw.get('max')} ms, sim median {r['frame_sim_ms'].get('median')} ms; Lua write -> "
-              f"ROS receive median {r['write_to_ros_rx_ms'].get('median')} p90 {r['write_to_ros_rx_ms'].get('p90')} ms")
+              f"ROS receive median {r['write_to_ros_rx_ms'].get('median')} p90 {r['write_to_ros_rx_ms'].get('p90')} ms; "
+              f"not received over ROS {r.get('ros_missed')}, duplicated {r.get('ros_duplicated', '-')}")
     for kind, d in s["steps"].items():
         print(f"[{kind}] n={d['n']}  pickup frames median {d['pickup_frames'].get('median')} (max {d['pickup_frames'].get('max')}), "
               f"publish -> pickup median {d['pickup_ms'].get('median')} p90 {d['pickup_ms'].get('p90')} ms; pickup frames "
@@ -485,14 +497,15 @@ def load_recording(root: Path):
     from types import SimpleNamespace
     with np.load(root / "frames.npz") as npz:
         z = {k: npz[k] for k in npz.files}          # decompress each array once
-    keys = [k for k in z if k != "vs_rx"]
+    keys = [k for k in z if k not in ("vs_rx", "vs_n")]
     fr = z["frame"].astype(np.int64)
     cols = {k: z[k].tolist() for k in keys}
     frames = {int(f): {k: cols[k][i] for k in keys} for i, f in enumerate(fr)}
     marks = [StepMark(**json.loads(line)) for line in (root / "marks.jsonl").read_text(encoding="utf-8").splitlines()
              if line.strip()]
     return SimpleNamespace(frames=frames, marks=marks, psim_to_frame={int(s["psim_us"]): f for f, s in frames.items()},
-                           vs_rx={int(f): int(v) for f, v in zip(fr, z["vs_rx"]) if v > 0})
+                           vs_rx={int(f): int(v) for f, v in zip(fr, z["vs_rx"]) if v > 0},
+                           vs_n={int(f): int(v) for f, v in zip(fr, z["vs_n"]) if v > 0} if "vs_n" in z else {})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -505,6 +518,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--steer-steps", type=int, default=8)
     ap.add_argument("--output-root", default=str(REPO / "bridge" / "recordings" / "latency"))
     ap.add_argument("--analyse", action="store_true", help="only re-analyse the session's saved frames and marks")
+    ap.add_argument("--agent", default="", help="name written into the game lock file (gamelock.py)")
     args = ap.parse_args(argv)
     root = Path(args.output_root) / args.session
     if args.analyse:
@@ -514,6 +528,21 @@ def main(argv: list[str] | None = None) -> int:
         print_summary(summary)
         return 0
 
+    from gamelock import GameLock, GameLockHeld
+    lock = GameLock(args.agent or f"latency.py {args.session}")
+    try:
+        lock.acquire()
+    except GameLockHeld as e:
+        print(f"{e}; not starting", file=sys.stderr)
+        return EXIT_NOT_READY
+    try:
+        return _measure(args, root)
+    finally:
+        lock.release()
+
+
+def _measure(args, root: Path) -> int:
+    """Drive the step trials in the game (the caller holds the game lock)."""
     from ros_env import AcRosEnv
     env = AcRosEnv(owner="latency")
     try:
@@ -567,7 +596,8 @@ def main(argv: list[str] | None = None) -> int:
     fr = sorted(rec.frames)
     np.savez_compressed(root / "frames.npz",
                         **{k: np.array([rec.frames[f][k] for f in fr]) for k in rec.frames[fr[0]]},
-                        vs_rx=np.array([rec.vs_rx.get(f, 0) for f in fr], dtype=np.int64))
+                        vs_rx=np.array([rec.vs_rx.get(f, 0) for f in fr], dtype=np.int64),
+                        vs_n=np.array([rec.vs_n.get(f, 0) for f in fr], dtype=np.int64))
     print_summary(summary)
     print(f"-> {root}", flush=True)
     return code

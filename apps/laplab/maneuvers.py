@@ -538,6 +538,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-runs", type=int, default=0)
     ap.add_argument("--hours", type=float, default=0.0)
     ap.add_argument("--list", action="store_true", help="print the plan and exit")
+    ap.add_argument("--agent", default="", help="--env ros: name written into the game lock file (gamelock.py)")
     args = ap.parse_args(argv)
 
     plan = default_plan()
@@ -552,7 +553,23 @@ def main(argv: list[str] | None = None) -> int:
             print(m.name())
         print(f"{len(plan)} runs")
         return 0
+    if args.env != "ros":
+        return _run(args, plan)
+    from gamelock import GameLock, GameLockHeld
+    lock = GameLock(args.agent or f"maneuvers.py {args.session}")
+    try:
+        lock.acquire()
+    except GameLockHeld as e:
+        print(f"{e}; not starting", file=sys.stderr)
+        return EXIT_NOT_READY
+    try:
+        return _run(args, plan)
+    finally:
+        lock.release()
 
+
+def _run(args, plan: list) -> int:
+    """Run the plan (in the game the caller holds the game lock)."""
     if args.env == "ros":
         from ros_env import AcRosEnv
         env = AcRosEnv(owner="sysid")

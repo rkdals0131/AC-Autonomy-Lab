@@ -443,6 +443,13 @@ class GameLockTest(unittest.TestCase):
         try:
             self.assertEqual(tune.main(["--env", "ros", "--agent", "test"]), tune.EXIT_NOT_READY)
             self.assertEqual(drive.main(["--env", "ros", "--cand", "name=x,driver=path"]), drive.EXIT_NOT_READY)
+            import latency
+            import maneuvers
+            self.assertEqual(latency.main(["--session", "t", "--output-root", self.tmp.name]),
+                             latency.EXIT_NOT_READY)
+            self.assertEqual(maneuvers.main(["--session", "t", "--output-root", self.tmp.name]),
+                             maneuvers.EXIT_NOT_READY)
+            self.assertEqual(maneuvers.main(["--session", "t", "--list"]), 0)     # no game, no lock needed
         finally:
             gamelock.LOCK_PATH = old
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["agent"], "game agent")
