@@ -38,7 +38,7 @@ import math
 import sys
 import time
 import zlib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -55,7 +55,9 @@ from policy import contract as C  # noqa: E402
 from policy.dataset import DatasetRecorder, DatasetWriter, index_dataset  # noqa: E402
 
 DATASETS = REPO / "bridge" / "recordings" / "datasets"
-MODELS = {"v0": "bridge/recordings/models/ucm_2016_dyn_v0.json", "v1": "bridge/recordings/models/ucm_2016_dyn_v1.json"}
+MODELS = {k: f"bridge/recordings/models/ucm_2016_dyn_{k}.json" for k in ("v0", "v1", "v2", "v3", "v3c")}
+# v3 / v3c: the game's tyres cold / warm (+10-18 % peak mu between sessions, docs/12 section 7-9): randomize grip across
+# that range with --models v3,v3c (and --grip) rather than the bench's x0.95 / x1.05.
 DEFAULT_TEACHER = ("name=C,driver=trim,params=bridge/recordings/imitation/teacher_C_dynrob.json,"
                    "transitions=clothoid")
 DEFAULT_EVENT = "skidpad:acl_proving_ground-all:ksae"
@@ -86,7 +88,14 @@ def resolve(p: str) -> str:
     return str(q if q.is_absolute() else (REPO / q)).replace("\\", "/")
 
 
-def abs_spec(spec: str) -> str:
+def abs_spec(spec):
+    """abs_spec for a spec string or a {event kind: spec} dict (policy/layouts.py)."""
+    if isinstance(spec, dict):
+        return {k: _abs_spec(v) for k, v in spec.items()}
+    return _abs_spec(spec)
+
+
+def _abs_spec(spec: str) -> str:
     """A bench candidate spec string with its params= / model= file paths made absolute."""
     if not isinstance(spec, str):
         return spec
@@ -158,11 +167,12 @@ def model_json(key: str) -> dict:
 class TrueTap:
     """Env wrapper that keeps the last TRUE observation (for a privileged teacher) and forwards observe()."""
 
-    def __init__(self, env):
+    def __init__(self, env, trace: bool = False):
         self.env = env
         self.vehicle = env.vehicle
         self.last_true = None
         self._observe = getattr(env, "observe", None)
+        self.trace = [] if trace else None     # (steer, long, vx, vy, r) per step: smoothness()
 
     def reset(self, x, y, yaw):
         self.last_true = self.env.reset(x, y, yaw)
@@ -170,6 +180,10 @@ class TrueTap:
 
     def step(self, cmd):
         self.last_true = self.env.step(cmd)
+        if self.trace is not None:
+            o = self.last_true
+            self.trace.append((float(cmd.steer), float(cmd.throttle) - float(cmd.brake), float(o.vx), float(o.vy),
+                               float(o.yaw_rate)))
         return self.last_true
 
     def observe(self, o):
@@ -198,12 +212,16 @@ def _unwrap(d):
 
 def sync_state(driver, cmd) -> bool:
     """Make a teacher's actuator memory follow the executed command: driver.sync_executed(cmd) if it has one,
-    else the trim driver's slewed pedal state (thr, brk). Returns whether anything was synced."""
+    else the innermost driver's commit_executed(cmd) (MpcDriver: x0's steering and Fx start from the command
+    the car really got), else the trim driver's slewed pedal state (thr, brk). Returns whether anything was
+    synced. (An EstimatedDriver's commit_executed only commits its estimator: that is done for every
+    external_commit teacher in either mode.)"""
     d = _unwrap(driver)
-    f = getattr(d, "sync_executed", None)
-    if callable(f):
-        f(cmd)
-        return True
+    for name in ("sync_executed", "commit_executed"):
+        f = getattr(d, name, None)
+        if callable(f):
+            f(cmd)
+            return True
     if hasattr(d, "thr") and hasattr(d, "brk"):
         d.thr, d.brk = float(cmd.throttle), float(cmd.brake)
         return True
@@ -230,6 +248,7 @@ class ImitationDriver:
         self.sync, self.teacher_obs = sync, teacher_obs
         self.dart = tuple(float(x) for x in dart)
         self.dart_rho = float(dart_rho)
+        self.oracle = True            # log the teacher's internal state (t_*) for the feature recorder
         self._stop = False
         self.reset_stats()
 
@@ -311,6 +330,9 @@ class ImitationDriver:
         if ctw is not None:
             self.shadow_cmds["teacher_twin"] = ctw
         self.log = {"stop_mode": self._stop, "teacher_drives": teacher_drives}
+        if self.oracle:
+            from policy.features import teacher_state
+            self.log.update(teacher_state(self.teacher, float(getattr(o_t, "t", 0.0))))
         return cmd
 
     def stats(self) -> dict:
@@ -324,6 +346,25 @@ class ImitationDriver:
                 "label_rmse_student": rmse(self.d_ts), "label_rmse_twin": rmse(self.d_twin)}
 
 
+def smoothness(trace, dt: float = C.DT) -> dict:
+    """Smoothness of a run: p99 / max steering rate (1/s, normalized steer), p99 steering acceleration (1/s^2),
+    p99 long-action rate, p99 lateral jerk (m/s^3, a_y = vx r + dvy/dt of the true state); frames with vx > 2 m/s."""
+    if not trace or len(trace) < 5:
+        return {}
+    a = np.asarray(trace, dtype=np.float64)
+    a = a[a[:, 2] > 2.0]                  # moving only (the episode end zeroes the steering at standstill)
+    if len(a) < 5:
+        return {}
+    ds = np.diff(a[:, 0]) / dt
+    dds = np.diff(ds) / dt
+    dl = np.diff(a[:, 1]) / dt
+    ay = a[1:, 2] * a[1:, 4] + np.diff(a[:, 3]) / dt
+    jerk = np.diff(ay) / dt
+    q = lambda v: round(float(np.percentile(np.abs(v), 99)), 3)  # noqa: E731
+    return {"steer_rate_p99": q(ds), "steer_rate_max": round(float(np.abs(ds).max()), 3), "steer_acc_p99": q(dds),
+            "long_rate_p99": q(dl), "lat_jerk_p99": q(jerk)}
+
+
 def student_template(teacher_spec) -> dict:
     """The parts of the student's candidate that come from the teacher: the path parameters (params, e.g. the
     skidpad 'line') and the course options (transitions, friction circle). The student must see the path the
@@ -334,10 +375,20 @@ def student_template(teacher_spec) -> dict:
             "friction_circle": t.friction_circle}
 
 
-def student_spec(onnx: str, teacher_spec, est: str = "st", name: str = "student") -> str:
-    """bench.py candidate spec of an ONNX student with the teacher's path parameters."""
+def student_spec(onnx: str, teacher_spec, est: str = "st", name: str = "student"):
+    """bench.py candidate spec of an ONNX student with the teacher's path parameters (a dict of them for a
+    {event kind: teacher spec} dict)."""
+    if isinstance(teacher_spec, dict):
+        return {k: student_spec(onnx, v, est, name) for k, v in teacher_spec.items()}
     tpl = student_template(teacher_spec)
-    s = f"name={name},driver=policy.driver:make,est={est},model={resolve(onnx)}"
+    drv = "policy.driver:make"
+    try:
+        from policy.features import X_CONTRACT
+        if C.read_onnx_metadata(resolve(onnx)).get("contract") == X_CONTRACT:
+            drv = "policy.features:make"           # experimental extra-input student (docs/11 section 8)
+    except (OSError, ValueError, ImportError):
+        pass
+    s = f"name={name},driver={drv},est={est},model={resolve(onnx)}"
     if tpl["source"]:
         s += f",params={resolve(tpl['source'])}"
     if tpl["transitions"] != "tangent":
@@ -351,7 +402,7 @@ def run_job(job: dict) -> dict:
     """One episode (top level for worker processes). job: spec (EpisodeSpec dict), teacher (spec), student (spec
     or None), est, root, prefix, beta, hold, sync, teacher_obs, twin, dart."""
     import bench
-    from courses import make_course
+    from policy.layouts import course as make_course, teacher_for
     from driver import default_params
     from dynenv import DynEnv
     from episode import EpisodeConfig, run_episode
@@ -364,20 +415,27 @@ def run_job(job: dict) -> dict:
     m = robust.scale_mu(base, sp.front, sp.rear) if (sp.front, sp.rear) != (1.0, 1.0) else base
     if sp.delay:
         m = robust.add_delay(m, sp.delay)
+    ss = np.random.SeedSequence([sp.seed, zlib.crc32(sp.cond.encode()), zlib.crc32(sp.event.encode())])
+    r_env, r_mix, r_act = (np.random.default_rng(s) for s in ss.spawn(3))
+    act_draw = None
+    if job.get("act_profile"):
+        # actuator-dynamics DR (docs/14): one draw of the vehicle profile's dr ranges, in the plant (DynEnv)
+        import actuator
+        prof = actuator.sample_profile(actuator.load_profile(job["act_profile"]), r_act)
+        act_draw = prof.get("sampled_from", {}).get("draw")
+        m = actuator.attach(m, prof)
     env = DynEnv(m)
     veh = env.vehicle
     cond = bench.CONDITIONS[sp.cond]
     if cond.get("perc") or cond.get("model"):
         raise ValueError(f"condition '{sp.cond}': sensing conditions only (no perception, no model)")
-    ss = np.random.SeedSequence([sp.seed, zlib.crc32(sp.cond.encode()), zlib.crc32(sp.event.encode())])
-    r_env, r_mix = (np.random.default_rng(s) for s in ss.spawn(2))
     lcfg = loc_noise(cond.get("loc"))
     if (not lcfg.is_zero) or (not cond.get("privileged", True)) or not cond.get("vy", True):
         env = NoisyEnv(env, lcfg, privileged=cond.get("privileged", True), slip_est=cond.get("slip_est", False),
                        seed=r_env, vy=cond.get("vy", True))
-    tap = TrueTap(env)
+    tap = TrueTap(env, trace=bool(job.get("student_only")) or not job.get("root"))
 
-    tc = bench.as_candidate(job["teacher"])
+    tc = bench.as_candidate(teacher_for(job["teacher"], sp.event))
     tpar = {**default_params(), **tc.params}
     course = make_course(ev["track"], veh, event=ev["kind"], scoring=ev["scoring"], **bench.course_options(tc))
     tpath = course.path(tpar)
@@ -393,22 +451,41 @@ def run_job(job: dict) -> dict:
     spath = scourse.path(spar)
     student = None
     if job.get("student"):
-        sc = bench.as_candidate(job["student"])
+        sc = bench.as_candidate(teacher_for(job["student"], sp.event))
         student, _ = bench.driver_stack(sc, spath, veh, spar, scourse, base, external_commit=True)
+    if job.get("student_only"):
+        # validation: the student drives alone (no teacher, nothing recorded)
+        drv, _ = bench.driver_stack(sc, spath, veh, spar, scourse, base)
+        res = run_episode(tap, drv, scourse.make_timer(spath), robust.shifted(scourse.start_pose(spath), sp.start),
+                          EpisodeConfig(traj_hz=0.0))
+        return {"ep": sp.ep, "tag": sp.tag, "spec": asdict(sp), "act_draw": act_draw, "status": res["status"],
+                "reason": res.get("reason", ""), "cost": res["cost"], "cones": len(res.get("cones_hit", [])),
+                "frames": 0, "progress_m": res.get("progress_m"), "teacher_frac": 0.0,
+                "smooth": smoothness(tap.trace), "wall_s": round(time.time() - w0, 2)}
     drv = ImitationDriver(teacher, student, tap, beta=job.get("beta", 1.0), hold=job.get("hold", 30), rng=r_mix,
                           sync=job.get("sync", "own"), teacher_obs=job.get("teacher_obs", "true"), twin=twin,
                           dart=tuple(job.get("dart", (0.0, 0.0))))
     est = job.get("est", "st")
+    if not job.get("root"):
+        # reference run of the teacher (validation): nothing recorded
+        res = run_episode(tap, drv, course.make_timer(tpath), robust.shifted(course.start_pose(tpath), sp.start),
+                          EpisodeConfig(traj_hz=0.0))
+        return {"ep": sp.ep, "tag": sp.tag, "spec": asdict(sp), "act_draw": act_draw, "status": res["status"],
+                "reason": res.get("reason", ""), "cost": res["cost"], "cones": len(res.get("cones_hit", [])),
+                "frames": 0, "progress_m": res.get("progress_m"), **drv.stats(), "smooth": smoothness(tap.trace),
+                "wall_s": round(time.time() - w0, 2)}
+    from policy.features import FeatureBuilder
     writer = DatasetWriter(job["root"], teacher=tc.spec(), obs_source=C.obs_source(est),
                            prefix=f"{job['prefix']}{sp.ep:05d}", shard_frames=10 ** 9,
-                           extra={"episode": asdict(sp), "student": job.get("student")})
+                           extra={"episode": asdict(sp), "student": job.get("student"), "act_draw": act_draw})
     corridor = scourse.corridor(spath) if hasattr(scourse, "corridor") else None
     rec = DatasetRecorder(writer, spath, corridor, event=ev["kind"], vehicle=veh, model_params=base, estimator=est,
-                          cond=f"{sp.model}/{sp.cond}", ep=sp.ep, teacher="teacher")
+                          cond=f"{sp.model}/{sp.cond}", ep=sp.ep, teacher="teacher",
+                          features=FeatureBuilder(veh, oracle=True) if job.get("features", True) else None)
     res = run_episode(tap, drv, course.make_timer(tpath), robust.shifted(course.start_pose(tpath), sp.start),
                       EpisodeConfig(traj_hz=0.0), recorder=rec)
     writer.close()
-    return {"ep": sp.ep, "tag": sp.tag, "spec": asdict(sp), "status": res["status"], "reason": res.get("reason", ""),
+    return {"ep": sp.ep, "tag": sp.tag, "spec": asdict(sp), "act_draw": act_draw, "status": res["status"], "reason": res.get("reason", ""),
             "cost": res["cost"], "cones": len(res.get("cones_hit", [])), "frames": rec.frames,
             "progress_m": res.get("progress_m"), **drv.stats(), "wall_s": round(time.time() - w0, 2)}
 
@@ -416,7 +493,7 @@ def run_job(job: dict) -> dict:
 def collect(name: str, specs: list[EpisodeSpec], teacher: str = DEFAULT_TEACHER, student: str | None = None,
             est: str = "st", beta: float = 1.0, hold: int = 30, sync: str = "own", teacher_obs: str = "true",
             twin: bool = False, dart=(0.0, 0.0), workers: int = 4, root: Path | None = None, prefix: str = "e",
-            overwrite: bool = False, verbose: bool = True) -> dict:
+            overwrite: bool = False, verbose: bool = True, act_profile: str = "") -> dict:
     """Runs the episodes (worker processes at below-normal priority), indexes the dataset, writes episodes.jsonl
     and returns {"dataset": dataset.json, "episodes": rows, "summary": ...}."""
     from lowprio import below_normal, low_priority_pool
@@ -432,7 +509,7 @@ def collect(name: str, specs: list[EpisodeSpec], teacher: str = DEFAULT_TEACHER,
     root.mkdir(parents=True, exist_ok=True)
     jobs = [{"spec": asdict(s), "teacher": teacher, "student": student, "est": est, "root": str(root),
              "prefix": prefix, "beta": beta, "hold": hold, "sync": sync, "teacher_obs": teacher_obs, "twin": twin,
-             "dart": list(dart)} for s in specs]
+             "dart": list(dart), "act_profile": resolve(act_profile) if act_profile else ""} for s in specs]
     t0 = time.time()
     rows = []
 
@@ -462,6 +539,7 @@ def collect(name: str, specs: list[EpisodeSpec], teacher: str = DEFAULT_TEACHER,
     ecfg = estimator_config(est)
     meta = index_dataset(root, teacher=bench_spec(teacher), extra={
         "student": student, "beta": beta, "hold": hold, "sync": sync, "teacher_obs": teacher_obs, "dart": list(dart),
+        "act_profile": act_profile,
         "estimator": est, "estimator_label": ecfg.label if ecfg is not None else "none",
         "est_delay_frames": {k: _delay_frames(k, est) for k in sorted({s.model for s in specs})},
         "events": sorted({s.event for s in specs}), "summary": summ, "wall_s": round(time.time() - t0, 1)})
@@ -471,8 +549,10 @@ def collect(name: str, specs: list[EpisodeSpec], teacher: str = DEFAULT_TEACHER,
     return {"dataset": meta, "episodes": rows, "summary": summ}
 
 
-def bench_spec(spec) -> str:
+def bench_spec(spec):
     import bench
+    if isinstance(spec, dict):
+        return {k: bench.as_candidate(v).spec() for k, v in spec.items()}
     return bench.as_candidate(spec).spec()
 
 
@@ -509,18 +589,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--name", required=True, help="dataset name (bridge/recordings/datasets/<name>/)")
     ap.add_argument("--episodes", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0, help="randomization seed (training data: 10000 + 1000*seed + i)")
-    ap.add_argument("--teacher", default=DEFAULT_TEACHER, help="bench.py candidate spec of the teacher")
+    ap.add_argument("--teacher", default=DEFAULT_TEACHER, help="bench.py candidate spec of the teacher, or a "
+                    "teacher set per event kind: trim | mpc (policy/layouts.py TEACHERS)")
+    ap.add_argument("--layouts", default="", help="layout distribution instead of --event: skid=40,endu=40 = the "
+                    "first 40 TRAIN layouts of each family (policy/layouts.py)")
     ap.add_argument("--student", default="", help="student ONNX (DAgger) or a full bench spec")
     ap.add_argument("--beta", type=float, default=1.0, help="P(teacher drives a segment); 1 = BC")
     ap.add_argument("--hold", type=int, default=30, help="segment length of the beta mixture (frames)")
     ap.add_argument("--sync", choices=["exec", "own"], default="own", help="teacher actuator memory in shadow")
     ap.add_argument("--twin", action="store_true", help="also run a teacher with the other sync mode (label diff)")
     ap.add_argument("--teacher-obs", choices=["true", "seen"], default="true")
+    ap.add_argument("--act-profile", default="", help="vehicle profile (laplab-vehicle-profile/1): actuator "
+                    "dynamics in the plant, one draw of its dr ranges per episode (docs/14)")
     ap.add_argument("--dart", default="0,0", help="AR(1) noise std on the teacher's executed steer,long")
     ap.add_argument("--est", default="st", help="estimator spec of the observations (obs_source)")
     ap.add_argument("--models", default="v0,v1")
     ap.add_argument("--event", action="append", default=[], help=f"bench event spec (repeat; default {DEFAULT_EVENT})")
     ap.add_argument("--conds", default="", help="sensing conditions name:weight,... (default DR_CONDS)")
+    ap.add_argument("--grip", default="0.92,1.08", help="front tyre friction factor range lo,hi (rear = front x U(0.96, 1.04))")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args(argv)
@@ -533,14 +619,18 @@ def main(argv: list[str] | None = None) -> int:
         for kv in args.conds.split(","):
             k, _, v = kv.partition(":")
             conds[k.strip()] = float(v or 1.0)
+    from policy.layouts import parse_layouts, resolve_teacher
+    args.teacher = resolve_teacher(args.teacher)
+    events = parse_layouts(args.layouts) if args.layouts else (args.event or [DEFAULT_EVENT])
     specs = sample_specs(args.episodes, args.seed, models=tuple(args.models.split(",")), conds=conds,
-                         events=tuple(args.event or [DEFAULT_EVENT]))
+                         events=tuple(events), grip=tuple(float(x) for x in args.grip.split(",")))
     student = None
     if args.student:
         student = args.student if "driver=" in args.student else student_spec(args.student, args.teacher, args.est)
     collect(args.name, specs, teacher=args.teacher, student=student, est=args.est, beta=args.beta, hold=args.hold,
             sync=args.sync, teacher_obs=args.teacher_obs, twin=args.twin,
-            dart=tuple(float(x) for x in args.dart.split(",")), workers=workers, overwrite=args.overwrite)
+            dart=tuple(float(x) for x in args.dart.split(",")), workers=workers, overwrite=args.overwrite,
+            act_profile=args.act_profile)
     return 0
 
 

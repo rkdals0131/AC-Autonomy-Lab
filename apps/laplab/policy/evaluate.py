@@ -12,6 +12,11 @@ Gap = student cost - teacher cost, paired per run (same env, condition, seed); D
 (1000 + ...), so the mean gap is dominated by DNFs; gap_ok is the mean over pairs where both finished.
 The teacher's runs are cached (bridge/recordings/imitation/eval_cache/) by teacher spec, events, envs, conditions
 and seeds.
+
+Validation (model selection, never the acceptance set): validate() drives the student alone on VAL_SETS, randomized
+episodes like the training data (collect.sample_specs) from seed streams no training run uses: 16 on the ACL KSAE
+skidpad and 8 on the FSK 2026 skidpad (a track the students never trained on). The reference is the privileged
+teacher on the same episodes (cached). Score = mean student cost (DNF at its DNF cost).
 """
 from __future__ import annotations
 
@@ -35,6 +40,98 @@ from policy.collect import DEFAULT_EVENT, DEFAULT_TEACHER, MODELS, abs_spec, bud
 
 CACHE = REPO / "bridge" / "recordings" / "imitation" / "eval_cache"
 NOISE_CONDS = ("loc mid", "loc high", "latency 3f")
+
+
+VAL_SETS = (("acl", DEFAULT_EVENT, 900, 16), ("fsk", "skidpad:FSK-2026-Skidpad:ksae", 901, 8))
+
+
+def val_specs(sets=VAL_SETS):
+    """Episodes of validation sets (name, event spec or tuple of them, seed stream, n)."""
+    from policy.collect import sample_specs
+    out, ep0 = [], 0
+    for _, event, seed, n in sets:
+        out += sample_specs(n, seed=seed, events=tuple(event) if isinstance(event, (tuple, list)) else (event,),
+                            ep0=ep0)
+        ep0 += n
+    return out
+
+
+def _run_jobs(jobs, workers):
+    from policy.collect import run_job
+    if workers <= 1:
+        return [run_job(j) for j in jobs]
+    from lowprio import low_priority_pool
+    with low_priority_pool(workers) as ex:
+        return list(ex.map(run_job, jobs))
+
+
+def validate(onnx: str, teacher: str = DEFAULT_TEACHER, workers: int = 4, est: str | None = None,
+             refresh_teacher: bool = False, act_profile: str = "", sets=VAL_SETS) -> dict:
+    """Student-alone runs on the validation episodes; returns {"score", "dnf", "cones", "gap", per track, rows}."""
+    from dataclasses import asdict
+    from policy import contract as C
+    spec_est = est or C.estimator_spec_of(C.read_onnx_metadata(resolve(onnx)))
+    from policy.layouts import resolve_teacher
+    teacher = abs_spec(resolve_teacher(teacher))
+    stud = student_spec(onnx, teacher, est=spec_est)
+    specs = val_specs(sets)
+    t0 = time.time()
+    ap_ = resolve(act_profile) if act_profile else ""
+    key = hashlib.sha1(json.dumps([teacher, [asdict(s) for s in specs], "smooth"] + ([ap_] if ap_ else []))
+                       .encode()).hexdigest()[:12]
+    cpath = CACHE / f"val_teacher_{key}.json"
+    if cpath.exists() and not refresh_teacher:
+        trows = json.loads(cpath.read_text(encoding="utf-8"))
+    else:
+        trows = _run_jobs([{"spec": asdict(s), "teacher": teacher, "beta": 1.0, "root": None, "est": spec_est,
+                            "act_profile": ap_} for s in specs], workers)
+        CACHE.mkdir(parents=True, exist_ok=True)
+        cpath.write_text(json.dumps(trows, indent=1), encoding="utf-8")
+    srows = _run_jobs([{"spec": asdict(s), "teacher": teacher, "student": stud, "student_only": True, "root": None,
+                        "est": spec_est, "act_profile": ap_} for s in specs], workers)
+    tmap = {r["ep"]: r for r in trows}
+
+    def summ(rows):
+        if not rows:
+            return {}
+        sc = np.array([r["cost"] for r in rows])
+        tc = np.array([tmap[r["ep"]]["cost"] for r in rows])
+        out = {"n": len(rows), "score": round(float(sc.mean()), 4), "teacher": round(float(tc.mean()), 4),
+               "gap": round(float((sc - tc).mean()), 4), "dnf": sum(r["status"] != "ok" for r in rows),
+               "teacher_dnf": sum(tmap[r["ep"]]["status"] != "ok" for r in rows),
+               "cones": sum(r["cones"] for r in rows)}
+        sm = [r.get("smooth") or {} for r in rows]
+        for k in ("steer_rate_p99", "steer_acc_p99", "long_rate_p99", "lat_jerk_p99"):
+            v = [m[k] for m in sm if k in m]
+            if v:
+                out[k] = round(float(np.median(v)), 3)        # median over runs of the per-run p99
+        if any("steer_rate_max" in m for m in sm):
+            out["steer_rate_max"] = round(max(m.get("steer_rate_max", 0.0) for m in sm), 3)
+        return out
+    out = {"onnx": str(onnx), "all": summ(srows), "teacher_smooth": _smooth_of(trows),
+           "wall_s": round(time.time() - t0, 1),
+           "rows": [{k: r.get(k) for k in ("ep", "tag", "status", "cost", "cones", "smooth")} for r in srows]}
+    ep0 = 0
+    for name, _, _, n in sets:
+        out[name] = summ([r for r in srows if ep0 <= r["ep"] < ep0 + n])
+        ep0 += n
+    out["sets"] = [x[0] for x in sets]
+    hs = [x[0] for x in sets if x[0].endswith("_heldout")]
+    for h in hs:                    # generalization gap per family: held-out gap - train gap
+        tr = h[:-len("_heldout")] + "_train"
+        if out.get(h) and out.get(tr):
+            out[h[:-len("_heldout")] + "_gen_gap"] = round(out[h]["gap"] - out[tr]["gap"], 4)
+    return out
+
+
+def _smooth_of(rows) -> dict:
+    sm = [r.get("smooth") or {} for r in rows]
+    out = {}
+    for k in ("steer_rate_p99", "steer_acc_p99", "long_rate_p99", "lat_jerk_p99"):
+        v = [m[k] for m in sm if k in m]
+        if v:
+            out[k] = round(float(np.median(v)), 3)
+    return out
 
 
 def condition_sets(sets=("accept", "noise")) -> dict[str, list[str]]:
@@ -139,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--out", default="", help="write the results as JSON")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--val", action="store_true", help="the validation set instead of the bench sets")
     args = ap.parse_args(argv)
     from lowprio import below_normal
     below_normal()
@@ -148,6 +246,12 @@ def main(argv: list[str] | None = None) -> int:
     out = {}
     lines = list(GAP_HEADER)
     for f in args.onnx:
+        if args.val:
+            r = validate(f, args.teacher, workers)
+            out[f] = r
+            print(f"{Path(f).stem}: " + " | ".join(f"{k} {r[k]}" for k in ["all"] + [v[0] for v in VAL_SETS]),
+                  flush=True)
+            continue
         r = evaluate(f, args.teacher, tuple(args.event or [DEFAULT_EVENT]), tuple(args.models.split(",")),
                      tuple(args.sets.split(",")), args.seeds, workers, verbose=args.verbose)
         out[f] = r

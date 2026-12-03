@@ -198,3 +198,20 @@ pixi run python apps/laplab/bench.py --suite smoke --cand "name=pol,driver=polic
   - 슬립각, 바퀴 신호는 관측에 없습니다(게임의 `privileged: false` 조건과 맞추려고). 필요하면 추정기의 슬립각을 칸으로 더하고 버전을 올립니다.
   - Skidpad의 바퀴 수·구간(어느 원의 몇 번째 바퀴)은 관측에 없고 경로 미리보기로만 압니다.
   - 섀도 래퍼와 게이트는 이 문서의 규칙만 있고 코드는 G2 전에 만듭니다.
+
+## 11. v2 제안 (초안, 2026-12-03; 버전은 아직 v1)
+
+근거는 [11_imitation.md](11_imitation.md) 8절입니다. 실험용 모델은 `ac-drive-policy-x`(`policy/features.py`)로 돌렸고 v1 모델과 `PolicyDriver`는 바뀌지 않았습니다.
+
+**관측: 바꾸지 않습니다.** 추정 슬립각(앞·뒤, 차체), 필터한 슬립각, yaw rate 오차, 더 긴 행동 기록(10개)을 시험했습니다. 라벨 RMSE는 최대 long 12 %, 조향 3 % 줄었고 폐루프는 모두 v1보다 나빴습니다. 라벨 잡음의 대부분은 trim 교사의 숨은 상태(페달 기억, 경로 오차 적분, 슬립 필터)라 추정기에서 되살릴 수 없습니다. 입력이 아니라 교사(NMPC)를 바꿉니다. 슬립각은 v1 관측의 결정적 함수이기도 합니다.
+
+**행동: 절대값 + 정책 쪽 조향 변화율 제한 (선택).**
+- 행동은 v1처럼 `[steer, long]` 절대값입니다. 주행기(`PolicyDriver`)가 조향을 직전 **실행된** 조향에서 `act_steer_rate` × dt 이내로만 움직입니다. 행동 기록 칸에는 제한된(실행된) 명령이 들어갑니다(v1의 "행동 기록 = 실행된 명령" 규칙 그대로).
+- 학습 = 배포: 같은 제한 코드가 DAgger 수집의 학생 실행, 검증, 배포에 들어갑니다(`XPolicyDriver.shape_action`이 원형). 라벨은 교사의 절대 조향(제한 전)입니다.
+- 값은 차량 프로필에서 옵니다(`laplab-vehicle-profile/1`, [14_actuators.md](14_actuators.md); `actuator.steer_rate(profile)`의 명목값 또는 그보다 조금 작은 값). ONNX 메타데이터에 `act_steer_rate`(정규화 조향/s)와 프로필 이름을 적고, 배포하는 차의 프로필과 다르면 주행기가 거절합니다(train = deploy, `obs_source`와 같은 방식).
+- long은 제한하지 않습니다(페달 액추에이터의 지연·변화율은 프로필의 플랜트 쪽 모델이 맡음).
+- 버린 것: 변화율 행동(출력 = 조향 변화율, 주행기가 적분). DAgger 한 번 뒤 학습 안 한 코스에서 4 DNF, 라벨이 대부분 ±1로 잘림, 오차 누적.
+
+**데이터 쪽 규칙 (계약 밖, 함께 바꿀 것).** 액추에이터 동역학은 플랜트(DynEnv 모델의 `actuator` 블록)에서 프로필 `dr` 범위로 에피소드마다 무작위화합니다(`collect.py --act-profile`). 교사는 그 액추에이터를 알아야 합니다(NMPC + `actuator.mpc_limits`); 예시 프로필에서 trim set C는 24회 중 19회 DNF였습니다.
+
+**버전.** 도입할 때 `CONTRACT_VERSION` 2: 메타데이터 `act_steer_rate`가 필수, 관측 배치는 v1과 같음. v1 모델은 제한 없이 계속 돌고, v2 주행기는 v1 모델을 `act_steer_rate` = 0(제한 없음)으로 받을지 거절할지를 정해야 합니다(제안: 차량 프로필에 제한이 있으면 거절).

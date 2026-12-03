@@ -12,6 +12,8 @@
             t            float32 [F]             time since the episode start (s)
             cond_names   str     [C]
             meta         str     []              JSON: the writer's header (contract, teacher, obs_source, prefix)
+            x_<name>     float32 [F] or [F, k]   optional per-frame extras (NOT part of the contract: research
+                                                 features, teacher internals; docs/11). Missing values are NaN.
 
 Workers write their own shards (unique prefix, an episode never spans two shards); the parent process calls
 index_dataset() once they are done. Datasets never go into git (bridge/recordings/ is ignored).
@@ -27,7 +29,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +63,7 @@ class DatasetWriter:
     def _clear(self) -> None:
         self.obs, self.a_t, self.a_e, self.ep, self.cond, self.done, self.t = [], [], [], [], [], [], []
         self.cond_names: list[str] = []
+        self.x: dict[str, list] = {}
 
     def begin_episode(self, ep: int, cond: str, t0: float = 0.0) -> None:
         if self._ep is not None:
@@ -70,7 +73,7 @@ class DatasetWriter:
             self.cond_names.append(cond)
         self._cond = self.cond_names.index(cond)
 
-    def add(self, obs, act_teacher, act_exec, t: float = 0.0) -> None:
+    def add(self, obs, act_teacher, act_exec, t: float = 0.0, extra: dict | None = None) -> None:
         if self._ep is None:
             raise RuntimeError("begin_episode() first")
         obs = np.asarray(obs, dtype=np.float32)
@@ -83,6 +86,16 @@ class DatasetWriter:
         self.cond.append(self._cond)
         self.done.append(0)
         self.t.append(float(t) - self._t0)
+        n = len(self.obs)
+        for k, v in (extra or {}).items():
+            v = np.asarray(v, dtype=np.float32).reshape(-1)
+            col = self.x.get(k)
+            if col is None:
+                col = self.x[k] = [np.full(v.shape, np.nan, np.float32)] * (n - 1)
+            col.append(v)
+        for k, col in self.x.items():          # an extra missing in this frame
+            if len(col) < n:
+                col.append(np.full(col[0].shape, np.nan, np.float32))
 
     def end_episode(self) -> None:
         if self._ep is not None and self.done and self.ep[-1] == self._ep:
@@ -102,7 +115,8 @@ class DatasetWriter:
         np.savez_compressed(tmp, obs=np.stack(self.obs), act_teacher=np.stack(self.a_t), act_exec=np.stack(self.a_e),
                             ep=np.asarray(self.ep, np.int32), cond=np.asarray(self.cond, np.int16),
                             done=np.asarray(self.done, np.uint8), t=np.asarray(self.t, np.float32),
-                            cond_names=np.asarray(self.cond_names, dtype=str), meta=np.asarray(json.dumps(self.header)))
+                            cond_names=np.asarray(self.cond_names, dtype=str), meta=np.asarray(json.dumps(self.header)),
+                            **{f"x_{k}": _stack_x(v) for k, v in self.x.items()})
         tmp.replace(path)
         self.frames_written += len(self.obs)
         self._clear()
@@ -114,6 +128,11 @@ class DatasetWriter:
         self.flush()
         if index:
             index_dataset(self.root)
+
+
+def _stack_x(col: list) -> np.ndarray:
+    a = np.stack(col).astype(np.float32)
+    return a[:, 0] if a.shape[1] == 1 else a
 
 
 def _shard_meta(z) -> dict:
@@ -184,6 +203,7 @@ class Dataset:
     t: np.ndarray
     conds: list[str]
     meta: dict
+    x: dict = field(default_factory=dict)       # optional extras present in every shard (x_<name> -> name)
 
     def __len__(self) -> int:
         return int(self.obs.shape[0])
@@ -206,6 +226,7 @@ def load_dataset(root) -> Dataset:
         raise C.ContractError(p, "dataset")
     conds = list(meta["conds"])
     parts: dict[str, list] = {k: [] for k in ("obs", "act_teacher", "act_exec", "ep", "cond", "done", "t")}
+    xs: dict[str, list] | None = None
     for row in meta["shards"]:
         with np.load(root / row["file"], allow_pickle=False) as z:
             names = z["cond_names"].tolist()
@@ -213,8 +234,17 @@ def load_dataset(root) -> Dataset:
             for k in parts:
                 v = z[k]
                 parts[k].append(remap[v] if k == "cond" else v)
+            keys = {k[2:] for k in z.files if k.startswith("x_")}
+            if xs is None:
+                xs = {k: [] for k in keys}
+            for k in list(xs):                 # keep only extras that every shard has
+                if k in keys:
+                    xs[k].append(z[f"x_{k}"])
+                else:
+                    del xs[k]
     arr = {k: np.concatenate(v) for k, v in parts.items()}
-    return Dataset(conds=conds, meta=meta, **arr)
+    x = {k: np.concatenate(v) for k, v in (xs or {}).items()}
+    return Dataset(conds=conds, meta=meta, x=x, **arr)
 
 
 # ---------------------------------------------------------------------------------------------- recorder
@@ -230,10 +260,11 @@ class DatasetRecorder:
 
     def __init__(self, writer: DatasetWriter, path, corridor, event: str, vehicle=None, model_params: dict | None = None,
                  estimator: str | None = "st", cond: str = "nominal", ep: int = 0, teacher: str = "exec",
-                 record_stop: bool = False):
+                 record_stop: bool = False, features=None):
         from estimator import StateEstimator, estimator_config
         self.writer, self.path, self.corridor = writer, path, corridor
         self.teacher, self.record_stop = teacher, record_stop
+        self.features = features      # optional: features.frame(seen, obs_true, a_exec_prev_hist, driver_log) -> dict
         self.cond, self.ep = cond, int(ep)
         self.hist = C.ObsHistory(event=event)
         C.event_index(event)
@@ -249,6 +280,8 @@ class DatasetRecorder:
 
     def on_episode_start(self, start_pose=None) -> None:
         self.stopped = False
+        if self.features is not None:
+            self.features.reset()
 
     def on_phase(self, phase: str) -> None:
         if phase == "stop":
@@ -269,12 +302,15 @@ class DatasetRecorder:
             sh = shadows[self.teacher]
             a_t = None if sh is None else C.command_to_action(sh)     # None: the shadow had no command
         stop = self.stopped or bool((driver_log or {}).get("stop_mode", False))
+        extra = self.features.frame(seen, obs_true, x, driver_log) if self.features is not None else None
         if a_t is not None and (self.record_stop or not stop):
-            self.writer.add(x, a_t, a_exec, float(t))
+            self.writer.add(x, a_t, a_exec, float(t), extra=extra)
             self.frames += 1
         else:
             self.skipped += 1
         self.hist.push(a_exec)
+        if self.features is not None:
+            self.features.executed(a_exec)
         if self.est is not None:
             self.est.commit(cmd)
 

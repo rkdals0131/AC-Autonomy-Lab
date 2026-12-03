@@ -29,7 +29,7 @@ except ImportError:      # pragma: no cover
     HAVE_TORCH = False
 
 
-def synthetic_dataset(root: Path, episodes: int = 12, frames: int = 150, seed: int = 0) -> Path:
+def synthetic_dataset(root: Path, episodes: int = 12, frames: int = 150, seed: int = 0, hidden_state=False) -> Path:
     """Random contract observations; the label is a fixed smooth function of a few inputs."""
     rng = np.random.default_rng(seed)
     w = D.DatasetWriter(root, teacher="synthetic", obs_source="estimator:st", prefix="t")
@@ -39,9 +39,13 @@ def synthetic_dataset(root: Path, episodes: int = 12, frames: int = 150, seed: i
         ey = x[:, C.OBS_PREVIEW_AT + 5 * 6]            # e_y at 7 m
         steer = np.tanh(0.3 * ey)
         lng = np.tanh(0.1 * (15.0 - x[:, 0]))
+        h = rng.normal(size=frames).astype(np.float32)        # a 'hidden teacher state' the obs does not carry
+        if hidden_state:
+            lng = np.tanh(lng + 0.8 * h)
         for k in range(frames):
             a = [steer[k], lng[k]]
-            w.add(x[k], a, a, t=k / 60.0)
+            ex = {"rerr": h[k], "hist": np.full(14, 0.1 * k, np.float32)} if hidden_state else None
+            w.add(x[k], a, a, t=k / 60.0, extra=ex)
         w.end_episode()
     w.close(index=True)
     return root
@@ -213,6 +217,171 @@ class TestTraining(unittest.TestCase):
             self.assertEqual(len(got), r["frames"])
             self.assertEqual(got.conds, ["default/loc mid"])
             self.assertFalse(np.allclose(got.act_teacher, got.act_exec))   # labels = teacher, not the student
+            for k in ("af", "ar", "beta", "rerr", "af_f", "hist", "t_ie", "t_alpha_f", "t_thr", "true_af"):
+                self.assertIn(k, got.x)
+            self.assertFalse(np.all(got.x["t_alpha_f"] == 0.0))
+            # validation mode: the student alone, nothing recorded
+            v = K.run_job({**job, "student_only": True, "root": None})
+            self.assertEqual(v["frames"], 0)
+            self.assertIn(v["status"], ("ok", "dnf", "off", "timeout", "stuck", "spin"))
+
+
+class TestExtras(unittest.TestCase):
+    def test_extras_round_trip_and_missing_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = D.DatasetWriter(Path(d), teacher="s", obs_source="estimator:st", prefix="t")
+            w.begin_episode(0, "nominal")
+            x = np.zeros(C.OBS_SIZE, np.float32)
+            w.add(x, [0, 0], [0, 0])                                   # no extras yet
+            w.add(x, [0, 0], [0, 0], extra={"af": 1.5, "hist": [1.0, 2.0]})
+            w.add(x, [0, 0], [0, 0], extra={"af": 2.5})              # hist missing
+            w.end_episode()
+            w.close(index=True)
+            ds = D.load_dataset(Path(d))
+            self.assertEqual(set(ds.x), {"af", "hist"})
+            np.testing.assert_array_equal(ds.x["af"][1:], [1.5, 2.5])
+            self.assertTrue(np.isnan(ds.x["af"][0]))
+            self.assertEqual(ds.x["hist"].shape, (3, 2))
+            self.assertTrue(np.all(np.isnan(ds.x["hist"][[0, 2]])))
+
+    def test_feature_builder(self):
+        from policy import features as F
+        from types import SimpleNamespace
+        veh = SimpleNamespace(max_wheel_steer_rad=0.3, wheelbase_m=1.6)
+        fb = F.FeatureBuilder(veh)
+        fb.executed((0.5, 0.2))
+        x = np.zeros(C.OBS_SIZE, np.float32)
+        x[C.OBS_PREVIEW_AT + 2] = 0.1                                 # kappa at the car
+        seen = SimpleNamespace(vx=10.0, vy=0.2, yaw_rate=0.3)
+        d = fb.frame(seen, SimpleNamespace(slip_angle_deg=[1, 3, 2, 2]), x, {"t_ie": 0.4})
+        self.assertAlmostEqual(d["rerr"], 0.3 - 10.0 * 0.1, places=5)
+        self.assertGreater(d["af"], 0.0)                              # steer 0.15 rad beats the yaw-rate term
+        self.assertEqual(d["true_af"], 2.0)
+        self.assertEqual(d["t_ie"], 0.4)
+        self.assertEqual(d["hist"].shape, (2 * (F.N_HIST_X - C.N_HIST),))
+        self.assertEqual(len(fb.vector(seen, x, ("slip", "hist10"))), F.group_width(("slip", "hist10")))
+
+
+@unittest.skipUnless(HAVE_TORCH, "torch / onnxruntime missing")
+class TestStabilizers(unittest.TestCase):
+    def test_recency_ensemble_checkpoints(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = synthetic_dataset(Path(d) / "a", episodes=4, frames=60, seed=1)
+            b = synthetic_dataset(Path(d) / "b", episodes=4, frames=60, seed=2)
+            ds = T.load_many([str(a), str(b)])
+            np.testing.assert_array_equal(np.unique(ds.x["_src"]), [0, 1])
+            cfg = T.TrainConfig(hidden=(16,), epochs=4, batch=64, device="cpu", threads=1, val_frac=0.25,
+                                recency=0.5, ensemble=3, checkpoints=(2,))
+            net, mean, std, rep, ck = T.train_full(ds, cfg, verbose=False)
+            self.assertEqual(sorted(ck), [2])
+            self.assertEqual(len(net.members), 3)
+            path, par = T.export_policy(net, mean, std, "ens", ds, rep, out_dir=Path(d) / "m", verbose=False)
+            self.assertTrue(par["ok"])
+            path2, par2 = T.export_policy(ck[2], mean, std, "ens_e2", ds, rep, out_dir=Path(d) / "m",
+                                          verbose=False)
+            self.assertTrue(par2["ok"])
+
+    def test_extra_inputs_recover_hidden_state(self):
+        """The label depends on a value only the extras carry: the extra-input model fits it, the v1 one cannot."""
+        from policy import features as F
+        with tempfile.TemporaryDirectory() as d:
+            root = synthetic_dataset(Path(d) / "h", episodes=12, frames=150, hidden_state=True)
+            ds = T.load_many([str(root)])
+            base = T.TrainConfig(hidden=(32, 32), epochs=25, batch=256, lr=3e-3, device="cpu", threads=1,
+                                 val_frac=0.25)
+            from dataclasses import replace
+            _, _, _, r0 = T.train(ds, base, verbose=False)
+            net, mean, std, r1 = T.train(ds, replace(base, extra=("rerr",)), verbose=False)
+            self.assertLess(r1["final"]["val_rmse_long"], 0.6 * r0["final"]["val_rmse_long"])
+            path, par = T.export_policy(net, mean, std, "x", ds, r1, out_dir=Path(d) / "m", verbose=False)
+            self.assertTrue(par["ok"])
+            meta = C.read_onnx_metadata(path)
+            self.assertEqual(meta["contract"], F.X_CONTRACT)
+            self.assertEqual(int(meta["obs_size"]), C.OBS_SIZE + 1)
+            self.assertIn("policy.features:make", K.student_spec(str(path), "name=t,driver=trim"))
+
+
+    def test_action_semantics(self):
+        """rate labels from the executed history; the driver's slew limit / integration (train = deploy)."""
+        from types import SimpleNamespace
+        from policy import features as F
+        with tempfile.TemporaryDirectory() as d:
+            root = synthetic_dataset(Path(d) / "a", episodes=4, frames=40)
+            ds = T.load_many([str(root)])
+            ds.obs[:, C.OBS_HIST_AT] = 0.0
+            ds.act_teacher[:3, 0] = [0.01, -0.5, 0.0]
+            y = T.action_labels(ds, T.TrainConfig(act_mode="rate", steer_rate=3.0))
+            np.testing.assert_allclose(y[:3, 0], [0.01 / (3.0 / 60.0), -1.0, 0.0], rtol=1e-5)
+            with self.assertRaises(ValueError):
+                T.action_labels(ds, T.TrainConfig(act_mode="rate"))
+            cfg = T.TrainConfig(hidden=(8,), epochs=1, device="cpu", threads=1, act_mode="rate", steer_rate=3.0)
+            net, mean, std, rep = T.train(ds, cfg, verbose=False)
+            path, par = T.export_policy(net, mean, std, "r", ds, rep, out_dir=Path(d) / "m", verbose=False)
+            self.assertTrue(par["ok"])
+            meta = C.read_onnx_metadata(path)
+            self.assertEqual((meta["contract"], meta["act_mode"]), (F.X_CONTRACT, "rate"))
+            veh = SimpleNamespace(max_wheel_steer_rad=0.3, wheelbase_m=1.6)
+            drv = F.XPolicyDriver(path, None, veh)
+            drv.hist.actions[0] = (0.2, 0.0)
+            np.testing.assert_allclose(drv.shape_action([1.0, 0.3]), [0.25, 0.3])
+            np.testing.assert_allclose(drv.shape_action([-0.5, 0.3]), [0.175, 0.3])
+            drv.act_mode = "abs"
+            np.testing.assert_allclose(drv.shape_action([1.0, 0.3]), [0.25, 0.3])
+            np.testing.assert_allclose(drv.shape_action([0.21, 0.3]), [0.21, 0.3])
+
+
+class TestActuatorDR(unittest.TestCase):
+    PROFILE = REPO / "docs" / "profiles" / "fs_eps_example.json"
+
+    @unittest.skipUnless((REPO / "apps" / "laplab" / "actuator.py").exists() and PROFILE.exists(),
+                         "actuator.py / example vehicle profile not present")
+    def test_actuator_draw_in_the_plant(self):
+        """--act-profile: one dr draw per episode goes into the DynEnv model and the shard header."""
+        with tempfile.TemporaryDirectory() as d:
+            spec = K.EpisodeSpec(ep=3, model="default", cond="nominal", seed=K.SEED0 + 3,
+                                 event="skidpad:skidpad_std:ksae")
+            job = {"spec": spec.__dict__, "teacher": "name=t,driver=trim,transitions=clothoid", "est": "st",
+                   "root": str(Path(d) / "a"), "prefix": "x", "beta": 1.0, "act_profile": str(self.PROFILE)}
+            r = K.run_job(job)
+            self.assertGreater(r["frames"], 10)
+            D.index_dataset(Path(d) / "a")
+            hdr = json.loads(str(np.load(next((Path(d) / "a").glob("shard_*.npz")))["meta"]))
+            self.assertIn("steer.rate_max", hdr["act_draw"])
+
+
+class TestLayouts(unittest.TestCase):
+    """Generated FS layouts (tools/trackgen in memory) for the layout distribution."""
+
+    def test_ids_split_and_sets(self):
+        from policy import layouts as LY
+        self.assertEqual(LY.parse("gen-skid-12"), ("skid", 12))
+        self.assertEqual(LY.split_of("gen-endu-3"), "train")
+        self.assertEqual(LY.split_of(f"gen-skid-{LY.HELDOUT_SEED0}"), "heldout")
+        ev = LY.parse_layouts("skid=2,endu=1")
+        self.assertEqual(ev, ["skidpad:gen-skid-0:ksae", "circuit:gen-endu-0", "skidpad:gen-skid-1:ksae"])
+        sets = LY.val_sets("skid=40", n_train=4, n_heldout=3)
+        self.assertEqual([x[0] for x in sets], ["skid_train", "skid_heldout"])
+        self.assertTrue(all(LY.split_of(e.split(":")[1]) == "heldout" for e in sets[1][1]))
+        t = LY.resolve_teacher("trim")
+        self.assertIn("driver=trim", LY.teacher_for(t, "circuit:gen-endu-1"))
+        self.assertEqual(LY.teacher_for("name=x,driver=trim", "skidpad:a:b"), "name=x,driver=trim")
+        with self.assertRaises(KeyError):
+            LY.teacher_for({"skidpad": "x"}, "circuit:gen-endu-1")
+        self.assertEqual(set(K.student_spec("m.onnx", t)), {"skidpad", "circuit"})
+
+    @unittest.skipUnless((REPO / "tools" / "trackgen" / "layouts.py").exists(), "tools/trackgen missing")
+    def test_generated_courses(self):
+        from dynenv import DynEnv, default_params
+        from policy import layouts as LY
+        veh = DynEnv(default_params()).vehicle
+        a, b = LY.lab_json("gen-skid-5"), LY.lab_json("gen-skid-6")
+        self.assertEqual(a["meta"]["generated"]["seed"], 5)
+        self.assertNotEqual(a["cones"][0], b["cones"][0])          # randomized
+        c = LY.course("gen-skid-5", veh, event="skidpad", scoring="ksae")
+        self.assertEqual(type(c).__name__, "SkidpadCourse")
+        c = LY.course("gen-endu-1", veh, event="circuit")
+        self.assertEqual(type(c).__name__, "CircuitCourse")
+        self.assertGreater(c.length, 300.0)
 
 
 if __name__ == "__main__":
