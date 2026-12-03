@@ -15,6 +15,14 @@ Validation (held-out data): per-wheel force R^2, load R^2, open-loop rollouts fr
 steady-state cornering map, and optionally closed-loop replays of logged tuning trials (PathDriver in DynEnv on
 the same course) compared with the game's results.
 Outputs: the model JSON (parameters + meta + validation) and a markdown report next to it.
+
+--structured (format laplab-dynenv/2, the "v2" fit): the input delays are fixed at the measured transport delay
+(1 frame, docs/07 section 7) and what the fitted 2-frame delay absorbed is modelled physically instead: a
+steering compliance lag (from the logged wheel angles), a lateral tyre relaxation length (rollout fit), and a
+lateral speed grip term mu_y (1 + k vx^2) fitted with the tyres from the per-wheel forces (rear shares the
+front's k: the rear never reaches its peak at speed). --limit-session then calibrates k (both axles) on the
+circle-ramp limit table of an identification session (bridge/recordings/sysid/<session>), the same maneuvers
+gapeval uses.
 """
 from __future__ import annotations
 
@@ -31,8 +39,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from dynenv import (FORMAT, DynEnv, DynModel, State, TyreVec, default_params, mf_b_for_peak,  # noqa: E402
-                    save_params, tyre_eval)
+from dynenv import (FORMAT, FORMAT_V2, DynEnv, DynModel, State, TyreVec, default_params,  # noqa: E402
+                    mf_b_for_peak, save_params, tyre_eval, uses_v2)
 
 REPO = Path(__file__).resolve().parents[2]
 FRAME = 1.0 / 60.0
@@ -236,6 +244,54 @@ def fit_steering(datas: list[dict]) -> dict:
             "_wheel_deg_at_full_lock": round(math.degrees(co[0] + co[2]), 3)}
 
 
+def _lag(x: np.ndarray, seg: np.ndarray, a: np.ndarray | float) -> np.ndarray:
+    o = x.copy()
+    a = np.broadcast_to(np.asarray(a, float), x.shape[:1])
+    for i in range(1, len(x)):
+        if seg[i] == seg[i - 1]:
+            o[i] = o[i - 1] + a[i] * (x[i] - o[i - 1])
+    return o
+
+
+def fit_steering_compliance(datas: list[dict], delay: int = 1, v_full: float = 2.0,
+                            taus=(0.0, 0.004, 0.008, 0.010, 0.012, 0.014, 0.016, 0.020)) -> dict:
+    """Steering map with the transport delay fixed and a first-order lag of the wheel angle while moving
+    (time constant tau * min(1, |vx| / v_full)): logged FL/FR wheel angle vs lag(poly(cmd delayed)). The lag is
+    linear, so lag(poly(u)) = a1 lag(u) + a2 lag(u^2) + a3 lag(u^3): least squares per tau on a grid.
+    The model applies the lag per sub-step; the frame-level filter here uses the same per-frame decay."""
+    best = None
+    rows = {}
+    for tau in taus:
+        U, A = [], []
+        for d in datas:
+            u = np.nan_to_num(d["cmd_steer"])
+            seg = d["seg"]
+            ud = np.r_[np.zeros(delay), u[:len(u) - delay]] if delay else u
+            sd = np.r_[np.full(delay, -9), seg[:len(seg) - delay]] if delay else seg
+            if tau > 0:
+                te = tau * np.clip(np.abs(d["vx"]) / v_full, 0.0, 1.0)
+                h = FRAME / 5.0
+                a = np.where(te > 1e-6, 1.0 - (1.0 - np.minimum(1.0, h / np.maximum(te, 1e-6))) ** 5, 1.0)
+            else:
+                a = 1.0
+            feats = np.stack([_lag(ud ** k, seg, a) for k in (1, 2, 3)], 1)
+            m = d["train"] & (sd == seg) & (seg >= 0) & np.isfinite(d["w_steering_angle_rad"][:, :2]).all(1)
+            U.append(feats[m])
+            A.append(d["w_steering_angle_rad"][m, :2])
+        U, A = np.concatenate(U), np.concatenate(A)
+        M = np.vstack([U, U * np.array([1.0, -1.0, 1.0])])
+        y = np.r_[A[:, 0], A[:, 1]]
+        co = np.linalg.lstsq(M, y, rcond=None)[0]
+        rms = float(np.sqrt(np.mean((y - M @ co) ** 2)))
+        rows[f"{tau * 1000:.0f}ms"] = round(math.degrees(rms), 4)
+        if best is None or rms < best[0]:
+            best = (rms, tau, co)
+    rms, tau, co = best
+    return {"poly_fl": [float(c) for c in co], "delay_frames": int(delay), "compliance_tau_s": float(tau),
+            "compliance_v_full": float(v_full), "_fit_rms_deg": round(math.degrees(rms), 4),
+            "_rms_by_tau_deg": rows, "_wheel_deg_at_full_lock": round(math.degrees(co[0] + co[2]), 3)}
+
+
 def fit_pedal_delay(datas: list[dict]) -> int:
     best = None
     for delay in (0, 1, 2, 3):
@@ -255,6 +311,9 @@ def fit_pedal_delay(datas: list[dict]) -> int:
 TYRE_KEYS = ["mu_y", "ls_y", "alpha_pk_deg", "c_y", "e_y", "mu_x", "ls_x", "kappa_pk", "c_x", "e_x", "mu_x_drive"]
 TYRE_LO = [0.5, 0.2, 2.0, 1.05, -4.0, 0.5, 0.2, 0.02, 1.05, -4.0, 0.7]
 TYRE_HI = [3.5, 1.3, 25.0, 1.95, 0.9, 3.5, 1.3, 0.8, 1.95, 0.9, 1.3]
+
+
+V2_LO, V2_HI = -3.0e-4, 6.0e-4      # bounds of the lateral speed grip coefficient (1/(m/s)^2)
 
 
 def tyre_samples(datas, part: str, axle: int, max_n: int = 0, seed: int = 0):
@@ -288,15 +347,17 @@ def tyre_samples(datas, part: str, axle: int, max_n: int = 0, seed: int = 0):
     return out
 
 
-def tyre_from_vec(x, fz_ref) -> dict:
-    t = {k: float(v) for k, v in zip(TYRE_KEYS, x)}
+def tyre_from_vec(x, fz_ref, keys=TYRE_KEYS) -> dict:
+    t = {k: float(v) for k, v in zip(keys, x)}
     t["fz_ref"] = float(fz_ref)
     return t
 
 
 def tyre_predict(t: dict, smp: dict):
     tv = TyreVec.from_axle(t)
-    fl, ft, _ = tyre_eval(smp["alpha"], smp["kappa"], smp["fz"], smp["grip"], tv)
+    k = float(t.get("mu_y_v2", 0.0) or 0.0)
+    gy = np.maximum(1.0 + k * smp["v"] ** 2, 0.2) if k != 0.0 else None
+    fl, ft, _ = tyre_eval(smp["alpha"], smp["kappa"], smp["fz"], smp["grip"], tv, gy)
     return fl, ft
 
 
@@ -344,16 +405,22 @@ def fit_slip_obs(datas, v_eps: float = 1.0) -> dict:
 
 
 def fit_tyre_axle(datas, axle: int, fz_ref: float, x0: dict | None = None,
-                  shared_lat_shape: dict | None = None) -> tuple[dict, dict]:
+                  shared_lat_shape: dict | None = None, speed_grip: bool | float = False) -> tuple[dict, dict]:
     """shared_lat_shape: take alpha_pk, C_y, E_y from this axle (same tyre construction; the rear never runs past
-    its peak in the data, so its own peak would be an extrapolation)."""
+    its peak in the data, so its own peak would be an extrapolation).
+    speed_grip: True fits the lateral speed grip mu_y_v2 too (format /2); a number fixes it (shared value)."""
     from scipy.optimize import least_squares
     smp = tyre_samples(datas, "train", axle, max_n=60000)
-    x = np.array([(x0 or {}).get(k, v) for k, v in zip(TYRE_KEYS, [1.5, 0.75, 7.0, 1.4, -0.5, 1.5, 0.75, 0.1,
-                                                                     1.5, 0.0, 1.0])])
-    free = [i for i, k in enumerate(TYRE_KEYS) if not (shared_lat_shape and k in SHAPE_Y)]
+    keys = list(TYRE_KEYS) + (["mu_y_v2"] if speed_grip is not False else [])
+    x = np.array([(x0 or {}).get(k, v) for k, v in zip(keys, [1.5, 0.75, 7.0, 1.4, -0.5, 1.5, 0.75, 0.1,
+                                                              1.5, 0.0, 1.0, 0.0])])
+    shared = set(SHAPE_Y) if shared_lat_shape else set()
+    if speed_grip is not False and speed_grip is not True:
+        x[keys.index("mu_y_v2")] = float(speed_grip)
+        shared.add("mu_y_v2")
+    free = [i for i, k in enumerate(keys) if k not in shared]
     if shared_lat_shape:
-        for i, k in enumerate(TYRE_KEYS):
+        for i, k in enumerate(keys):
             if k in SHAPE_Y:
                 x[i] = shared_lat_shape[k]
     sl = 1.0 / max(np.std(smp["fl"]), 1.0)
@@ -369,19 +436,22 @@ def fit_tyre_axle(datas, axle: int, fz_ref: float, x0: dict | None = None,
     ak, aa = np.abs(smp["kappa"]), np.abs(smp["alpha"])
     wl = 1.0 + 3.0 * ((ak > 0.06) & (ak < 0.6))
     wt = 1.0 + 3.0 * ((aa > math.radians(5.0)) & (aa < math.radians(12.0)))
+    if speed_grip is True:   # the few fast near-peak samples identify the speed term: weight them up
+        wt = wt * (1.0 + 3.0 * ((smp["v"] > 16.0) & (aa > math.radians(4.0))))
 
     def res(xf):
-        fl, ft = tyre_predict(tyre_from_vec(full(xf), fz_ref), smp)
+        fl, ft = tyre_predict(tyre_from_vec(full(xf), fz_ref, keys), smp)
         return np.r_[(fl - smp["fl"]) * sl * wl, (ft - smp["ft"]) * st * wt]
 
-    lo, hi = np.array(TYRE_LO)[free], np.array(TYRE_HI)[free]
+    lo_all, hi_all = list(TYRE_LO) + [V2_LO], list(TYRE_HI) + [V2_HI]
+    lo, hi = np.array(lo_all[:len(keys)])[free], np.array(hi_all[:len(keys)])[free]
     sol = least_squares(res, np.clip(x[free], lo, hi), bounds=(lo, hi), loss="soft_l1", f_scale=0.3, max_nfev=400,
                         x_scale="jac")
-    t = tyre_from_vec(full(sol.x), fz_ref)
+    t = tyre_from_vec(full(sol.x), fz_ref, keys)
     fl, ft = tyre_predict(t, smp)
     info = {"n": len(smp["fz"]), "r2_long_train": round(r2(smp["fl"], fl), 4),
             "r2_lat_train": round(r2(smp["ft"], ft), 4), "nfev": int(sol.nfev)}
-    return {k: round(v, 5) for k, v in t.items()}, info
+    return {k: (round(v, 8) if k == "mu_y_v2" else round(v, 5)) for k, v in t.items()}, info
 
 
 def fit_drag(datas, mass: float, steer: dict) -> dict:
@@ -602,6 +672,11 @@ def simulate(params: dict, datas, starts, horizon_f: int):
     s.ay_f = np.array([datas[di]["acc"][i, 1] for di, i in starts])
     s.gear_on = g("gear") >= 1
     s.thr_f = g("throttle")
+    if model.steer_tau > 0.0:      # format /2 lag states start at the logged wheel angles / slip angles
+        wa = np.array([np.nan_to_num(datas[di]["w_steering_angle_rad"][i]) for di, i in starts])
+        s.delta_c = np.c_[wa[:, :2], np.zeros((B, 2))]
+    if model.relax_on:
+        s.alpha_rel = np.array([np.nan_to_num(datas[di]["alpha"][i]) for di, i in starts])
     keys = ("x", "y", "yaw", "vx", "vy", "r")
     pred = {k: np.zeros((B, horizon_f + 1)) for k in keys}
     true = {k: np.zeros((B, horizon_f + 1)) for k in keys}
@@ -671,6 +746,183 @@ def with_values(params: dict, values: dict) -> dict:
     return p
 
 
+TRANSIENT_KINDS = ("step_steer", "ramp_steer", "steer_chirp", "steer_prbs", "sine_dwell", "lane_change")
+
+
+def transient_starts(datas, part: str, horizon_f: int, every_f: int = 6, max_n: int = 400, seed: int = 5):
+    """Rollout starts inside steering-transient maneuvers (maneuvers.py / sysid_catalog.py labels)."""
+    st = rollout_starts(datas, part, horizon_f, every_f, max_n=0, seed=seed, min_speed=3.0)
+    st = [(di, i) for di, i in st if "man_kind" in datas[di] and datas[di]["man_kind"][i] in TRANSIENT_KINDS
+          and datas[di]["man_kind"][i + horizon_f] == datas[di]["man_kind"][i]]
+    if max_n and len(st) > max_n:
+        rng = np.random.default_rng(seed)
+        st = [st[k] for k in sorted(rng.choice(len(st), size=max_n, replace=False))]
+    return st
+
+
+def fit_rollout_structured(params: dict, datas, horizon_s: float = 1.0, n_starts: int = 400,
+                           relax_grid=(0.0, 0.1, 0.2, 0.3, 0.45, 0.6), min_transient: int = 50) -> tuple[dict, dict]:
+    """Format /2: the delays stay at the transport delay (1 frame).
+    Relaxation length (both axles): when the data has at least `min_transient` start points in steering-transient
+    maneuvers (step / ramp / chirp / PRBS / sine-dwell / lane change), it is chosen on those alone (0.5 s rollouts:
+    the relaxation length shows in the transient response; long rollouts from fast steady corners otherwise
+    dominate the loss), then lf and Iz by the general 1 s rollout loss. Without such data: grid, then lf, Iz and
+    the relaxation length together (Nelder-Mead)."""
+    from scipy.optimize import minimize
+    H = int(round(horizon_s / FRAME))
+    starts = rollout_starts(datas, "train", H, every_f=15, max_n=n_starts, seed=1, min_speed=3.0)
+    Ht = int(round(0.5 / FRAME))
+    tstarts = transient_starts(datas, "train", Ht)
+    use_t = len(tstarts) >= min_transient
+    info = {"starts": len(starts), "horizon_s": horizon_s, "relax_grid": {}, "transient_starts": len(tstarts),
+            "relax_from": "transient maneuvers (0.5 s)" if use_t else "general rollouts"}
+
+    def loss_of(p, st=starts, h=H):
+        pr, tr = simulate(p, datas, st, h)
+        return rollout_loss(pr, tr)
+
+    for sg in relax_grid:
+        pv = with_values(params, {"tyre_front.relax_m": sg, "tyre_rear.relax_m": sg})
+        info["relax_grid"][str(sg)] = round(loss_of(pv, tstarts, Ht) if use_t else loss_of(pv), 3)
+    sg0 = float(min(relax_grid, key=lambda k: info["relax_grid"][str(k)]))
+    if use_t:        # refine on the transient set: parabola through the best grid point and its neighbours
+        g = sorted(relax_grid)
+        k = g.index(sg0)
+        if 0 < k < len(g) - 1:
+            xs = np.array(g[k - 1:k + 2])
+            ys = np.array([info["relax_grid"][str(v)] for v in xs])
+            a, b, _ = np.polyfit(xs, ys, 2)
+            if a > 0:
+                sg0 = float(np.clip(-b / (2 * a), xs[0], xs[-1]))
+        params = with_values(params, {"tyre_front.relax_m": round(sg0, 4), "tyre_rear.relax_m": round(sg0, 4)})
+        names = ["chassis.lf", "chassis.iz"]
+        x0 = np.array([params["chassis"]["lf"], params["chassis"]["iz"]])
+        scale = np.array([0.05, 40.0])
+        lo, hi = np.array([0.55, 40.0]), np.array([1.0, 500.0])
+    else:
+        names = ["chassis.lf", "chassis.iz", "tyre_front.relax_m"]
+        x0 = np.array([params["chassis"]["lf"], params["chassis"]["iz"], sg0])
+        scale = np.array([0.05, 40.0, 0.1])
+        lo, hi = np.array([0.55, 40.0, 0.0]), np.array([1.0, 500.0, 1.0])
+    nd = len(names)
+
+    def f(z):
+        x = np.clip(x0 + z * scale, lo, hi)
+        v = dict(zip(names, x))
+        if "tyre_front.relax_m" in v:
+            v["tyre_rear.relax_m"] = v["tyre_front.relax_m"]
+        return loss_of(with_values(params, v))
+
+    t0 = time.time()
+    sol = minimize(f, np.zeros(nd), method="Nelder-Mead",
+                   options={"xatol": 0.02, "fatol": 2e-3, "maxfev": 160,
+                            "initial_simplex": np.vstack([np.zeros(nd), np.eye(nd)])})
+    x = np.clip(x0 + sol.x * scale, lo, hi)
+    fitted = {k: float(v) for k, v in zip(names, x)}
+    if "tyre_front.relax_m" in fitted:
+        fitted["tyre_rear.relax_m"] = fitted["tyre_front.relax_m"]
+    else:
+        fitted["tyre_front.relax_m"] = fitted["tyre_rear.relax_m"] = sg0
+    p_new = with_values(params, {k: round(v, 4) for k, v in fitted.items()})
+    info.update({"loss_initial": round(float(f(np.zeros(nd))), 3), "loss_final": round(float(sol.fun), 3),
+                 "nfev": int(sol.nfev), "seconds": round(time.time() - t0, 1),
+                 "fitted": {k: round(v, 4) for k, v in fitted.items()}, "delay_frames": 1})
+    return p_new, info
+
+
+def limit_table_game(session: str) -> dict:
+    """Game circle-ramp limit table of an identification session (gapeval's definition), at every circle radius
+    the session has (campaign sessions add large circles to gapeval's 8 / 12 / 20 / 35 m)."""
+    import gapeval as ge
+    sdir = Path(session) if Path(session).is_dir() else ge.SYSID / session
+    runs = [json.loads(l) for l in (sdir / "runs.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    meta = json.loads((sdir / "meta.json").read_text(encoding="utf-8"))
+    radii = sorted({float(r["params"]["r"]) for r in runs if r.get("kind") == "circle" and r.get("status") == "ok"
+                    and r.get("ay_max")})
+    return {"game": ge.game_limit_table(runs, radii or ge.DEFAULT_RADII), "area": meta.get("area")}
+
+
+def _limit_job(job):
+    import maneuvers as mv
+    params, area_d, mp = job
+    env = DynEnv(copy.deepcopy(params))
+    rec = mv.run_maneuver(env, mv.make("circle", **mp), mv.Area(**area_d), env.vehicle, mv.RunConfig(traj_hz=0.0))
+    return float(mp["r"]), rec["status"], rec["ay_max"]
+
+
+def model_limit_table(params: dict, lt: dict, workers: int = 4) -> dict[float, float]:
+    """Model limit lateral acceleration per radius: the game's circle maneuvers driven in DynEnv (median)."""
+    from lowprio import low_priority_pool
+    seen, jobs = set(), []
+    for R, g in lt["game"].items():
+        for prm in g["params"]:
+            if (prm["r"], prm["dir"]) not in seen:     # repeats of a run are identical in DynEnv
+                seen.add((prm["r"], prm["dir"]))
+                jobs.append((params, lt["area"], prm))
+    with low_priority_pool(workers) as ex:
+        res = list(ex.map(_limit_job, jobs))
+    out = {}
+    for R in lt["game"]:
+        ok = [a for r, st, a in res if abs(r - R) < 1e-6 and st == "ok"] or [a for r, st, a in res if abs(r - R) < 1e-6]
+        out[R] = float(np.median(ok)) if ok else float("nan")
+    return out
+
+
+def calibrate_speed_grip(params: dict, session: str, workers: int = 4, log=print) -> tuple[dict, dict]:
+    """Calibrates the lateral limit on the game's limit table: a common scale c of the peak (mu_y and alpha_pk
+    together, both axles: same cornering stiffness) and the speed coefficient k (both axles), by least squares on
+    the limit lateral acceleration at every radius (two unknowns, four radii). Small changes only (c within +-5 %)."""
+    lt = limit_table_game(session)
+    radii = sorted(lt["game"])
+    g = np.array([lt["game"][R]["ay_med"] for R in radii])
+    base_f, base_r = params["tyre_front"]["mu_y"], params["tyre_rear"]["mu_y"]
+    apk_f, apk_r = params["tyre_front"]["alpha_pk_deg"], params["tyre_rear"]["alpha_pk_deg"]
+    k0 = float(params["tyre_front"].get("mu_y_v2", 0.0) or 0.0)
+    hist = []
+
+    def p_of(z):
+        c, k = 1.0 + 0.05 * float(z[0]), k0 + 1e-4 * float(z[1])
+        # c scales the peak friction and the peak slip angle together: the cornering stiffness (initial slope,
+        # well identified by the per-wheel forces and the rollouts) stays, only the limit moves
+        return with_values(params, {"tyre_front.mu_y": round(base_f * c, 5), "tyre_rear.mu_y": round(base_r * c, 5),
+                                    "tyre_front.alpha_pk_deg": round(apk_f * c, 5),
+                                    "tyre_rear.alpha_pk_deg": round(apk_r * c, 5),
+                                    "tyre_front.mu_y_v2": round(k, 8), "tyre_rear.mu_y_v2": round(k, 8)})
+
+    def res(z):
+        m = model_limit_table(p_of(z), lt, workers)
+        e = np.array([m[R] for R in radii]) - g
+        hist.append({"z": [round(float(v), 4) for v in z], "err": e.round(3).tolist()})
+        log(f"  limit calibration z {np.round(z, 3)} ay err {e.round(3)}")
+        return e
+
+    # Gauss-Newton with explicit finite steps (the limit of a maneuver is a step function of the parameters at
+    # small changes: scipy's relative steps would see a zero Jacobian); 2-3 iterations, damped
+    z = np.zeros(2)
+    e = res(z)
+    steps = np.array([0.4, 0.5])            # 2 % of mu_y, 5e-5 of the speed coefficient
+    for _ in range(3):
+        if np.max(np.abs(e)) < 0.1:
+            break
+        J = np.zeros((len(e), 2))
+        for j in range(2):
+            dz = np.zeros(2)
+            dz[j] = steps[j]
+            J[:, j] = (res(z + dz) - e) / steps[j]
+        dzn = np.linalg.solve(J.T @ J + 0.05 * np.eye(2), -J.T @ e)
+        z_new = np.clip(z + dzn, [-1.0, -3.0], [1.0, 4.0])
+        e_new = res(z_new)
+        if np.sum(e_new ** 2) >= np.sum(e ** 2):
+            break
+        z, e = z_new, e_new
+    best = min(hist, key=lambda h: float(np.sum(np.square(h["err"]))))
+    z = np.array(best["z"])
+    p = p_of(z)
+    return p, {"session": session, "radii": radii, "game_ay": g.round(3).tolist(), "steps": hist,
+               "mu_scale": round(1.0 + 0.05 * float(z[0]), 4), "speed_coef_change": round(1e-4 * float(z[1]), 8),
+               "final_err": best["err"]}
+
+
 def fit_rollout(params: dict, datas, horizon_s: float = 1.0, n_starts: int = 400,
                 fit_mu: bool = False) -> tuple[dict, dict]:
     """lf, Iz (and the delays) by multi-step rollout error. fit_mu also scales the axles' lateral friction: it
@@ -734,13 +986,13 @@ def validate_tyres(params, datas, part="test") -> dict:
         t = params["tyre_front" if axle == 0 else "tyre_rear"]
         wheels = ("FL", "FR") if axle == 0 else ("RL", "RR")
         for wi, wname in enumerate(wheels):
-            cols = {k: [] for k in ("alpha", "kappa", "fz", "grip", "fl", "ft")}
+            cols = {k: [] for k in ("alpha", "kappa", "fz", "grip", "fl", "ft", "v")}
             w = wi + 2 * axle
             for d in datas:
                 m = d[part] & (d["vx"] > 3.0) & (d["w_load_n"][:, w] > 30.0)
                 cols["alpha"].append(d["alpha"][m, w]); cols["kappa"].append(d["kappa"][m, w])
                 cols["fz"].append(d["w_load_n"][m, w]); cols["grip"].append(d["w_surface_grip"][m, w])
-                cols["fl"].append(d["fl"][m, w]); cols["ft"].append(d["ft"][m, w])
+                cols["fl"].append(d["fl"][m, w]); cols["ft"].append(d["ft"][m, w]); cols["v"].append(d["vx"][m])
             smp = {k: np.concatenate(v) for k, v in cols.items()}
             if len(smp["fz"]) < 10:
                 continue
@@ -847,9 +1099,9 @@ def _equilibrium(model: DynModel, v: float, radius: float, z: np.ndarray):
     t_w = np.array([[tf[0], tf[0], 0.5 * tr[0], 0.5 * tr[0]]]) - model.tb * brk
     kappa = np.zeros((1, 4))
     for _ in range(12):
-        fl, ft, dfl = model.tyre(alpha, kappa, fz)
+        fl, ft, dfl = model.tyre(alpha, kappa, fz, np.array([v]))
         kappa = np.clip(kappa + (t_w / model.R - fl) / np.maximum(dfl, 50.0), -0.5, 0.5)
-    fl, ft, _ = model.tyre(alpha, kappa, fz)
+    fl, ft, _ = model.tyre(alpha, kappa, fz, np.array([v]))
     fxb = fl * cd - ft * sd
     fyb = fl * sd + ft * cd
     drag = model.c_drag * v * v + model.f_roll
@@ -1020,6 +1272,13 @@ def write_report(params: dict, path: Path) -> None:
                  f"{t['ls_y']:.3f} x {t['ls_x']:.3f}, alpha_pk {t['alpha_pk_deg']:.2f} deg, kappa_pk {t['kappa_pk']:.3f}")
     L.append(f"- steering delay {params['steering']['delay_frames']} frame(s), pedal delay "
              f"{params['powertrain']['delay_frames']} frame(s)")
+    if uses_v2(params):
+        st = params["steering"]
+        L.append(f"- format {params.get('format')}: steering compliance tau {st.get('compliance_tau_s', 0) * 1000:.0f} ms, "
+                 f"relaxation length {params['tyre_front'].get('relax_m', 0)} m, lateral speed grip at 25 m/s "
+                 f"{100 * params['tyre_front'].get('mu_y_v2', 0) * 625:+.1f} % (front) / "
+                 f"{100 * params['tyre_rear'].get('mu_y_v2', 0) * 625:+.1f} % (rear)"
+                 + (f", residual {Path(params['residual']['file']).name}" if params.get("residual") else ""))
     L += ["", "## Validation (held-out data)", ""]
     if "tyre_r2" in v:
         L += ["### Per-wheel tyre forces (measured slip and load -> model force)", "",
@@ -1091,6 +1350,13 @@ def main(argv=None) -> int:
     ap.add_argument("--track-width", type=float, default=1.1, help="car geometry (m), front and rear, not fitted")
     ap.add_argument("--no-rollout-fit", action="store_true")
     ap.add_argument("--rollout-mu", action="store_true", help="rollout fit also scales the axles' lateral friction")
+    ap.add_argument("--structured", action="store_true",
+                    help="format /2: delays fixed at 1 frame + steering compliance, relaxation, speed grip")
+    ap.add_argument("--limit-session", default="",
+                    help="--structured: calibrate the speed grip on this sysid session's circle limit table")
+    ap.add_argument("--prior-car", default="",
+                    help="optional car data folder (plain INI/LUT, acdata.py): initial values for the tyre fit, Iz and "
+                         "the relaxation length; the fit stays data-driven")
     ap.add_argument("--rear-shape", choices=["shared", "free"], default="shared",
                     help="rear tyre lateral curve shape (peak slip, C, E): shared with the front, or fitted freely")
     args = ap.parse_args(argv)
@@ -1111,6 +1377,11 @@ def main(argv=None) -> int:
     else:
         params = default_params()
         info = {}
+        pri = {}
+        if args.prior_car:
+            import acdata
+            pri = acdata.priors(acdata.answer_key(args.prior_car))
+            info["priors_used"] = sorted(pri)
         st = fit_statics(datas)
         info["statics"] = st
         info["mass_checks"] = mass_checks(datas)
@@ -1123,9 +1394,12 @@ def main(argv=None) -> int:
         loads = fit_loads(datas)
         params["loads"] = loads
         log(f"loads {loads}")
-        params["steering"] = fit_steering(datas)
+        if args.structured:
+            params["steering"] = fit_steering_compliance(datas, delay=1)
+        else:
+            params["steering"] = fit_steering(datas)
         log(f"steering {params['steering']}")
-        params["powertrain"]["delay_frames"] = fit_pedal_delay(datas)
+        params["powertrain"]["delay_frames"] = 1 if args.structured else fit_pedal_delay(datas)
         so = fit_slip_obs(datas, params["sim"]["v_eps"])
         params["sim"].update({k: v for k, v in so.items() if not k.startswith("_")})
         info["slip_obs"] = so
@@ -1137,7 +1411,11 @@ def main(argv=None) -> int:
         R = float(np.median(np.concatenate([d["w_loaded_radius_m"][d["train"]].ravel() for d in datas])))
         for axle, key in ((0, "tyre_front"), (1, "tyre_rear")):
             shared = params["tyre_front"] if (axle == 1 and args.rear_shape == "shared") else None
-            t, ti = fit_tyre_axle(datas, axle, fz_ref=700.0, shared_lat_shape=shared)
+            sg: bool | float = False
+            if args.structured:
+                sg = True if axle == 0 else float(params["tyre_front"]["mu_y_v2"])
+            t, ti = fit_tyre_axle(datas, axle, fz_ref=700.0, shared_lat_shape=shared, speed_grip=sg,
+                                  x0=pri.get(key))
             ti["lateral_shape"] = "shared with front" if shared else "own"
             params[key] = t
             info[key] = ti
@@ -1151,7 +1429,22 @@ def main(argv=None) -> int:
         params["powertrain"], params["brakes"] = pt, br
         info["powertrain"] = {**pinfo, "lsd": lsd}
         log(f"powertrain J_f {pt['wheel_inertia_f']} J_r {pt['wheel_inertia_r']} brakes {br} lsd {lsd}")
-        if not args.no_rollout_fit:
+        if args.structured:
+            params["format"] = FORMAT_V2
+            if not args.no_rollout_fit:
+                if pri.get("iz"):
+                    params["chassis"]["iz"] = round(float(pri["iz"]), 2)
+                grid = (0.0, 0.1, 0.2, 0.3, 0.45, 0.6)
+                if pri.get("relax_m"):
+                    grid = tuple(sorted(set(grid) | {round(float(pri["relax_m"]), 3)}))
+                params, rinfo = fit_rollout_structured(params, datas, relax_grid=grid)
+                info["rollout_fit"] = rinfo
+                log(f"rollout fit (structured) {rinfo}")
+            if args.limit_session:
+                params, cinfo = calibrate_speed_grip(params, args.limit_session, workers=args.workers or 4, log=log)
+                info["limit_calibration"] = cinfo
+                log(f"limit calibration {cinfo['mu_scale']} {cinfo['final_err']}")
+        elif not args.no_rollout_fit:
             params, rinfo = fit_rollout(params, datas, fit_mu=args.rollout_mu)
             info["rollout_fit"] = rinfo
             log(f"rollout fit {rinfo}")

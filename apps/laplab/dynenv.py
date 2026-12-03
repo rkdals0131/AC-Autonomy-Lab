@@ -22,6 +22,17 @@ Model (all numpy, batch-vectorized so dynfit can roll out many start points at o
 - optional throttle response lag (powertrain.throttle_tau_s, default 0: the fit found it hurts closed-loop
   agreement of traction-control launches).
 
+Optional terms of format laplab-dynenv/2 (absent or zero = the /1 behaviour, bit for bit):
+- steering.compliance_tau_s: the wheel angle follows the applied angle with a first-order lag while the car moves
+  (full lag above steering.compliance_v_full, none at standstill): the game's wheel angle reaches ~76 % of a step
+  one frame after the command is applied when driving, 100 % when standing;
+- tyre_*.relax_m: lateral relaxation length; the slip angle the tyre force uses (and Obs.slip_angle_deg reports)
+  follows the geometric one like d alpha/dx = (alpha_geo - alpha) / sigma;
+- tyre_*.mu_y_v2: lateral friction rises with speed at constant load, mu_y * (1 + mu_y_v2 vx^2) (the reported
+  wheel loads already include the downforce, see loads.k_v2; the rest is a grip-vs-speed effect);
+- residual: a bounded MLP correction of (vx_dot, vy_dot, r_dot) per sub-step (ResidualMLP, numpy inference),
+  weights in a separate .npz next to the model ("residual": {"file": ...}).
+
 Sign conventions follow the game's logs: slip angle > 0 gives a positive (leftward) lateral force; slip ratio is
 (omega R - v_long) / |v_long|. Obs x, y are the rear-axle point (base_link); Obs.vy is reported at the point the
 game reports it (chassis "obs_vy_ref_m" ahead of the rear axle; the game's odom twist is not at base_link).
@@ -38,7 +49,10 @@ import numpy as np
 
 from driver import Command, Obs, VehicleInfo
 
-FORMAT = "laplab-dynenv/1"
+FORMAT = "laplab-dynenv/1"          # format of default_params() and of every model without the optional terms
+FORMAT_V2 = "laplab-dynenv/2"       # hybrid / structured models (optional terms and residual block)
+FORMATS = (FORMAT, FORMAT_V2)
+RESIDUAL_FORMAT = "laplab-dynres/1"
 G = 9.81
 
 
@@ -91,12 +105,15 @@ class TyreVec:
                        mf_b_for_peak(t["c_x"], t["e_x"]), t["c_x"], t["e_x"], t.get("mu_x_drive", 1.0))
 
 
-def tyre_eval(alpha, kappa, fz, grip, tv: TyreVec):
+def tyre_eval(alpha, kappa, fz, grip, tv: TyreVec, grip_y=None):
     """Normalized combined slip with Magic Formula shapes and power-law load sensitivity.
-    Returns wheel-frame (F_long, F_lat, dF_long/dkappa). alpha in rad (game sign: alpha > 0 -> F_lat > 0)."""
+    Returns wheel-frame (F_long, F_lat, dF_long/dkappa). alpha in rad (game sign: alpha > 0 -> F_lat > 0).
+    grip_y: optional extra lateral friction factor (speed grip of format /2)."""
     fzp = np.maximum(fz, 1.0)
     rel = fzp / tv.fz_ref
     muy = tv.mu_y * rel ** (tv.ls_y - 1.0) * grip
+    if grip_y is not None:
+        muy = muy * grip_y
     mux = tv.mu_x * rel ** (tv.ls_x - 1.0) * grip * np.where(kappa > 0.0, tv.x_drive, 1.0)
     sx = kappa / tv.k_pk
     sy = alpha / tv.a_pk
@@ -158,10 +175,24 @@ def default_params() -> dict:
 
 
 def load_params(path: str | Path) -> dict:
-    p = json.loads(Path(path).read_text(encoding="utf-8"))
-    if p.get("format") != FORMAT:
-        raise ValueError(f"{path}: not a {FORMAT} model file")
+    """Reads a model file of format /1 or /2. A relative residual file is resolved against the model's folder."""
+    path = Path(path)
+    p = json.loads(path.read_text(encoding="utf-8"))
+    if p.get("format") not in FORMATS:
+        raise ValueError(f"{path}: not a {' / '.join(FORMATS)} model file")
+    res = p.get("residual")
+    if isinstance(res, dict) and res.get("file") and not Path(res["file"]).is_absolute():
+        res["file"] = str((path.resolve().parent / res["file"]).resolve())
     return p
+
+
+def uses_v2(p: dict) -> bool:
+    """True when the parameters use any of the optional terms of format /2."""
+    st, tf, tr = p.get("steering", {}), p.get("tyre_front", {}), p.get("tyre_rear", {})
+    res = p.get("residual")
+    return bool(float(st.get("compliance_tau_s", 0.0) or 0.0) > 0.0
+                or any(float(t.get(k, 0.0) or 0.0) != 0.0 for t in (tf, tr) for k in ("relax_m", "mu_y_v2"))
+                or (isinstance(res, dict) and res.get("enabled", True) and (res.get("file") or res.get("weights"))))
 
 
 def save_params(p: dict, path: str | Path) -> None:
@@ -198,6 +229,81 @@ def _locate(knots: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return i, f
 
 
+# ----------------------------------------------------------------------------------------------- residual
+RES_FEATURES = ("vx", "vy", "r", "delta_f", "thr", "brk", "alpha_f", "alpha_r", "kappa_f", "kappa_r", "ax", "ay")
+RES_ODD_IN = np.array([0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1], dtype=float)   # sign flips under the left/right mirror
+RES_OUTPUTS = ("vx_dot", "vy_dot", "r_dot")
+RES_ODD_OUT = np.array([0, 1, 1], dtype=float)
+
+
+class ResidualMLP:
+    """Bounded MLP correction of the body accelerations, numpy only (no torch in the simulation workers).
+
+    y(x) = fade(x) * 0.5 (g(x) + M g(M x)),   g(x) = cap * tanh(MLP((x - mean) / std))
+    M flips the odd features / outputs (left/right mirror): y is exactly mirror symmetric. fade is 1 inside the
+    training-support box [lo, hi] (per feature), falls linearly to 0 over `margin` outside it, and goes from 0 at
+    |vx| <= v_off to 1 at v_on (no correction at standstill). cap <= 15 % of the channel's max acceleration."""
+
+    def __init__(self, w: dict):
+        self.Ws = [np.asarray(w[f"W{i}"], float) for i in range(int(w["n_layers"]))]
+        self.bs = [np.asarray(w[f"b{i}"], float) for i in range(int(w["n_layers"]))]
+        self.mean = np.asarray(w["in_mean"], float)
+        self.std = np.asarray(w["in_std"], float)
+        self.lo = np.asarray(w["box_lo"], float)
+        self.hi = np.asarray(w["box_hi"], float)
+        self.margin = np.asarray(w["box_margin"], float)
+        self.cap = np.asarray(w["cap"], float)
+        self.v_off = float(w.get("v_off", 1.0))
+        self.v_on = float(w.get("v_on", 3.0))
+        self.s_in = 1.0 - 2.0 * RES_ODD_IN
+        self.s_out = 1.0 - 2.0 * RES_ODD_OUT
+
+    @staticmethod
+    def from_file(path: str | Path) -> "ResidualMLP":
+        with np.load(path, allow_pickle=False) as z:
+            d = {k: z[k] for k in z.files}
+        fmt = str(d.get("format", ""))
+        if fmt != RESIDUAL_FORMAT:
+            raise ValueError(f"{path}: not a {RESIDUAL_FORMAT} residual file")
+        return ResidualMLP(d)
+
+    def _g(self, x: np.ndarray) -> np.ndarray:
+        h = (x - self.mean) / self.std
+        n = len(self.Ws)
+        for i in range(n):
+            h = h @ self.Ws[i] + self.bs[i]
+            if i < n - 1:
+                h = np.tanh(h)
+        return self.cap * np.tanh(h)
+
+    def fade(self, x: np.ndarray) -> np.ndarray:
+        out = np.maximum(np.maximum(self.lo - x, x - self.hi), 0.0) / self.margin
+        f = np.clip(1.0 - out, 0.0, 1.0).prod(axis=-1)
+        sv = np.clip((np.abs(x[..., 0]) - self.v_off) / max(self.v_on - self.v_off, 1e-6), 0.0, 1.0)
+        return f * sv
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        y = 0.5 * (self._g(x) + self.s_out * self._g(x * self.s_in))
+        return y * self.fade(x)[..., None]
+
+
+def residual_features(vx, vy, r, delta, thr, brk, alpha, kappa, ax, ay) -> np.ndarray:
+    """(B, 12) feature matrix of the residual (order RES_FEATURES); axle means of the per-wheel values."""
+    return np.stack([vx, vy, r, 0.5 * (delta[:, 0] + delta[:, 1]), thr, brk,
+                     0.5 * (alpha[:, 0] + alpha[:, 1]), 0.5 * (alpha[:, 2] + alpha[:, 3]),
+                     0.5 * (kappa[:, 0] + kappa[:, 1]), 0.5 * (kappa[:, 2] + kappa[:, 3]), ax, ay], axis=1)
+
+
+def load_residual(res) -> ResidualMLP | None:
+    if not isinstance(res, dict) or not res.get("enabled", True):
+        return None
+    if res.get("weights"):
+        return ResidualMLP({k: (np.asarray(v) if isinstance(v, list) else v) for k, v in res["weights"].items()})
+    if res.get("file"):
+        return ResidualMLP.from_file(res["file"])
+    return None
+
+
 class State:
     """Batch state (B cars). Positions/velocities at the centre of gravity, body frame velocities."""
 
@@ -208,6 +314,9 @@ class State:
         self.omega = np.zeros((n, 4))
         self.ax_f, self.ay_f = z(), z()
         self.thr_f = z()          # throttle after the powertrain's response lag
+        # format /2 lag states; NaN = not started (set to the target on first use)
+        self.delta_c = np.full((n, 4), np.nan)    # wheel angles after the steering compliance lag
+        self.alpha_rel = np.full((n, 4), np.nan)  # relaxed slip angles
         self.gear_on = np.ones(n, dtype=bool)
         # diagnostics of the last sub-step
         self.fz = np.zeros((n, 4))
@@ -266,6 +375,15 @@ class DynModel:
                                 self.b_y, self.c_y, self.e_y, self.b_x, self.c_x, self.e_x, self.x_drive)
         st = params["steering"]
         self.steer_poly = np.asarray(st["poly_fl"], float)  # FL angle = a1 u + a2 u^2 + a3 u^3
+        # format /2 optional terms (zero = off; then the /1 code path runs unchanged)
+        self.steer_tau = float(st.get("compliance_tau_s", 0.0) or 0.0)
+        self.steer_tau_v = float(st.get("compliance_v_full", 2.0) or 2.0)
+        self.relax = np.array([float(tf_.get("relax_m", 0.0) or 0.0)] * 2 + [float(tr_.get("relax_m", 0.0) or 0.0)] * 2)
+        self.relax_on = bool((self.relax > 0.0).any())
+        self.mu_y_v2 = np.array([float(tf_.get("mu_y_v2", 0.0) or 0.0)] * 2
+                                + [float(tr_.get("mu_y_v2", 0.0) or 0.0)] * 2)
+        self.speed_grip_on = bool((self.mu_y_v2 != 0.0).any())
+        self.residual = load_residual(params.get("residual"))
         pt = params["powertrain"]
         self.tq_f = Table2(pt["thr_knots"], pt["v_knots"], pt["front_wheel_nm"])
         self.tq_r = Table2(pt["thr_knots"], pt["v_knots"], pt["rear_axle_nm"])
@@ -303,9 +421,16 @@ class DynModel:
               + self.k_v2 * (s.vx * s.vx)[:, None])
         return np.maximum(fz, self.fz_min)
 
-    def tyre(self, alpha, kappa, fz):
-        """Wheel-frame forces (F_long, F_lat) and dF_long/dkappa. alpha (rad, game sign), kappa, fz (N)."""
-        return tyre_eval(alpha, kappa, fz, self.grip, self.tyre_vec)
+    def tyre(self, alpha, kappa, fz, vx=None):
+        """Wheel-frame forces (F_long, F_lat) and dF_long/dkappa. alpha (rad, game sign), kappa, fz (N).
+        vx (B,): body speed for the speed grip of format /2 (ignored when the model has none)."""
+        gy = self.speed_grip(vx) if (self.speed_grip_on and vx is not None) else None
+        return tyre_eval(alpha, kappa, fz, self.grip, self.tyre_vec, gy)
+
+    def speed_grip(self, vx) -> np.ndarray:
+        """Lateral friction factor (B, 4) of the speed grip term (1 without it)."""
+        v2 = (np.asarray(vx, float) ** 2)[..., None]
+        return np.maximum(1.0 + self.mu_y_v2 * v2, 0.2)
 
     def drive_torques(self, thr: np.ndarray, vx: np.ndarray, gear_on: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         v = np.abs(vx)
@@ -335,7 +460,12 @@ class DynModel:
         den = np.maximum(np.abs(vl), veps)
         alpha = -np.arctan2(vt, den)
         kappa = (s.omega * self.R - vl) / den
-        fl, ft, dfl = self.tyre(alpha, kappa, fz)
+        if self.relax_on:      # lateral relaxation length (format /2): the force follows a lagged slip angle
+            ar = np.where(np.isnan(s.alpha_rel), alpha, s.alpha_rel)
+            a_rel = np.where(self.relax > 0.0, np.minimum(1.0, dt * den / np.maximum(self.relax, 1e-6)), 1.0)
+            alpha = ar + a_rel * (alpha - ar)
+            s.alpha_rel = alpha
+        fl, ft, dfl = self.tyre(alpha, kappa, fz, s.vx)
         # wheel spin first: semi-implicit with the linearized tyre stiffness (only its stabilizing part)
         tf, tr = self.drive_torques(thr, s.vx, s.gear_on)
         dw_r = s.omega[:, 2] - s.omega[:, 3]
@@ -369,6 +499,12 @@ class DynModel:
         vx_dot = ax + s.vy * s.r
         vy_dot = ay - s.vx * s.r
         r_dot = mz / self.iz
+        if self.residual is not None:      # bounded learned correction (format /2)
+            feat = residual_features(s.vx, s.vy, s.r, delta, thr, np.clip(brk, 0.0, 1.0), alpha, kappa,
+                                     s.ax_f, s.ay_f)
+            d = self.residual(feat)
+            vx_dot, vy_dot, r_dot = vx_dot + d[:, 0], vy_dot + d[:, 1], r_dot + d[:, 2]
+            ax, ay = ax + d[:, 0], ay + d[:, 1]
         s.vx = s.vx + dt * vx_dot
         s.vy = s.vy + dt * vy_dot
         s.r = s.r + dt * r_dot
@@ -402,9 +538,19 @@ class DynModel:
         thr = np.clip(thr, 0.0, 1.0)
         h = self.dt / self.n_sub
         a = min(1.0, h / self.thr_tau) if self.thr_tau > 0.0 else 1.0
-        for _ in range(self.n_sub):
-            s.thr_f = s.thr_f + a * (thr - s.thr_f)
-            self.substep(s, delta, s.thr_f, brk, h)
+        if self.steer_tau > 0.0:       # steering compliance (format /2): lagged wheel angle while moving
+            tau = self.steer_tau * np.clip(np.abs(s.vx) / self.steer_tau_v, 0.0, 1.0)
+            a_s = np.where(tau > 1e-6, np.minimum(1.0, h / np.maximum(tau, 1e-6)), 1.0)[:, None]
+            dc = np.where(np.isnan(s.delta_c), delta, s.delta_c)
+            for _ in range(self.n_sub):
+                s.thr_f = s.thr_f + a * (thr - s.thr_f)
+                dc = dc + a_s * (delta - dc)
+                self.substep(s, dc, s.thr_f, brk, h)
+            s.delta_c = dc
+        else:
+            for _ in range(self.n_sub):
+                s.thr_f = s.thr_f + a * (thr - s.thr_f)
+                self.substep(s, delta, s.thr_f, brk, h)
         s.psi = (s.psi + math.pi) % (2.0 * math.pi) - math.pi
 
     # ------------------------------------------------------------------ conversions
