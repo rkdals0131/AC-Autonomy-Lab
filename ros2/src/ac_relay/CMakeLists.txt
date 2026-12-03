@@ -73,7 +73,7 @@ if(BUILD_TESTING)
     WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS
     AC_LAB_ROOT="${REPO_ROOT}"
     AC_INSTALL_LIB="${CMAKE_INSTALL_PREFIX}/lib")
-  target_compile_options(ros_relay_e2e_test PRIVATE /W4 /EHsc /utf-8 /permissive- /external:anglebrackets /external:W0)
+  target_compile_options(ros_relay_e2e_test PRIVATE /W4 /EHsc /utf-8 /permissive- /bigobj /external:anglebrackets /external:W0)
   target_link_libraries(ros_relay_e2e_test
     ac_core_lib
     rclcpp::rclcpp

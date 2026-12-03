@@ -6,7 +6,9 @@
 #include "sensor_synthesizer.hpp"
 #include "track_loader.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -279,6 +281,139 @@ void test_depth_lidar_unprojection() {
     }
 }
 
+// Flat ground seen by a camera 1 m above it (optical depth per pixel), for the sweep / mask tests.
+std::vector<float> ground_depth(uint32_t w, uint32_t h, double vfov_deg, double cam_h) {
+    std::vector<float> d(static_cast<size_t>(w) * h, 0.0f);
+    const double f = 0.5 * h / std::tan(0.5 * vfov_deg * ac_core::kDegToRad);
+    for (uint32_t v = 0; v < h; ++v) {
+        const double dy = (v + 0.5 - 0.5 * h) / f;  // optical y (down) per unit z
+        if (dy <= 1e-3) continue;
+        for (uint32_t u = 0; u < w; ++u) d[static_cast<size_t>(v) * w + u] = static_cast<float>(cam_h / dy);
+    }
+    return d;
+}
+
+void test_depth_lidar_sweep_time_and_distortion() {
+    const uint32_t w = 640, h = 360;
+    std::vector<float> depth(w * h, 10.0f);  // wall 10 m ahead
+    ac_core::LidarMountConfig cfg{};
+    cfg.rings = 4;
+    cfg.min_elev_deg = -5.0;
+    cfg.max_elev_deg = 5.0;
+    cfg.horiz_fov_deg = 90.0;
+    cfg.horiz_samples = 91;
+    cfg.scan_period_s = 0.1;
+
+    // Instantaneous scan: all times 0 (old behaviour)
+    ac_core::LidarMountConfig cfg0 = cfg;
+    cfg0.scan_period_s = 0.0;
+    for (const auto& p : ac_core::sample_lidar_from_depth(depth.data(), w, h, 70.0, cfg0, 1)) CHECK(p.time == 0.0f);
+
+    // Sweep without twist: time grows from the left edge (y > 0) to the right edge, span = 90/360 * period
+    const auto pts = ac_core::sample_lidar_from_depth(depth.data(), w, h, 70.0, cfg, 1);
+    float tmin = 1e9f, tmax = -1e9f;
+    for (const auto& p : pts) {
+        tmin = std::min(tmin, p.time);
+        tmax = std::max(tmax, p.time);
+        CHECK_NEAR(p.x, 10.0f, 0.05f);  // no twist: no distortion
+        if (p.y > 9.0f) CHECK(p.time < 0.002f);
+        if (p.y < -9.0f) CHECK(p.time > 0.023f);
+    }
+    CHECK_NEAR(tmin, 0.0f, 1e-4f);
+    CHECK_NEAR(tmax, 0.025f, 1e-3f);
+
+    // Driving forward at 20 m/s: a point measured t later is 20 t closer; the deskew (p + v t) restores the wall
+    const auto ctx = ac_core::make_sweep_context({1.0, 0.0, 1.0}, {0.0, 0.0, 0.0}, {20.0, 0.0, 0.0},
+                                                 {1.0, 0.0, 1.0}, {0.0, 0.0, 0.0});
+    const auto mv = ac_core::sample_lidar_from_depth(depth.data(), w, h, 70.0, cfg, 1, &ctx);
+    CHECK(mv.size() == pts.size());
+    for (const auto& p : mv) {
+        CHECK_NEAR(p.x, 10.0f - 20.0f * p.time, 0.06f);
+        CHECK_NEAR(p.x + 20.0f * p.time, 10.0f, 0.06f);
+    }
+
+    // Yaw rate: the sensor twist includes w x r of the mount lever arm
+    const auto ctx_w = ac_core::make_sweep_context({2.0, 0.0, 0.3}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0},
+                                                   {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    CHECK_NEAR(ctx_w.v_sensor.y, 2.0, 1e-9);
+    CHECK_NEAR(ctx_w.w_sensor.z, 1.0, 1e-9);
+    // Pitched mount: base forward velocity seen partly along the sensor's -z
+    const auto ctx_p = ac_core::make_sweep_context({0.5, 0.0, 1.1}, {0.0, 10.0, 0.0}, {10.0, 0.0, 0.0},
+                                                   {0.5, 0.0, 1.1}, {0.0, 0.0, 0.0});
+    CHECK_NEAR(ctx_p.v_sensor.x, 10.0 * std::cos(10.0 * ac_core::kDegToRad), 1e-6);
+    CHECK_NEAR(ctx_p.v_sensor.z, 10.0 * std::sin(10.0 * ac_core::kDegToRad), 1e-6);
+}
+
+void test_depth_lidar_self_mask() {
+    const uint32_t w = 640, h = 360;
+    const auto depth = ground_depth(w, h, 77.0, 1.0);
+    ac_core::LidarMountConfig cfg{};
+    cfg.rings = 16;
+    cfg.min_elev_deg = -35.0;
+    cfg.max_elev_deg = -5.0;
+    cfg.horiz_fov_deg = 100.0;
+    cfg.horiz_samples = 200;
+    cfg.min_range_m = 0.3;
+    cfg.max_range_m = 50.0;
+    const auto ctx = ac_core::make_sweep_context({0.5, 0.0, 1.0}, {0.0, 0.0, 0.0}, {}, {}, {}, false);
+    const auto all = ac_core::sample_lidar_from_depth(depth.data(), w, h, 77.0, cfg, 1, &ctx);
+    cfg.self_mask = true;
+    cfg.self_mask_min_base_m = {-1.0, -1.0, -0.5};
+    cfg.self_mask_max_base_m = {3.0, 1.0, 1.5};
+    const auto masked = ac_core::sample_lidar_from_depth(depth.data(), w, h, 77.0, cfg, 1, &ctx);
+    CHECK(masked.size() < all.size());
+    size_t inside = 0;
+    for (const auto& p : all) {
+        const double xb = 0.5 + p.x, yb = p.y;
+        if (xb > -1.0 && xb < 3.0 && yb > -1.0 && yb < 1.0) ++inside;
+        CHECK_NEAR(p.z, -1.0f, 0.12f);  // ground 1 m below
+    }
+    CHECK(inside > 0);
+    CHECK(masked.size() == all.size() - inside);
+    for (const auto& p : masked) CHECK(!(0.5 + p.x < 3.0 && std::abs(p.y) < 1.0));
+    // Without a context the mask cannot be applied (no mount): everything kept
+    CHECK(ac_core::sample_lidar_from_depth(depth.data(), w, h, 77.0, cfg, 1).size() == all.size());
+}
+
+void test_camera_capture_stamp() {
+    CHECK(ac_core::capture_stamp_us(1000000, 0) == 1000000);
+    CHECK(ac_core::capture_stamp_us(1000000, 16667) == 983333);
+    CHECK(ac_core::capture_stamp_us(10, 16667) == 10);  // never before the session start
+    CHECK(offsetof(ac_ipc::AcCameraStreamSlot, capture_age_us) == 188);
+}
+
+void test_preset_mount_variants() {
+    const std::filesystem::path root = AC_LAB_ROOT;
+    const auto p = root / "bridge" / "presets" / "fsk_e_ucm2016.json";
+    ac_core::RigPreset base{}, nose{}, hoop{}, bad{};
+    std::string err;
+    CHECK(ac_core::load_rig_preset(p, base, &err));
+    CHECK(err.empty());
+    CHECK(base.mount_variant.empty());
+    CHECK(base.mount_variants.size() == 2);
+    CHECK(ac_core::load_rig_preset(p, nose, &err, "nose_front"));
+    CHECK(ac_core::load_rig_preset(p, hoop, &err, "hoop"));
+    CHECK(nose.mount_variant == "nose_front");
+    auto cam = [](const ac_core::RigPreset& r, const char* n) {
+        for (const auto& c : r.cameras) if (c.name == n) return c;
+        return ac_core::CameraMountConfig{};
+    };
+    // Only the named entries change; the variant keys are merged over the base entry
+    CHECK(cam(nose, "C_NOSE_WIDE").mount_pos_base_m.x > cam(base, "C_NOSE_WIDE").mount_pos_base_m.x + 0.3);
+    CHECK(cam(hoop, "C_NOSE_WIDE").mount_pos_base_m.z > 1.0);
+    CHECK(cam(hoop, "C_NOSE_WIDE").width == cam(base, "C_NOSE_WIDE").width);
+    CHECK_NEAR(cam(hoop, "C_FRONT").mount_pos_base_m.x, cam(base, "C_FRONT").mount_pos_base_m.x, 1e-12);
+    CHECK(base.lidars.size() == 1 && hoop.lidars.size() == 1);
+    CHECK(!base.lidars[0].self_mask && base.lidars[0].scan_period_s == 0.0);
+    CHECK(hoop.lidars[0].self_mask && hoop.lidars[0].rings == 32 && hoop.lidars[0].scan_period_s > 0.0);
+    CHECK(hoop.lidars[0].source_camera == base.lidars[0].source_camera);
+    // Unknown variant: base rig, reported
+    err.clear();
+    CHECK(ac_core::load_rig_preset(p, bad, &err, "roof"));
+    CHECK(!err.empty() && bad.mount_variant.empty());
+    CHECK_NEAR(cam(bad, "C_NOSE_WIDE").mount_pos_base_m.x, cam(base, "C_NOSE_WIDE").mount_pos_base_m.x, 1e-12);
+}
+
 void test_path_follower_closed_loop_skidpad() {
     const std::filesystem::path root = AC_LAB_ROOT;
     if (!have_track(root, "FSK-2026-Endurance", "test_path_follower_closed_loop_skidpad")) return;
@@ -376,6 +511,10 @@ int main() {
     test_cone_detector_realism();
     test_cone_detector_latency();
     test_depth_lidar_unprojection();
+    test_depth_lidar_sweep_time_and_distortion();
+    test_depth_lidar_self_mask();
+    test_camera_capture_stamp();
+    test_preset_mount_variants();
     test_path_follower_closed_loop_skidpad();
     test_producer_clock_and_stamp_age();
     if (g_failures == 0) {
