@@ -267,3 +267,33 @@ GT 콘 ─▶ ConeDetector.detect(참 자세) ─▶ 차 좌표계 검출 ─▶
 - 출발 자세는 GT입니다. 맵은 1초 정지 관찰(static)로 시작합니다.
 - 베이스라인은 DynEnv에서만 돌렸습니다. `kinematic` 환경은 지원하고 테스트하지만 베이스라인에는 넣지 않았습니다. 게임에서는 아직 돌리지 않았습니다.
 - 5장의 결과는 추정기 없이 달린 것입니다. 지연 보상 추정기(`estimator.py`)로 지연 절벽은 없어졌습니다(07 문서). 위치 바이어스가 만드는 콘은 추정기로도 남습니다.
+
+## 7. 공용 하니스: 후보 주행, 그림자 주행기, 프레임 기록, 게임 잠금
+
+MPC·학습 정책 작업이 같은 도구로 재고 기록하도록 맞춘 부분입니다(2026-12-03).
+
+- **주행기 팩토리:** `factory(path, vehicle, params, course=None) -> driver`. `module:attr` 호출 대상은 `(path, vehicle, params)`만 받아도 됩니다. 후보의 `model=<경로>`는 `model` 키워드를 받는 팩토리에만 넘깁니다(ONNX 정책 등). 받지 않으면 오류입니다.
+- **관측 출처 확인:** 주행기가 `obs_source` 속성(`estimator:<spec>`, 09 문서)을 가지면, 후보의 `est=`가 같은 추정기 설정이어야 합니다. 다르면 `bench.ObsSourceMismatch`로 거부합니다(`est` 없음 = `estimator:none`).
+- **같은 주행기 스택:** `bench.driver_stack(후보, ...)`이 팩토리 → `PolicyAdapter`(필요할 때) → 추정기(`EstimatedDriver`, 공칭 모델)를 쌓습니다. `bench.py`, `robust.py --cand`, `drive.py`가 모두 이것을 써서, 같은 후보면 bench nominal과 robust nominal이 같은 값입니다(테스트에서 비용이 소수 9자리까지 같음).
+- **`robust.py --cand`:** 코스 자체 주행기 대신 bench 후보 하나를 12개 시나리오로 돌립니다.
+  ```powershell
+  pixi run python apps/laplab/robust.py --cand "name=mpc,driver=mpc.driver:make,est=st,params=<json>" --dyn-model <model.json> --track acl_proving_ground-all --event circuit
+  ```
+  Python에서는 `robust.check(None, model, course_kw, names, cand=후보)`입니다.
+- **코리도 (`course.corridor(path)`):** `Corridor(s, left, right)`. 경로 자신의 점(`s = path.s`)마다 경로에서 콘 선까지의 부호 있는 횡거리(m, + 왼쪽)입니다. 콘 중심 기준이라 차 반폭·콘 반경·여유는 쓰는 쪽이 뺍니다. `Corridor.at(s)`가 보간합니다(순환 코스는 감김).
+  - 순환 코스: 콘 선에서 경로 오프셋을 뺍니다. 슬라롬 콘은 경로가 지나는 쪽의 경계가 됩니다.
+  - Skidpad: 경로 법선을 따라 차선(원 고리, 진입·탈출 차선, 교차 부근의 합집합) 경계까지 잰 거리입니다. 채점의 `inside_lanes`와 같은 영역입니다.
+  - Accel: 차선 반폭에서 경로의 축 오프셋을 뺍니다.
+- **프레임 기록 (`frames.py`, `run_episode(..., recorder=...)`):** 명령을 계산하는 매 프레임(60 Hz) `recorder.on_frame(t, obs_true, obs_seen, cmd, shadows, driver_log)`를 부릅니다. 선택 훅: `on_episode_start(start_pose)`, `on_phase("stop")`(계측이 끝난 뒤 정지 구간도 기록), `on_episode_end(result)`, `on_episode_abort(reason)`.
+  - `FrameRecorder(name, meta)`는 `bridge/recordings/frames/<name>/`(git 제외)에 `meta.json`과 에피소드마다 `ep0000.npz`를 씁니다. 배열은 시각, 구간(0 계측 / 1 정지), 참·관측 상태(x, y, yaw, vx, vy, yaw rate), 바퀴 신호, 실행 명령, 그림자마다 `shadow__<이름>`, 숫자 로그마다 `log__<키>`입니다. meta에는 후보, 그림자, 환경, 모델, 조건, seed, 계약 버전과 에피소드별 결과·그림자 일치도(조향·페달 RMSE)가 들어갑니다.
+- **`drive.py`:** 어떤 후보든 DynEnv·kinematic·게임에서 N번 달립니다. 그림자 주행기는 같은 관측을 받지만 명령은 기록만 합니다.
+  ```powershell
+  pixi run python apps/laplab/drive.py --env dyn:<model.json> --event circuit:acl_proving_ground-all --episodes 3 --cand "name=trim,driver=trim,params=<json>" --shadow "name=path,driver=path,params=<json>" --record endu_trim_vs_path
+  pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --cand "name=C,driver=trim,params=<C.json>,transitions=clothoid" --shadow "name=mpc,driver=mpc.driver:make,est=st" --est-model <model.json> --agent g1
+  ```
+  - 오프라인 `--cond`는 인지 조건을 뺀 bench 조건(모델 섭동, 위치추정 노이즈, 바퀴 신호 유무)입니다.
+  - **그림자의 추정기:** 주행기와 같은 `est=`인 그림자는 주행기의 추정기를 함께 씁니다(추정값 하나). 다른 `est=`인 그림자는 자기 추정기를 갖지만, 자기 명령이 아니라 **실행된 명령**을 커밋합니다(`EstimatedDriver(external_commit=True)` + `commit_executed`). 그래서 지연 보상이 실제 차의 움직임을 예측합니다. 기존 `EstimatedDriver` 사용처는 그대로입니다(기본은 자기 명령 커밋).
+  - 그림자가 예외를 내면 그 프레임은 NaN으로 남고 주행은 계속됩니다(`shadow_errors`).
+  - 게임 경로: relay가 아무것도 보내지 않으면(02:47의 구독자 정지) ROS 노드를 새로 만들어 다시 기다립니다(`--retries`). 주행 중 프레임은 오는데 시뮬 시계가 `--stale-frames` 프레임 넘게 멈추거나, `--stale-s` 동안 프레임이 없으면 에피소드를 끊고 env를 새로 만든 뒤 다시 달립니다. 사람이 개입하면 멈춥니다(종료 코드 2).
+  - 게임에서는 그림자 계산 시간이 제어 지연에 더해집니다. 무거운 그림자(MPC)는 프레임별 계산 시간을 로그로 남겨 확인합니다.
+- **게임 잠금 (`gamelock.py`):** `bridge/recordings/.game.lock`(PID, 에이전트 이름, 시작 시각, 명령줄, 프로세스 생성 시각). `drive.py --env ros`와 `tune.py --env ros`는 살아 있는 PID가 잠금을 쥐고 있으면 시작하지 않고(종료 코드 3), 끝나면 지웁니다(예외·정상 종료 모두). 강제 종료로 남은 파일은 PID가 죽었으면 다음 실행이 넘겨받습니다. `maneuvers.py`·`latency.py` 등 게임을 무장하는 다른 도구는 아직 잠금을 쓰지 않습니다.
