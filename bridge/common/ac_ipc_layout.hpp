@@ -97,7 +97,11 @@ struct AcCameraStreamSlot {
     float near_m;
     float far_m;
     uint32_t has_depth;
-    uint32_t reserved;
+    // Sim microseconds (paused_sim_time_us timeline) from the render of frame_id to this state publish. The app
+    // renders after publishing a frame's state, so a new frame first appears one game frame later; the relay
+    // stamps camera/depth/LiDAR with paused_sim_time_us - capture_age_us (the pose the frame was rendered at).
+    // 0 = same frame or an older app that did not fill it (was `reserved`, same layout).
+    uint32_t capture_age_us;
 };
 static_assert(sizeof(AcCameraStreamSlot) == 192, "AcCameraStreamSlot size must be 192 bytes");
 

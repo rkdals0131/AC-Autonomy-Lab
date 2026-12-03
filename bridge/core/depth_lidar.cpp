@@ -10,7 +10,8 @@ std::vector<LidarPoint> sample_lidar_from_depth(
     uint32_t height,
     double vfov_deg,
     const LidarMountConfig& cfg,
-    uint32_t horiz_stride) {
+    uint32_t horiz_stride,
+    const LidarSweepContext* ctx) {
     std::vector<LidarPoint> points;
     if (!depth_m || width < 2 || height < 2 || cfg.rings == 0 || cfg.horiz_samples == 0) {
         return points;
@@ -27,6 +28,9 @@ std::vector<LidarPoint> sample_lidar_from_depth(
     const double max_el = cfg.max_elev_deg * kDegToRad;
 
     points.reserve(static_cast<size_t>(cfg.rings) * ((cfg.horiz_samples + stride - 1) / stride));
+    const bool sweep = cfg.scan_period_s > 0.0;
+    const bool distort = sweep && ctx && ctx->has_twist;
+    const bool mask = cfg.self_mask && ctx;
 
     for (uint32_t r = 0; r < cfg.rings; ++r) {
         const double t_el = (cfg.rings > 1)
@@ -61,19 +65,51 @@ std::vector<LidarPoint> sample_lidar_from_depth(
             const float z_opt = depth_m[static_cast<size_t>(vi) * width + static_cast<size_t>(ui)];
             if (!std::isfinite(z_opt) || z_opt <= 0.0f) continue;
 
-            const double range = static_cast<double>(z_opt) / dx;
+            double range = static_cast<double>(z_opt) / dx;
+            Vec3 p{range * dx, range * dy, range * dz};
+            if (mask) {
+                const Vec3 pb = ctx->mount_pos_base_m + ctx->mount_basis.to_world(p);
+                const Vec3& lo = cfg.self_mask_min_base_m;
+                const Vec3& hi = cfg.self_mask_max_base_m;
+                if (pb.x > lo.x && pb.x < hi.x && pb.y > lo.y && pb.y < hi.y && pb.z > lo.z && pb.z < hi.z) {
+                    continue;
+                }
+            }
+            double t = 0.0;
+            if (sweep) {
+                t = (half_hfov - az) / (2.0 * kPi) * cfg.scan_period_s;
+                if (distort) {
+                    // Sensor frame at time t: p_t = R(w t)^T (p - v t) ~= p - v t - (w t) x p (first order).
+                    p = p - ctx->v_sensor * t - cross(ctx->w_sensor * t, p);
+                    range = norm(p);
+                }
+            }
             if (range < cfg.min_range_m || range > cfg.max_range_m) continue;
 
             LidarPoint pt{};
-            pt.x = static_cast<float>(range * dx);
-            pt.y = static_cast<float>(range * dy);
-            pt.z = static_cast<float>(range * dz);
+            pt.x = static_cast<float>(p.x);
+            pt.y = static_cast<float>(p.y);
+            pt.z = static_cast<float>(p.z);
             pt.range = static_cast<float>(range);
             pt.ring = static_cast<uint16_t>(r);
+            pt.time = static_cast<float>(t);
             points.push_back(pt);
         }
     }
     return points;
+}
+
+LidarSweepContext make_sweep_context(const Vec3& mount_pos_base_m, const Vec3& mount_rpy_deg,
+                                     const Vec3& v_ref_base, const Vec3& r_ref_base, const Vec3& omega_base,
+                                     bool has_twist) {
+    LidarSweepContext c{};
+    c.mount_pos_base_m = mount_pos_base_m;
+    c.mount_basis = basis_from_rpy_deg(mount_rpy_deg.x, mount_rpy_deg.y, mount_rpy_deg.z);
+    c.has_twist = has_twist;
+    const Vec3 v_mount = v_ref_base + cross(omega_base, mount_pos_base_m - r_ref_base);
+    c.v_sensor = c.mount_basis.to_local(v_mount);
+    c.w_sensor = c.mount_basis.to_local(omega_base);
+    return c;
 }
 
 }  // namespace ac_core

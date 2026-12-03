@@ -176,7 +176,8 @@ std::vector<DetectedCone> simulate_cone_scan(
     return dets;
 }
 
-bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, std::string* error) {
+bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, std::string* error,
+                     const std::string& mount_variant) {
     std::ifstream in(preset_path);
     if (!in.is_open()) {
         if (error) *error = "Cannot open preset file: " + preset_path.string();
@@ -216,6 +217,30 @@ bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, s
         const auto& s = root["sensors"];
         out.show_mounts_3d = s.value("show_mounts_3d", true);
 
+        // Mount variant: per-name overrides merged into the camera / lidar entries before they are parsed.
+        nlohmann::json variant = nlohmann::json::object();
+        if (s.contains("mount_variants") && s["mount_variants"].is_object()) {
+            for (const auto& [name, v] : s["mount_variants"].items()) out.mount_variants.push_back(name);
+            if (!mount_variant.empty()) {
+                if (s["mount_variants"].contains(mount_variant) && s["mount_variants"][mount_variant].is_object()) {
+                    variant = s["mount_variants"][mount_variant];
+                    out.mount_variant = mount_variant;
+                } else if (error) {
+                    *error = "mount variant '" + mount_variant + "' not in preset; base rig kept";
+                }
+            }
+        } else if (!mount_variant.empty() && error) {
+            *error = "preset has no mount_variants; base rig kept";
+        }
+        auto merged = [&](const nlohmann::json& item, const char* section) {
+            nlohmann::json j = item;
+            const std::string name = item.value("name", "");
+            if (variant.contains(section) && variant[section].is_object() && variant[section].contains(name)) {
+                j.merge_patch(variant[section][name]);
+            }
+            return j;
+        };
+
         if (s.contains("imu") && s["imu"].is_object()) {
             const auto& j = s["imu"];
             out.imu.frame_id = j.value("frame_id", out.imu.frame_id);
@@ -237,7 +262,8 @@ bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, s
         }
 
         if (s.contains("cameras") && s["cameras"].is_array()) {
-            for (const auto& j : s["cameras"]) {
+            for (const auto& j0 : s["cameras"]) {
+                const nlohmann::json j = merged(j0, "cameras");
                 CameraMountConfig c{};
                 c.name = j.value("name", c.name);
                 c.frame_id = j.value("frame_id", c.name + "_optical_frame");
@@ -256,7 +282,8 @@ bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, s
         }
 
         if (s.contains("lidars") && s["lidars"].is_array()) {
-            for (const auto& j : s["lidars"]) {
+            for (const auto& j0 : s["lidars"]) {
+                const nlohmann::json j = merged(j0, "lidars");
                 LidarMountConfig l{};
                 l.name = j.value("name", l.name);
                 l.frame_id = j.value("frame_id", l.frame_id);
@@ -270,6 +297,10 @@ bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, s
                 l.min_range_m = j.value("min_range_m", l.min_range_m);
                 l.max_range_m = j.value("max_range_m", l.max_range_m);
                 l.preview_stride = j.value("preview_stride", l.preview_stride);
+                l.scan_period_s = j.value("scan_period_s", l.scan_period_s);
+                l.self_mask = j.value("self_mask", l.self_mask);
+                l.self_mask_min_base_m = parse_vec3(j, "self_mask_min_base_m", l.self_mask_min_base_m);
+                l.self_mask_max_base_m = parse_vec3(j, "self_mask_max_base_m", l.self_mask_max_base_m);
                 out.lidars.push_back(l);
             }
         }

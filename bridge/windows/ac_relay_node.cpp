@@ -167,8 +167,9 @@ sensor_msgs::msg::PointCloud2 make_lidar_cloud(
     add_field("z", 8, sensor_msgs::msg::PointField::FLOAT32);
     add_field("range", 12, sensor_msgs::msg::PointField::FLOAT32);
     add_field("ring", 16, sensor_msgs::msg::PointField::UINT16);
+    add_field("time", 20, sensor_msgs::msg::PointField::FLOAT32);  // s after the stamp (sweep), velodyne style
 
-    msg.point_step = 20;
+    msg.point_step = 24;
     msg.row_step = msg.point_step * msg.width;
     msg.data.resize(msg.row_step);
     for (size_t i = 0; i < pts.size(); ++i) {
@@ -180,6 +181,7 @@ sensor_msgs::msg::PointCloud2 make_lidar_cloud(
         std::memcpy(dst + 16, &pts[i].ring, 2);
         dst[18] = 0;
         dst[19] = 0;
+        std::memcpy(dst + 20, &pts[i].time, 4);
     }
     return msg;
 }
@@ -318,6 +320,7 @@ private:
             in >> j;
             preset_name = j.value("preset", preset_name);
             auto_match_car_preset_ = j.value("auto_match_car_preset", true);
+            sensor_mount_variant_ = j.value("sensor_mount_variant", sensor_mount_variant_);
             presets_dir_ = j.value("presets_dir", presets_dir_.string());
             tracks_dir_ = j.value("tracks_dir", tracks_dir_.string());
             gt_localization_tf_ = j.value("gt_localization_tf", true);
@@ -331,9 +334,11 @@ private:
 
         const auto preset_file = presets_dir_ / (preset_name + ".json");
         std::string err;
-        if (!ac_core::load_rig_preset(preset_file, preset_, &err)) {
+        if (!ac_core::load_rig_preset(preset_file, preset_, &err, sensor_mount_variant_)) {
             RCLCPP_WARN(get_logger(), "Could not load preset %s (%s); using built-in defaults",
                         preset_file.string().c_str(), err.c_str());
+        } else if (!err.empty()) {
+            RCLCPP_WARN(get_logger(), "Preset %s: %s", preset_file.string().c_str(), err.c_str());
         }
         synth_ = std::make_unique<ac_core::SensorSynthesizer>(preset_, enable_sensor_noise_, 42);
     }
@@ -448,6 +453,17 @@ private:
             {"mount_pos_base_m", {preset_.gnss.mount_pos_base_m.x, preset_.gnss.mount_pos_base_m.y, preset_.gnss.mount_pos_base_m.z}},
             {"rate_hz", preset_.gnss.rate_hz},
         };
+        // Camera / depth / LiDAR headers carry the render time (state stamp - AcCameraStreamSlot.capture_age_us).
+        j["camera_stamp"] = "capture";
+        j["sensor_mount_variant"] = preset_.mount_variant;
+        j["sensor_mount_variants"] = preset_.mount_variants;
+        nlohmann::json lidars = nlohmann::json::array();
+        for (const auto& lp : lidar_pubs_) {
+            lidars.push_back({{"name", lp.cfg.name}, {"frame_id", lp.cfg.frame_id},
+                              {"scan_period_s", lp.cfg.scan_period_s}, {"self_mask", lp.cfg.self_mask},
+                              {"time_field", "time"}});
+        }
+        j["lidars"] = lidars;
         std_msgs::msg::String msg{};
         msg.data = j.dump();
         pub_sensors_cfg_->publish(msg);
@@ -535,14 +551,22 @@ private:
                 for (const auto& entry : std::filesystem::directory_iterator(presets_dir_)) {
                     if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
                     ac_core::RigPreset cand{};
-                    if (ac_core::load_rig_preset(entry.path(), cand) && cand.car_id == car_id) {
+                    std::string verr;
+                    if (ac_core::load_rig_preset(entry.path(), cand, &verr, sensor_mount_variant_) &&
+                        cand.car_id == car_id) {
                         preset_ = cand;
                         synth_ = std::make_unique<ac_core::SensorSynthesizer>(preset_, enable_sensor_noise_, 42);
                         if (has_track_ && track_.has_projection) {
                             synth_->set_track_projection(track_.projection);
                         }
+                        // The camera / LiDAR rig follows the new preset: publishers, tf_static and the
+                        // rig pushed to the app (it re-renders from the new mounts).
+                        setup_sensor_publishers();
                         publish_static_tf();
                         push_sensor_rig_to_shm(true);
+                        if (!verr.empty()) {
+                            RCLCPP_WARN(get_logger(), "Preset %s: %s", preset_.preset_id.c_str(), verr.c_str());
+                        }
                         RCLCPP_INFO(get_logger(), "Auto-matched car '%s' -> preset '%s'",
                                     car_id.c_str(), preset_.preset_id.c_str());
                         break;
@@ -627,8 +651,11 @@ private:
         pub_gt_cone_markers_->publish(markers);
     }
 
-    void publish_gpu_sensors(const ac_ipc::AcStateShm& st, const builtin_interfaces::msg::Time& stamp) {
+    void publish_gpu_sensors(const ac_ipc::AcStateShm& st, const ac_core::SynthesizedFrame& frame) {
         if (!enable_gpu_cameras_) return;
+        // Body twist for the LiDAR sweep: velocity of the AC car reference point (vel_ac) and where that point
+        // sits in base_link.
+        const ac_core::Vec3 r_ref = frame.ego_pose.basis.to_local(ac_core::ac_to_enu(st.pos_ac) - frame.ego_pose.pos);
 
         std::vector<uint8_t> rgb_buf;
         std::vector<float> depth_buf;
@@ -639,6 +666,7 @@ private:
             const auto& slot = st.cameras[i];
             if (!slot.enabled || slot.frame_id == 0 || slot.frame_id == cp.last_frame_id) continue;
             cp.last_frame_id = slot.frame_id;
+            const auto stamp = stamp_from_us(ac_core::capture_stamp_us(frame.stamp_us, slot.capture_age_us));
 
             const bool need_rgb = cp.rgb->get_subscription_count() > 0;
             const bool need_preview = cp.preview->get_subscription_count() > 0;
@@ -716,14 +744,16 @@ private:
                     }
                     for (const auto& lp : lidar_pubs_) {
                         if (lp.source_cam_idx != i) continue;
+                        const auto sweep = ac_core::make_sweep_context(
+                            cp.cfg.mount_pos_base_m, cp.cfg.mount_rpy_deg, frame.vel_base, r_ref, frame.omega_base);
                         if (lp.points->get_subscription_count() > 0) {
                             auto pts = ac_core::sample_lidar_from_depth(
-                                depth_buf.data(), w, h, slot.fov_deg, lp.cfg, 1);
+                                depth_buf.data(), w, h, slot.fov_deg, lp.cfg, 1, &sweep);
                             lp.points->publish(make_lidar_cloud(pts, lp.cfg.frame_id, stamp));
                         }
                         if (lp.preview->get_subscription_count() > 0) {
                             auto pts = ac_core::sample_lidar_from_depth(
-                                depth_buf.data(), w, h, slot.fov_deg, lp.cfg, lp.cfg.preview_stride);
+                                depth_buf.data(), w, h, slot.fov_deg, lp.cfg, lp.cfg.preview_stride, &sweep);
                             lp.preview->publish(make_lidar_cloud(pts, lp.cfg.frame_id, stamp));
                         }
                     }
@@ -1362,12 +1392,13 @@ private:
         }
 
         // GPU cameras + Depth-LiDAR (demand-driven)
-        publish_gpu_sensors(st, stamp);
+        publish_gpu_sensors(st, frame);
     }
 
     std::filesystem::path presets_dir_;
     std::filesystem::path tracks_dir_;
     bool auto_match_car_preset_ = true;
+    std::string sensor_mount_variant_;  // bridge config "sensor_mount_variant": preset sensors.mount_variants entry
     bool gt_localization_tf_ = true;
     double publish_hz_ = 100.0;   // publish-rate cap
     double poll_hz_ = 1000.0;     // state-mapping poll rate

@@ -35,7 +35,7 @@ typedef struct AcCameraStreamSlot {
   float near_m;
   float far_m;
   uint32_t has_depth;
-  uint32_t reserved;
+  uint32_t capture_age_us;
 } AcCameraStreamSlot;
 
 typedef struct AcCameraConfigSlot {

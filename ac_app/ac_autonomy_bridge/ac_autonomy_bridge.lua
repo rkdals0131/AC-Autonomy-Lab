@@ -147,6 +147,7 @@ for i = 1, ipc.MAX_CAMERAS do
     rgbHandle = 0,
     depthHandle = 0,
     frameId = 0,
+    captureSimUs = 0,
     lastRenderTime = 0.0,
     worldPos = vec3(),
     worldLook = vec3(0, 0, 1),
@@ -399,6 +400,11 @@ render.onSceneReady(function()
           slot.depthHandle = tonumber(slot.depthCanvas:sharedHandle(true)) or slot.depthHandle
         end
         slot.rgbHandle = tonumber(slot.shot:sharedHandle(true)) or slot.rgbHandle
+        -- Render time on the paused-sim timeline: the car pose this frame was rendered with. publishState()
+        -- runs before the render, so the frame reaches the relay with the next state (capture_age_us).
+        local simNowMs = sim.time or lastSimTimeMs
+        local ahead = (not sim.isPaused and simNowMs > lastSimTimeMs) and math.floor((simNowMs - lastSimTimeMs) * 1000.0) or 0
+        slot.captureSimUs = pausedSimTimeUs + ahead
         slot.frameId = slot.frameId + 1
       end
     end
@@ -717,7 +723,8 @@ local function publishState()
     dst.near_m = slot.nearM
     dst.far_m = slot.farM
     dst.has_depth = (slot.wantDepth and slot.depthHandle ~= 0) and 1 or 0
-    dst.reserved = 0
+    local age = pausedSimTimeUs - slot.captureSimUs
+    dst.capture_age_us = (slot.frameId > 0 and age > 0) and math.min(age, 4000000000) or 0
   end
 
   ac.memoryBarrier()

@@ -59,6 +59,13 @@ struct LidarMountConfig {
     double min_range_m = 0.3;
     double max_range_m = 45.0;
     uint32_t preview_stride = 2;
+    // Rotating sweep: > 0 gives every point a time field and, with the ego twist, the motion distortion of a
+    // real spinning LiDAR (0 = instantaneous scan, all times 0).
+    double scan_period_s = 0.0;
+    // Self mask: drop points inside this base_link box (the car's own body), as a real LiDAR driver's filter.
+    bool self_mask = false;
+    Vec3 self_mask_min_base_m{-0.8, -0.8, -0.5};
+    Vec3 self_mask_max_base_m{2.5, 0.8, 1.3};
 };
 
 // Virtual cone detector fed by track GT. Every realism option defaults to "off" so that a preset
@@ -142,9 +149,16 @@ struct RigPreset {
     std::vector<CameraMountConfig> cameras;
     std::vector<LidarMountConfig> lidars;
     ConeDetectorConfig cone_detector{};
+    std::string mount_variant;                 // applied sensors.mount_variants entry ("" = base rig)
+    std::vector<std::string> mount_variants;   // entries the preset offers
 };
 
-bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, std::string* error = nullptr);
+// mount_variant: name of an entry of the preset's sensors.mount_variants ({"<name>": {"cameras": {"<camera
+// name>": {<keys>}}, "lidars": {"<lidar name>": {<keys>}}}}); its keys override the named camera / lidar entries
+// (e.g. a nose-front or main-hoop mount). An unknown name keeps the base rig and reports it in *error (the load
+// still succeeds).
+bool load_rig_preset(const std::filesystem::path& preset_path, RigPreset& out, std::string* error = nullptr,
+                     const std::string& mount_variant = "");
 
 struct ImuOutput {
     Vec3 linear_accel_mps2{};

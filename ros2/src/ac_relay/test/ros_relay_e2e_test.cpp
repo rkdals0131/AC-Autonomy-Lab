@@ -12,8 +12,11 @@
 
 #include "ac_ipc_layout.hpp"
 #include "coord_frames.hpp"
+#include "sensor_synthesizer.hpp"
 #include "track_loader.hpp"
 #include "win_shm.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <ac_msgs/msg/cone_array.hpp>
 #include <ac_msgs/msg/drive_command.hpp>
@@ -24,6 +27,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 
 #include <algorithm>
@@ -245,9 +249,9 @@ struct RelayPair {
     ChildProc mock, relay;
     std::filesystem::path root = AC_LAB_ROOT;
 
-    bool start_mock(const std::string& extra) {
+    bool start_mock(const std::string& extra, const std::string& car = "m17c") {
         const auto mock_exe = install_lib() / "ac_relay" / "mock_ac.exe";
-        return mock.start("\"" + mock_exe.string() + "\" --track FSK-2026-Skidpad --car m17c --tracks-dir \"" +
+        return mock.start("\"" + mock_exe.string() + "\" --track FSK-2026-Skidpad --car " + car + " --tracks-dir \"" +
                               (root / "tracks").string() + "\" " + extra,
                           root.string());
     }
@@ -485,6 +489,62 @@ TEST(AcRelayE2E, StaleCommandRejectedFreshAccepted) {
 
         exec.cancel();
         spin.join();
+    }
+    rclcpp::shutdown();
+}
+
+// A car whose preset differs from the configured one (mock car ucm_2016, config preset fsk_e_m17c): the relay
+// auto-matches the preset and the camera / LiDAR rig follows it (publishers, /tf_static, sensors config), not
+// only the IMU / GNSS / virtual detector. The camera stamps are announced as capture time.
+TEST(AcRelayE2E, RigFollowsAutoMatchedPreset) {
+    if (!have_skidpad()) GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed";
+    if (!have_relay_config()) GTEST_SKIP() << "bridge/config/bridge.local.json missing (pixi run configure)";
+    use_shm_namespace("e2e72rig");
+
+    const std::filesystem::path root = AC_LAB_ROOT;
+    ac_core::RigPreset ucm{};
+    ASSERT_TRUE(ac_core::load_rig_preset(root / "bridge" / "presets" / "fsk_e_ucm2016.json", ucm));
+    double want_x = std::nan("");
+    for (const auto& c : ucm.cameras) if (c.name == "C_NOSE_WIDE") want_x = c.mount_pos_base_m.x;
+    ASSERT_FALSE(std::isnan(want_x));
+
+    RelayPair pair;
+    ASSERT_TRUE(pair.start_mock("--hz 60", "ucm_2016"));
+    ASSERT_TRUE(pair.start_relay());
+
+    int argc = 0;
+    rclcpp::init(argc, nullptr);
+    {
+        auto node = std::make_shared<rclcpp::Node>("e2e_rig");
+        auto qos_tl = rclcpp::QoS(1).reliable().transient_local();
+        double nose_x = std::nan("");
+        bool lidar_tf = false;
+        std::string preset_id, camera_stamp;
+        auto sub_tf = node->create_subscription<tf2_msgs::msg::TFMessage>(
+            "/tf_static", qos_tl, [&](const tf2_msgs::msg::TFMessage::SharedPtr m) {
+                for (const auto& t : m->transforms) {
+                    if (t.child_frame_id == "camera_C_NOSE_WIDE_link") nose_x = t.transform.translation.x;
+                    if (t.child_frame_id == "lidar_nose_link") lidar_tf = true;
+                }
+            });
+        auto sub_cfg = node->create_subscription<std_msgs::msg::String>(
+            "/ac/sensors/config", qos_tl, [&](const std_msgs::msg::String::SharedPtr m) {
+                const auto j = nlohmann::json::parse(m->data, nullptr, false);
+                if (j.is_object()) {
+                    preset_id = j.value("preset_id", "");
+                    camera_stamp = j.value("camera_stamp", "");
+                }
+            });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (std::chrono::steady_clock::now() < deadline) {
+            rclcpp::spin_some(node);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (preset_id == ucm.preset_id && std::abs(nose_x - want_x) < 1e-6) break;
+        }
+        EXPECT_EQ(preset_id, ucm.preset_id);
+        EXPECT_NEAR(nose_x, want_x, 1e-6);
+        EXPECT_TRUE(lidar_tf);
+        EXPECT_EQ(camera_stamp, "capture");
     }
     rclcpp::shutdown();
 }
