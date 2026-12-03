@@ -50,9 +50,10 @@ def relay_to_class(colour: np.ndarray) -> np.ndarray:
 
 def preprocess(rgb: np.ndarray) -> np.ndarray:
     """(720, 1280, 3) uint8 -> (3, 384, 640) float32 in 0..1 (2x2 area average, bottom pad)."""
-    h = rgb.reshape(SRC_H // 2, 2, SRC_W // 2, 2, 3).mean(axis=(1, 3), dtype=np.float32) / 255.0
+    a = rgb.transpose(2, 0, 1).astype(np.uint16)          # channels first, then 2x2 sums in integers (fast)
+    h = a[:, 0::2, 0::2] + a[:, 1::2, 0::2] + a[:, 0::2, 1::2] + a[:, 1::2, 1::2]
     out = np.zeros((3, IN_H, IN_W), np.float32)
-    out[:, : SRC_H // 2] = h.transpose(2, 0, 1)
+    np.multiply(h, np.float32(0.25 / 255.0), out=out[:, : SRC_H // 2], casting="unsafe")
     return out
 
 
@@ -91,11 +92,11 @@ def load_ds(files: list[Path]):
     """-> list of (img (360, 640, 3) uint8, boxes (M, 4) half-res, cls (M,), range (M,), vis (M,))."""
     out = []
     for f in files:
-        z = np.load(f)
-        fr = z["frame"]
-        for k in range(len(z["imgs"])):
+        with np.load(f) as z:                 # each z[key] decompresses the whole array: read every key once
+            imgs, fr, box, cls, rng_m, vis = (z[k] for k in ("imgs", "frame", "box", "cls", "range_m", "vis"))
+        for k in range(len(imgs)):
             m = fr == k
-            out.append((z["imgs"][k], z["box"][m], z["cls"][m], z["range_m"][m], z["vis"][m]))
+            out.append((imgs[k], box[m], cls[m], rng_m[m], vis[m]))
     return out
 
 
@@ -203,12 +204,12 @@ def focal(pred, gt):
 
 
 def train(train_files: list[Path], out_dir: Path, epochs: int = 60, batch: int = 8, lr: float = 2e-3,
-          seed: int = 0, val_files: list[Path] | None = None) -> Path:
+          seed: int = 0, val_files: list[Path] | None = None, device: str | None = None) -> Path:
     import torch
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     data = [d for d in load_ds(train_files) if len(d[1])]
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
     model = make_model().to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     steps = epochs * math.ceil(len(data) / batch)
@@ -218,7 +219,7 @@ def train(train_files: list[Path], out_dir: Path, epochs: int = 60, batch: int =
     t0 = time.time()
     lock = Path(__file__).resolve().parents[2] / "bridge" / "recordings" / ".game.lock"
     for ep in range(epochs):
-        if lock.exists():                     # lab rule: no GPU training while someone drives the game
+        if dev == "cuda" and lock.exists():   # lab rule: no GPU training while someone drives the game
             print(json.dumps({"stopped": "game lock taken", "epoch": ep}), flush=True)
             break
         model.train()
@@ -253,7 +254,7 @@ def train(train_files: list[Path], out_dir: Path, epochs: int = 60, batch: int =
             scaler.step(opt)
             scaler.update()
             sched.step()
-            tot.append(float(loss))
+            tot.append(float(loss.detach()))
         log.append({"epoch": ep, "loss": round(float(np.mean(tot)), 4), "s": round(time.time() - t0, 1)})
         if ep % 10 == 0 or ep == epochs - 1:
             print(json.dumps(log[-1]), flush=True)
@@ -455,19 +456,21 @@ def fuse(lidar_xy: np.ndarray, lidar_h: np.ndarray, cam_dets: np.ndarray, cam, i
     return cls, keep
 
 
-def fuse_run(bag: Path, model: Path, every: int = 1, seed: int = 0, reject_ghosts: bool = True) -> dict:
-    """perception_bench.run_bag for hoop_real with the colour from the camera net and the ghost rejection."""
+def fuse_run(bag: Path, model: Path, every: int = 1, seed: int = 0, reject_ghosts: bool = True, clf=None) -> dict:
+    """perception_bench.run_bag for hoop_real with the colour from the camera net and the ghost rejection; with
+    `clf` (perception_color.ColourClassifier) the patch classifier colours the LiDAR detections no camera box took."""
+    import perception_color as C
     import perception_bench as PB
     import perception_data as D
     import perception_eval as E
     import perception_lidar as L
     bf, cam, mount, dcfg, need = PB.source_setup(bag, "hoop_real")
-    det = L.LidarConeDetector(dcfg, mount)
+    det = L.LidarConeDetector(dcfg, mount, seed)
     cd = CamDetector(model)
     rng = np.random.default_rng(seed)
     ev = E.FrameEval(sensor_xy=tuple(mount.t[:2]), fov_deg=100.0, max_range=40.0)
     lat_l, lat_c = [], []
-    rows = {"t": [], "pose": [], "speed": [], "det_xy": [], "det_col": [], "lat_ms": []}
+    rows = {"t": [], "pose": [], "speed": [], "det_xy": [], "det_col": [], "det_large": [], "lat_ms": []}
     for fr in bf.frames(every, 2, need=need, t_offset=bf.camera_stamp_offset):
         scan = PB.make_scan("hoop_real", fr, cam, rng)
         t1 = time.perf_counter()
@@ -479,8 +482,15 @@ def fuse_run(bag: Path, model: Path, every: int = 1, seed: int = 0, reject_ghost
         lat_l.append(1e3 * (t2 - t1))
         lat_c.append(1e3 * (t3 - t2))
         col = np.where(cls == 3, 2, cls)                       # perception_color classes: orange large -> orange
-        xy = out.xy[keep]
+        if clf is not None:
+            for j in np.nonzero((col < 0) & keep)[0]:
+                f = C.patch_features(fr.rgb, C.cone_box(cam, out.xy[j], out.height[j]))
+                if f is not None:
+                    k, _ = clf.predict(f[None], min_prob=0.6)
+                    col[j] = int(k[0])
         col = col[keep]
+        xy = out.xy[keep]
+        large = (np.asarray(out.size) == "large")[keep] if len(out) else np.zeros(0, bool)
         lab = D.label_frame(bf.st, fr, cam, mount)
         ev.add(xy, np.column_stack([lab["x"], lab["y"]]) if len(lab["x"]) else np.zeros((0, 2)), gt_vis=lab["vis"],
                det_col=col, gt_col=PB.gt_class(lab["colour"]), gt_nl=lab["n_lidar"], latency_ms=lat_l[-1] + lat_c[-1],
@@ -489,10 +499,12 @@ def fuse_run(bag: Path, model: Path, every: int = 1, seed: int = 0, reject_ghost
         rows["pose"].append((fr.pose.p[0], fr.pose.p[1], fr.pose.yaw))
         rows["speed"].append(float(np.hypot(fr.pose.v[0], fr.pose.v[1])))
         rows["det_xy"].append(xy)
-        rows["det_col"].append(np.where(cls[keep] == 3, 3, col))
+        rows["det_col"].append(np.where(large, 3, col))
+        rows["det_large"].append(large)
         rows["lat_ms"].append(lat_l[-1] + lat_c[-1])
     G, Dd = ev.arrays()
-    res = {"bag": bag.name, "source": "hoop_fused" if reject_ghosts else "hoop_fused_noreject", "ev": ev, "G": G,
+    name = ("hoop_fused" if reject_ghosts else "hoop_fused_noreject") + ("_clf" if clf is not None else "")
+    res = {"bag": bag.name, "source": name, "ev": ev, "G": G,
            "D": Dd, "rows": rows, "sensor_xy": tuple(mount.t[:2]), "totals": E.totals(ev), "summary": E.summary(ev)}
     res["latency"] = {"lidar_ms_p50": round(float(np.median(lat_l)), 2), "camera_fuse_ms_p50": round(float(np.median(lat_c)), 2),
                       "camera_fuse_ms_p95": round(float(np.percentile(lat_c, 95)), 2)}
@@ -510,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--no-reject", action="store_true")
+    ap.add_argument("--clf", default="", help="perception_color classifier JSON: colour for detections without a camera box")
     a = ap.parse_args(argv)
     out = Path(a.out)
     if a.cmd == "build":
@@ -526,7 +539,11 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "fuse":
         import perception_bench as PB
         for b in a.bags:
-            res = fuse_run(Path(b), Path(a.model), every=a.every, reject_ghosts=not a.no_reject)
+            clf = None
+            if a.clf:
+                import perception_color as C
+                clf = C.ColourClassifier.load(a.clf)
+            res = fuse_run(Path(b), Path(a.model), every=a.every, reject_ghosts=not a.no_reject, clf=clf)
             print(json.dumps({"bag": res["bag"], "source": res["source"], **res["totals"], **res["latency"]}), flush=True)
             PB.save_run(res, out)
             (out / f"summary_{res['bag']}_{res['source']}.json").write_text(
