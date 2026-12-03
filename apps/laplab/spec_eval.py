@@ -178,9 +178,12 @@ def param_compare(model: dict, ref: dict) -> list[dict]:
 
 
 # ============================================================================ runs
-def sensitivity(ev: Evaluator, spec: dict, base_metrics: dict, log=print, on_row=None) -> list[dict]:
+def sensitivity(ev: Evaluator, spec: dict, base_metrics: dict, log=print, on_row=None,
+                reverse: bool = False) -> list[dict]:
     """Dimensions (footprint only) are skipped: they do not enter the dynamics."""
     ranges = {k: v for k, v in VS.dr_ranges(spec).items() if not k.startswith("dimensions.")}
+    if reverse:                      # a second process can work from the other end (merge the rows by leaf)
+        ranges = dict(reversed(list(ranges.items())))
     rows = []
     t0 = time.time()
     for i, (path, r) in enumerate(ranges.items()):
@@ -230,6 +233,7 @@ def main(argv=None) -> int:
     ap.add_argument("--sens", action="store_true")
     ap.add_argument("--sens-radii", default="8,20,35", help="circle radii of the limit table in the sensitivity runs")
     ap.add_argument("--sens-max-starts", type=int, default=300)
+    ap.add_argument("--sens-reverse", action="store_true", help="sensitivity leaves in reverse order")
     ap.add_argument("--subst", action="store_true")
     ap.add_argument("-o", "--out", default="")
     args = ap.parse_args(argv)
@@ -275,7 +279,7 @@ def main(argv=None) -> int:
         def partial(rows):
             res["sensitivity"] = rows
             save()
-        res["sensitivity"] = sensitivity(ev, spec, base, on_row=partial)
+        res["sensitivity"] = sensitivity(ev, spec, base, on_row=partial, reverse=args.sens_reverse)
         save()
     save()
     print(f"-> {out} ({res['seconds']} s)")
