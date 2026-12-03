@@ -510,7 +510,8 @@ def _run(args, cands, ros: bool) -> int:
                     e = FeedEnv(e, feed)
                     keeper = LeaseKeeper(e)
                     try:
-                        pose0 = look(e, feed, start, perc.look_s)
+                        pose0 = look(e, feed, start, perc.look_s, settle_s=perc.settle_s,
+                                     new_mapper=perc.new_mapper)
                         e.release()      # building the drivers (MPC) can outlast the command lease: disarm first
                         est_course, _, wrap, pdiag, _ = perc.course(course, e.vehicle,
                                                                     {**default_params(), **cands[0].params},
@@ -531,6 +532,9 @@ def _run(args, cands, ros: bool) -> int:
                                           EpisodeConfig(traj_hz=args.traj_hz), recorder=rec)
                 finally:
                     if feed is not None:
+                        rf0 = find_refit(sd.primary)
+                        if rf0 is not None and hasattr(rf0, "finish"):
+                            rf0.finish()                  # a refit still running on its worker thread
                         feed.close()
                 if hasattr(e, "frames_skipped"):
                     res["frames_skipped"] = e.frames_skipped - fs0
@@ -539,6 +543,8 @@ def _run(args, cands, ros: bool) -> int:
                     res["perception"] = {"map": pdiag, "feed": feed.summary(), "lease_resends": keeper.sent}
                     if rf is not None:
                         res["perception"].update(refits=rf.refits, refit_failures=rf.failures)
+                        if hasattr(rf, "stats"):
+                            res["perception"]["refit"] = rf.stats()
                         if rf.course is not None:
                             res["perception"]["map_final"] = rf.est.errors(rf.course, rf.params)
                 return res

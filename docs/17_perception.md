@@ -302,7 +302,7 @@ pixi run python apps/laplab/perception_node.py --source front \
 
 - `RosConeFeed`: ConeArray(base_link, 촬영 stamp)와 GT odom을 구독하고, `PoseHistory`로 촬영 시각의 자세를 보간해(yaw 감김 처리) 매퍼에 넣습니다. 자세가 아직 없으면 기다리고, 기록보다 오래된 스캔은 버립니다.
 - `drive.py --env ros --perception "ros:<topic>[,protocol=online|static,look_s=2,refit_s=1,mapper=ghost|plain,min_conf=0]"`: 출발점에서 브레이크를 잡고 `look_s` 동안 지도를 만들고(`look`), `CourseEstimator`로 코스를 맞춘 뒤 주 드라이버가 추정 코스를 달립니다. 계시와 콘 접촉 판정은 GT 코스입니다. `online`이면 `OnlineRefit`이 `refit_s`마다 커진 지도로 코스를 다시 맞춰 경로를 바꿉니다.
-- `LeaseKeeper` / `LiveRefit`: 재적합 한 번(추정 25 ms + 경로 25 ms + MPC `set_path` ~220 ms)이 relay의 명령 lease 200 ms를 넘어 첫 재적합에서 `disarmed:TIMEOUT`이 났습니다. 재적합 동안 스레드가 마지막 명령을 50 ms마다 다시 보냅니다. `look` 뒤 드라이버 생성 전에는 disarm합니다(재 arm은 에피소드 reset).
+- `LeaseKeeper` / `LiveRefit`: 재적합 한 번(추정 25 ms + 경로 25 ms + MPC `set_path` ~220 ms)이 relay의 명령 lease 200 ms를 넘어 첫 재적합에서 `disarmed:TIMEOUT`이 났습니다. 처음에는 재적합 동안 스레드가 마지막 명령을 50 ms마다 다시 보내게 했고, 지금은 재적합을 루프 밖에서 합니다(§10.6). `LeaseKeeper`는 루프 안 재적합(`bg=0`)의 대비책으로만 남았습니다. `look` 뒤 드라이버 생성 전에는 disarm합니다(재 arm은 에피소드 reset).
 - 오프라인: `perception_live.py replay --bag <bag> [--run <npz>]`. ROS 수준 재생 시험은 `data/notes/p1/e33_ros_replay.py`(자체 재생기 `bagplay.py`; 이 PC의 `ros2 bag play`는 메시지 없이 종료 코드 1로 끝나고 rosbag2_py의 mcap open이 가끔 access violation으로 죽어서 재시도합니다).
 
 bag을 노드 → 토픽 → `RosConeFeed` → ghost 매퍼로 재생한 결과(cm; accel은 결승선 횡오차):
@@ -348,3 +348,36 @@ GT+노이즈(표 모델) 대조는 `bench.py`(동역학 모델 `ucm_2016_dyn_v2`
 3. relay 재시작 후 `perception_node.py --source front|lidar --topic /ac/sensing/cones ...`, 소비자는 `--perception ros:/ac/sensing/cones,...`.
 
 1번 없이 `front` 소스로 지금처럼 `/ac/perception/cones`를 쓰면 relay 변경이 필요 없습니다.
+
+### 10.6 Skidpad 인지 격차 줄이기
+
+§10.4의 skidpad 격차(+0.4~1.6, 콘 접촉 1회)를 세 가지로 고쳤습니다. 옵션은 `--perception ros:<topic>,...,bg=1,max_step=0.03,static_frac=0.5`이고 모두 기본값입니다.
+
+1. **루프 밖 재적합**(`LiveRefit(background=True)`, `PreparedPath`):
+   - 제어 스레드가 act 사이에 드라이버(와 trim 같은 하위 드라이버)를 얕게 복사하고 속성을 스냅샷합니다.
+   - 작업 스레드가 지도 스냅샷으로 코스 적합 → 변화 제한 → 경로 → 복사본의 `set_path`를 합니다.
+   - 다음 act 시작에서 `set_path`가 바꾼 속성만 실제 드라이버에 옮기고(0.1 ms 이하), 투영 hint는 그 순간의 호 길이로 다시 맞춥니다.
+   - MPC 코드는 바꾸지 않았습니다. 작업 시간은 GIL을 나눠 써서 560~780 ms로 늘었지만 루프는 멈추지 않습니다.
+   - 오프라인(dyn_v2, MPC)에서 루프 안 재적합은 act 최대 325 ms(100 ms 넘는 스텝 7개), 루프 밖은 최대 31 ms(0개)였고 비용은 같았습니다(19.674 / 19.671).
+2. **변화 제한**(`limit_course_change`): 재적합 한 번에 skidpad 기하(두 원 중심, 출발·결승점, 안쪽·바깥 반지름)가 이전 코스에서 `max_step` 3 cm보다 많이 움직이지 않습니다. 정적 코스에서 시작하고, 여러 번 재적합하며 따라갑니다. 게임에서는 에피소드마다 1회만 걸렸습니다(정지 지도가 이미 좋음).
+3. **정지 지도**: 게임에서 출발점 정지 중 스캔을 7 s 기록해(`data/notes/p1/m3/look_trials.py`) 창을 비교했습니다.
+   - 오차가 텔레포트 직후 과도 때문이 아니었습니다. 히트 3~5개짜리 가짜 군집(GT 콘에서 1~1.8 m; 진짜 콘은 14~17 히트)이 원 적합을 끌어 원 중심 4~13 cm, 안쪽 반지름이 최대 58 cm 틀렸습니다. look을 4 s로 늘리면 이런 군집이 더 쌓여 오히려 나빠졌습니다(p50 5.1 cm).
+   - 정지 적합은 이제 스캔의 `static_frac`(0.5) 이상에서 보인 콘만 씁니다. 같은 기록에서 look 2 s의 원 중심 오차가 최대 5.1 → 1.4 cm(p50 1.2 cm)가 됐습니다.
+   - hoop LiDAR(`sensor_mount_variant: "hoop"`, 수평 100°)는 C_FRONT(70°)보다 넓습니다. 하지만 오차의 원인이 시야가 아니라 가짜 군집이었고, 문턱만으로 정지 오차가 끝 지도 수준(0.5~0.7 cm) 가까이 왔으므로 쓰지 않습니다(relay 변경 없음).
+   - bag들은 출발점에 0.4~0.5 s만 서 있어 look 길이 비교는 게임 기록으로 했습니다.
+
+게임(ucm_2016, acl_proving_ground-all, G1b MPC, 노드 `--source front`):
+
+| 입력 | 비용 | 랩 s | 콘 | 스텝 간격 최대 ms | 건너뛴 프레임 | 정지 지도 c / r_in cm | 끝 지도 c cm | 재적합 (제한) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| GT | 19.103 | 4.751 / 4.717 | 0 | 17.7 | 0 | — | — | — |
+| GT | 19.105 | 4.753 / 4.720 | 0 | 17.4 | 0 | — | — | — |
+| 인지 | 19.147 | 4.757 / 4.723 | 0 | 33.7 | 37 | 1.0 / 0.7 | 0.53 | 14 (1) |
+| 인지 | 19.175 | 4.756 / 4.727 | 0 | 33.5 | 32 | 1.0 / 1.3 | 0.58 | 14 (1) |
+| 인지 | 19.158 | 4.761 / 4.724 | 0 | 33.6 | 39 | 1.0 / 1.2 | 0.70 | 16 (1) |
+| (§10.4, 이전) 인지 | 19.52~20.70 | | 0~3 | 150~167 | 91~110 | 6.4~10.0 / 4.5~7.2 | 0.5~3.9 | 12~16 |
+
+- 기준(콘 0, 시간 GT의 +1 % 안)을 만족합니다. 비용은 GT 평균 19.104 대비 +0.2~0.4 %입니다.
+- 명령 사이 간격은 최대 한 프레임(33 ms)이고 lease 재전송은 0회입니다. 남은 건너뛴 프레임 30~40개는 작업 스레드와 GIL을 나눠 쓴 탓입니다.
+- 노드: 9.84 Hz, 처리 46 / 66 ms(p50 / p95).
+

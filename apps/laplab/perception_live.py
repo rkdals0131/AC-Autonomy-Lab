@@ -25,6 +25,7 @@ import json
 import math
 import sys
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -198,6 +199,9 @@ class FeedEnv:
         self.last_cmd = None
         getattr(self.env, "release", lambda: None)()
 
+    def close(self):
+        getattr(self.env, "close", lambda: None)()
+
 
 class LeaseKeeper:
     """keeper(): a context in which a thread re-sends the FeedEnv's last command every period_s through the
@@ -235,37 +239,210 @@ class LeaseKeeper:
             th.join()
 
 
-class LiveRefit(P.OnlineRefit):
-    """OnlineRefit whose refits run inside keeper() (LeaseKeeper), so a live command lease survives them."""
+def limit_course_change(est: P.CourseEstimator, prev, new, max_step_m: float):
+    """The new course with each skidpad geometry parameter (circle centres, start / finish points, ring radii)
+    moved at most max_step_m from prev (a refit cannot jump the path near the cones; repeated refits converge).
+    Other course kinds, no prev, or max_step_m <= 0: new unchanged. Returns (course, limited?)."""
+    if prev is None or max_step_m <= 0 or est.kind != "skidpad":
+        return new, False
+    a, b = prev.geo, new.geo
+    hit = False
 
-    def __init__(self, *a, keeper=None, **kw):
+    def step(x0, x1):
+        nonlocal hit
+        x0, x1 = np.asarray(x0, float), np.asarray(x1, float)
+        d = x1 - x0
+        n = float(np.linalg.norm(d))
+        if n <= max_step_m:
+            return x1
+        hit = True
+        return x0 + d * (max_step_m / n)
+    geo = P.replace(b, c_right=step(a.c_right, b.c_right), c_left=step(a.c_left, b.c_left),
+                    start=step(a.start, b.start), finish=step(a.finish, b.finish),
+                    r_inner=float(step([a.r_inner], [b.r_inner])[0]), r_outer=float(step([a.r_outer], [b.r_outer])[0]))
+    if not hit:
+        return new, False
+    g = est.gt
+    return P.SkidpadCourse(geo, est.vehicle, driver=g.driver, scoring=g.scoring, transitions=g.transitions,
+                           run_out_m=g.run_out_m), True
+
+
+def _sub_drivers(d) -> list[str]:
+    """Attributes of d holding a path-following sub-driver (a track + speed profile, e.g. the MPC's trim)."""
+    return [k for k, v in vars(d).items() if hasattr(v, "track") and hasattr(v, "profile") and hasattr(v, "params")]
+
+
+class PreparedPath:
+    """A path swap computed off the control thread.
+    PreparedPath(d) (control thread, between two act calls): shallow copies of the driver and of its sub-drivers,
+    and a snapshot of their attributes. prepare(path, course) (worker): the copy's set_path (for a PathDriver: the
+    speed profile). apply() (control thread): only the attributes the copy's set_path replaced go onto the live
+    driver; the projection hint (a path index the driver moves every step) is re-mapped then to the same arc
+    length on the new path."""
+
+    def __init__(self, d):
+        import copy as _copy
+        self.d, self.path, self.course, self.profile = d, None, None, None
+        self.snap = dict(vars(d))
+        self.copy, self.sub_snap, self.sub_copy = None, {}, {}
+        if hasattr(d, "set_path"):
+            c = _copy.copy(d)
+            for k in _sub_drivers(d):
+                self.sub_snap[k] = dict(vars(getattr(d, k)))
+                self.sub_copy[k] = _copy.copy(getattr(d, k))
+                setattr(c, k, self.sub_copy[k])
+            self.copy = c
+
+    def prepare(self, path, course) -> None:
+        self.path, self.course = path, course
+        if self.copy is not None:
+            if P._takes_two(self.copy.set_path):
+                self.copy.set_path(path, course)
+            else:
+                self.copy.set_path(path)
+        else:
+            self.profile = self.d._profile(path, self.d.params)
+
+    def apply(self) -> None:
+        d = self.d
+        if self.copy is None:
+            d.track, d.profile = self.path, self.profile
+            return
+        hint, old_path = vars(d).get("hint"), vars(d).get("path")
+        for k, v in vars(self.copy).items():
+            if k in self.sub_copy or k == "hint":
+                continue
+            if k not in self.snap or v is not self.snap[k]:
+                setattr(d, k, v)
+        for k, c in self.sub_copy.items():
+            sub, snap = getattr(d, k), self.sub_snap[k]
+            for kk, v in vars(c).items():
+                if kk not in snap or v is not snap[kk]:
+                    setattr(sub, kk, v)
+        if hint is not None and old_path is not None and hasattr(old_path, "s"):
+            s_old = float(old_path.s[min(int(hint), len(old_path.s) - 1)])
+            d.hint = int(min(np.searchsorted(self.path.s, s_old), self.path.n - 1))
+
+
+class LiveRefit(P.OnlineRefit):
+    """OnlineRefit for a live loop. With background=True a refit (map snapshot -> course fit -> change limit ->
+    path -> the driver's set_path on a copy) runs on a worker thread and the loop swaps the result in at the start
+    of the next act() (PreparedPath.apply), so the commands do not pause. max_step_m: limit_course_change per
+    refit. keeper (LeaseKeeper): only for refits that run in the loop (background=False or a driver with neither
+    set_path nor _profile)."""
+
+    def __init__(self, *a, keeper=None, background: bool = True, max_step_m: float = 0.0, **kw):
         super().__init__(*a, **kw)
-        self.keeper = keeper
+        self.keeper, self.background, self.max_step = keeper, background, max_step_m
+        self.job: threading.Thread | None = None
+        self.pending: tuple | None = None
+        self.limited = 0
+        self.sync_refits = 0
+        self.apply_ms: list[float] = []
+        self.work_ms: list[float] = []
+
+    def _can_bg(self) -> bool:
+        d = self.inner
+        return self.background and (hasattr(d, "set_path") or hasattr(d, "_profile"))
+
+    def _fit(self, cones, labs):
+        course, _ = self.est.build(cones, labs, self.pose0, refine=True)
+        return limit_course_change(self.est, self.course, course, self.max_step)
+
+    def _launch(self, cones, labs) -> None:
+        prep = PreparedPath(self.inner)          # on the control thread, between two act calls
+        self.pending = None
+
+        def run():
+            t0 = time.perf_counter()
+            try:
+                course, lim = self._fit(cones, labs)
+                prep.prepare(course.path(self.params), course)
+                self.pending = (prep, course, lim)
+            except (ValueError, np.linalg.LinAlgError):
+                self.pending = ("fail",)
+            self.work_ms.append((time.perf_counter() - t0) * 1e3)
+        self.job = threading.Thread(target=run, daemon=True)
+        self.job.start()
+
+    def _collect(self) -> None:
+        if self.job is None or self.job.is_alive():
+            return
+        self.job.join()
+        self.job = None
+        res, self.pending = self.pending, None
+        if res is None or res[0] == "fail":
+            self.failures += 1
+            return
+        pp, course, lim = res
+        t0 = time.perf_counter()
+        pp.apply()
+        self.apply_ms.append((time.perf_counter() - t0) * 1e3)
+        self.course = course
+        self.refits += 1
+        self.limited += int(lim)
 
     def act(self, o):
-        due = (self.keeper is not None and self.last_t is not None and o.t - self.last_t >= self.refit_s
-               and not self.inner.stop_mode)
-        if not due:
-            return super().act(o)
-        with self.keeper():
-            return super().act(o)
+        if self.background:
+            self._collect()
+        if self.last_t is None:
+            self.last_t = o.t
+        elif (o.t - self.last_t >= self.refit_s and not self.inner.stop_mode and self.job is None):
+            cones, labs, _ = self.mapper.cones()
+            if len(cones) != self.n_cones:
+                self.last_t = o.t
+                self.n_cones = len(cones)
+                if self._can_bg():
+                    self._launch(cones, labs)
+                else:
+                    self._refit_sync(cones, labs)
+        return self.inner.act(o)
 
-    def close(self):
-        getattr(self.env, "close", lambda: None)()
+    def _refit_sync(self, cones, labs) -> None:
+        ctx = self.keeper() if self.keeper is not None else contextlib.nullcontext()
+        with ctx:
+            try:
+                course, lim = self._fit(cones, labs)
+                self._swap(course.path(self.params), course)
+                self.course = course
+                self.refits += 1
+                self.limited += int(lim)
+                self.sync_refits += 1
+            except (ValueError, np.linalg.LinAlgError):
+                self.failures += 1
+
+    def finish(self) -> None:
+        """Wait for a refit still running (end of the episode) and drop it."""
+        if self.job is not None:
+            self.job.join()
+            self.job = None
+            self.pending = None
+
+    def stats(self) -> dict:
+        q = lambda v: (round(float(np.percentile(v, 50)), 1), round(float(max(v)), 1)) if v else None  # noqa: E731
+        return {"refits": self.refits, "failures": self.failures, "limited": self.limited,
+                "sync_refits": self.sync_refits, "work_ms_p50_max": q(self.work_ms),
+                "apply_ms_p50_max": q(self.apply_ms)}
 
 
 def look(env, feed: ConeFeed, start: tuple[float, float, float], look_s: float = 2.0, min_scans: int = 5,
-         max_s: float = 6.0):
+         max_s: float = 6.0, settle_s: float = 0.0, new_mapper=None):
     """Static protocol: reset at the start, hold the brake and map for look_s of sim time (at least min_scans
-    scans, at most max_s). Returns the car's pose there (the estimator's pose0)."""
+    scans, at most max_s + settle_s). settle_s > 0 with new_mapper: the map restarts (new_mapper()) once the car
+    has stood settle_s after the reset (the scans of the settling chassis are left out). Returns the car's pose
+    at the end (the estimator's pose0)."""
     from driver import Command
     o = env.reset(*start)
     t0 = o.t
+    settled = settle_s <= 0 or new_mapper is None
     while True:
         o = env.step(Command(brake=1.0))
         feed.pump()
+        if not settled and o.t - t0 >= settle_s:
+            feed.mapper, feed.scans, settled, t0 = new_mapper(), 0, True, o.t
+            continue
         dt = o.t - t0
-        if (dt >= look_s and feed.scans >= min_scans) or dt >= max_s:
+        if settled and ((dt >= look_s and feed.scans >= min_scans) or dt >= max_s):
             break
     return (o.x, o.y, o.yaw)
 
@@ -298,12 +475,20 @@ class PerceptionSetup:
         self.refit_s = float(opts.get("refit_s", 1.0))
         self.mapper_kind = opts.get("mapper", "ghost")
         self.min_conf = float(opts.get("min_conf", 0.0))
+        self.background = opts.get("bg", "1") not in ("0", "false", "no")
+        self.max_step = float(opts.get("max_step", 0.03))
+        self.settle_s = float(opts.get("settle_s", 0.0))
+        self.static_frac = float(opts.get("static_frac", 0.5))
         if self.protocol not in ("static", "online"):
             raise ValueError(f"--perception protocol {self.protocol}: static or online")
 
     def describe(self) -> dict:
         return {"topic": self.topic, "protocol": self.protocol, "look_s": self.look_s, "refit_s": self.refit_s,
-                "mapper": self.mapper_kind, "min_conf": self.min_conf}
+                "mapper": self.mapper_kind, "min_conf": self.min_conf, "bg": self.background,
+                "max_step": self.max_step, "settle_s": self.settle_s, "static_frac": self.static_frac}
+
+    def new_mapper(self):
+        return make_mapper(self.mapper_kind)
 
     def feed(self, node):
         return RosConeFeed(node, self.topic, make_mapper(self.mapper_kind), min_conf=self.min_conf)
@@ -312,13 +497,20 @@ class PerceptionSetup:
         """(course, path, wrap or None, map diag, estimator). Raises ValueError when no course can be fitted.
         keeper: LeaseKeeper of the live env (refits keep the command lease alive)."""
         est = P.CourseEstimator(gt_course, vehicle)
-        xy, labs, _ = feed.mapper.cones()
+        # standing still a real cone is seen in nearly every scan: the static fit takes only the cones seen in at
+        # least static_frac of them (the stray low-hit clusters pulled the ring fit by 4-13 cm in the game)
+        mh = max(int(getattr(feed.mapper, "min_hits", 3)), math.ceil(self.static_frac * feed.scans))
+        xy, labs, _ = feed.mapper.cones(min_hits=mh)
         course, diag = est.build(xy, labs, pose0)
         path = course.path(params)
         diag = {**diag, **est.errors(course, params), "map_cones": int(len(xy)), **self.describe()}
         wrap = None
         if self.protocol == "online":
-            wrap = lambda d: LiveRefit(d, est, feed.mapper, params, pose0, self.refit_s, keeper=keeper)  # noqa: E731
+            def wrap(d):
+                rf = LiveRefit(d, est, feed.mapper, params, pose0, self.refit_s, keeper=keeper,
+                               background=self.background, max_step_m=self.max_step)
+                rf.course = course                 # the change limit starts from the static course
+                return rf
         return course, path, wrap, diag, est
 
 

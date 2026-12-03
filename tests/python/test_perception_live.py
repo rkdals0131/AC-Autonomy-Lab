@@ -162,7 +162,8 @@ class TestConsumerLoop(unittest.TestCase):
         fenv.step(Command(throttle=0.5))
         mp = P.ConeMapper(min_hits=1)
         mp.add(np.array([[5.0, 0.0]]), ["blue"], (0.0, 0.0, 0.0))
-        rf = LV.LiveRefit(SlowInner(), Est(), mp, {}, (0, 0, 0), 1.0, keeper=LV.LeaseKeeper(fenv))
+        rf = LV.LiveRefit(SlowInner(), Est(), mp, {}, (0, 0, 0), 1.0, keeper=LV.LeaseKeeper(fenv),
+                          background=False)
         o = type("O", (), {"t": 0.0})()
         rf.act(o)
         o.t = 1.5
@@ -170,6 +171,64 @@ class TestConsumerLoop(unittest.TestCase):
         self.assertEqual(rf.refits, 1)
         self.assertGreaterEqual(len(ros.sent) - 1, 3)                  # re-sent while set_path ran
         self.assertTrue(all(c.throttle == 0.5 for c in ros.sent))     # the last command, unchanged
+
+    def test_limit_course_change(self):
+        from dataclasses import replace
+        veh = VehicleInfo()
+        gt = make_course("skidpad_std", veh, event="skidpad", scoring="ksae")
+        est = P.CourseEstimator(gt, veh)
+        g = gt.geo
+        far = P.SkidpadCourse(replace(g, c_right=g.c_right + [0.10, 0.0], r_inner=g.r_inner - 0.01), veh,
+                              driver=gt.driver, scoring=gt.scoring, transitions=gt.transitions, run_out_m=gt.run_out_m)
+        c, lim = LV.limit_course_change(est, gt, far, 0.03)
+        self.assertTrue(lim)
+        self.assertAlmostEqual(float(c.geo.c_right[0] - g.c_right[0]), 0.03, places=9)   # clipped
+        self.assertAlmostEqual(c.geo.r_inner, g.r_inner - 0.01, places=9)                # within the step
+        c2, lim2 = LV.limit_course_change(est, gt, far, 0.0)                              # off
+        self.assertIs(c2, far)
+        self.assertFalse(lim2)
+
+    def test_prepared_path_swaps_only_what_set_path_changed(self):
+        import threading
+
+        class Path:
+            def __init__(self, s):
+                self.s, self.n = np.asarray(s, float), len(s)
+
+        class Trim:
+            def __init__(self):
+                self.track, self.profile, self.params, self.v = None, None, {}, 0
+
+        class Drv:
+            def __init__(self):
+                self.path, self.ref, self.hint, self.X, self.trim = Path(np.arange(0.0, 100.0)), "r0", 10, 0, Trim()
+
+            def act(self, o):
+                self.X += 1                      # state the loop changes while the refit runs
+                self.hint += 1
+                self.trim.v += 1
+                return Command()
+
+            def set_path(self, path, course=None):
+                self.path, self.ref = path, f"ref{path.n}"
+                self.trim.track, self.trim.profile = path, "prof"
+
+        d = Drv()
+        pp = LV.PreparedPath(d)                 # control thread
+        newp = Path(np.arange(0.0, 200.0, 0.5))
+        th = threading.Thread(target=pp.prepare, args=(newp, None))
+        th.start()
+        th.join()
+        for _ in range(5):                       # the loop keeps going meanwhile
+            d.act(None)
+        self.assertEqual(d.ref, "r0")            # nothing applied yet
+        pp.apply()
+        self.assertIs(d.path, newp)
+        self.assertEqual(d.ref, f"ref{newp.n}")
+        self.assertIs(d.trim.track, newp)
+        self.assertEqual(d.trim.profile, "prof")
+        self.assertEqual((d.X, d.trim.v), (5, 5))  # loop state kept
+        self.assertEqual(d.hint, 30)               # s = 15 m on the old path -> index 30 on the new one
 
     def test_setup_spec(self):
         s = LV.PerceptionSetup("ros:/x,protocol=static,mapper=plain,look_s=3")
