@@ -7,6 +7,7 @@
   pixi run tune -- --hours 8
   # drive the best parameters found so far, e.g. to watch them
   pixi run tune -- --replay bridge/recordings/laptune/<session>/best.json --repeats 3
+  pixi run tune -- --replay <best.json> --repeats 10 --set launch_hold_s=1.5       # with overrides
 
 Courses: closed tracks (timed lap(s) from a standing start) and the FS skidpad (mean of the two timed laps).
 Noise-robust tuning in the fitted model (--env dyn --robust --robust-set mix): the cost of a candidate is the mean
@@ -416,6 +417,9 @@ def _main(argv: list[str] | None = None) -> int:
     try:
         if args.replay:
             params = {**default_params(), **json.loads(Path(args.replay).read_text(encoding="utf-8"))["params"]}
+            for kv in filter(None, (s.strip() for s in args.set.split(","))):     # --set overrides the replay too
+                k, v = kv.split("=")
+                params[k.strip()] = float(v)
             for _ in range(args.repeats):
                 run_trial("replay", params)
             write_report(sess, meta, names)

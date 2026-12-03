@@ -71,6 +71,13 @@ PARAM_SPACE: list[ParamSpec] = [
     ParamSpec("tc_slip", 0.03, 0.4, 0.15, doc="traction control: target slip ratio of the driven wheels"),
     ParamSpec("tc_gain", 0.0, 20.0, 0.0, doc="traction control: throttle cut per unit slip above the target "
                                               "(0 = off)"),
+    # launch staging (game): AC's automatic clutch starts its engagement ramp (~1/s) from a state left over from
+    # the gear engagement, so a gear request in the same frame as the throttle launches from clutch 0 / 0.13 / 0.31
+    # at random. Holding the brake in gear 1 first makes the start state deterministic (clutch 0); throttle against
+    # the brake for the last launch_pre_s of the hold pre-engages the clutch (~0.5 after 0.5 s at 0.6).
+    ParamSpec("launch_hold_s", 0.0, 2.0, 0.0, doc="launch: brake held in gear 1 before the launch (s, 0 = off)"),
+    ParamSpec("launch_pre_s", 0.0, 0.8, 0.0, doc="launch: throttle against the brake at the end of the hold (s)"),
+    ParamSpec("launch_pre_thr", 0.0, 1.0, 0.6, doc="launch: throttle during launch_pre_s"),
 ]
 CIRCUIT_PARAMS = ["line", "a_lat", "a_acc", "a_brake", "v_max", "t_preview", "la_min", "la_gain", "k_cte",
                   "kp_speed", "k_us"]

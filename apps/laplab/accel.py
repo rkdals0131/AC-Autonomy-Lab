@@ -10,7 +10,9 @@ Courses:
   tuned in the game while the skidpad map is loaded (the first 20 m decide most of an acceleration run).
 
 The launch driver keeps the path follower's steering and replaces the speed controller: throttle ramp from
-`launch_thr` to 1 over `launch_ramp_s`, then traction control on the driven wheels' slip ratio.
+`launch_thr` to 1 over `launch_ramp_s`, then traction control on the driven wheels' slip ratio. Optional staging
+before that (`launch_hold_s`, `launch_pre_s`, `launch_pre_thr`): brake held in gear 1, the last part with throttle
+against the brake, so the game's automatic clutch starts the launch from a known state.
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ class LaunchDriver(PathDriver):
     def reset(self) -> None:
         super().reset()
         self.t0: float | None = None
+        self.t_stage: float | None = None
         self.tc_cut = 0.0
 
     def act(self, o: Obs) -> Command:
@@ -39,6 +42,14 @@ class LaunchDriver(PathDriver):
         if self.stop_mode:
             return cmd
         p = self.params
+        # staging (launch_hold_s > 0): brake held in gear 1, the last launch_pre_s with throttle against the brake
+        if getattr(self, "t_stage", None) is None:
+            self.t_stage = o.t
+        hold = float(p.get("launch_hold_s", 0.0))
+        if hold > 0.0 and self.t0 is None and o.t - self.t_stage < hold - 1e-6:
+            pre = float(p.get("launch_pre_s", 0.0))
+            thr = float(p.get("launch_pre_thr", 0.6)) if o.t - self.t_stage >= hold - pre - 1e-6 else 0.0
+            return Command(steer=cmd.steer, throttle=thr, brake=1.0, gear=1 if o.gear <= 0 else -2)
         if getattr(self, "t0", None) is None:
             self.t0, self.tc_cut = o.t, 0.0
         el = o.t - self.t0

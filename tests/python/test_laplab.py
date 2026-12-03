@@ -365,6 +365,28 @@ class AccelTests(unittest.TestCase):
         self.assertEqual((spin["status"], tc["status"]), ("ok", "ok"))
         self.assertLess(tc["cost"], spin["cost"] - 0.05)
 
+    def test_launch_staging_holds_then_preloads(self):
+        params = {**default_params(), "launch_hold_s": 0.5, "launch_pre_s": 0.2, "launch_pre_thr": 0.6}
+        path = self.course.path(params)
+        drv = self.course.make_driver(path, self.env.vehicle, params)
+        drv.reset()
+        o = self.env.reset(*self.course.start_pose(path))
+        cmds = []
+        while len(cmds) < 60:
+            c = drv.act(o)
+            cmds.append((round(o.t, 4), c))
+            o = self.env.step(c)
+        t0 = cmds[0][0]
+        hold = [c for t, c in cmds if t - t0 < 0.5 - 1e-6]
+        self.assertTrue(hold and all(c.brake == 1.0 for c in hold))
+        self.assertTrue(all(c.throttle == 0.0 for t, c in cmds if t - t0 < 0.3 - 1e-6))
+        self.assertTrue(all(c.throttle == 0.6 for t, c in cmds if 0.3 + 1e-6 < t - t0 < 0.5 - 1e-6))
+        after = [c for t, c in cmds if t - t0 >= 0.5 + 1e-6]
+        self.assertTrue(after and all(c.brake == 0.0 and c.throttle > 0.0 for c in after))
+        # off by default: no staging, the result is unchanged
+        self.assertEqual(self.drive()["cost"], self.drive(launch_hold_s=0.0, launch_pre_s=0.3)["cost"])
+        self.assertEqual(self.drive(launch_hold_s=0.5, launch_pre_s=0.2)["status"], "ok")
+
     def test_launch_course_on_the_skidpad_axis(self):
         from accel import AccelCourse
         from skidpad import SkidpadGeometry
