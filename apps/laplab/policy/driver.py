@@ -3,10 +3,10 @@
     drv = PolicyDriver("bridge/recordings/models/policy/x.onnx", path, vehicle, course=course)
     drv.reset(); cmd = drv.act(seen)            # seen: the ESTIMATOR output (bench: est=<the model's spec>)
 
-Bench candidate (bench.make_factory 'module:attr'; the model path comes from the environment because candidate
-params are numbers only):
-    set LAPLAB_POLICY_ONNX=bridge/recordings/models/policy/x.onnx
-    --cand name=pol,driver=policy.driver:make,est=st,events=skidpad
+Bench candidate (bench.make_factory 'module:attr'; the model path from the candidate's model= field, or else
+from the environment):
+    --cand name=pol,driver=policy.driver:make,est=st,events=skidpad,model=bridge/recordings/models/policy/x.onnx
+    set LAPLAB_POLICY_ONNX=bridge/recordings/models/policy/x.onnx      (instead of model=)
 `est=` must be the model's obs_source spec (contract.estimator_spec_of(drv.meta)); make() checks it when
 LAPLAB_POLICY_EST is set too (the bench does not tell the factory its estimator).
 
@@ -100,6 +100,11 @@ class PolicyDriver:
         """Record the command that was actually sent this frame."""
         self.hist.push(cmd)
 
+    def replace_executed(self, cmd) -> None:
+        """After act(): another driver's command was sent instead of ours (DAgger mixture, shadow use of act());
+        the newest action-history entry becomes the command that was actually sent."""
+        self.hist.actions[0] = tuple(float(v) for v in C.command_to_action(cmd))
+
     def act(self, o):
         seen = self.est.update(o) if self.est is not None else o
         cmd, a, _ = self.propose(seen)
@@ -118,12 +123,13 @@ def factory(model_path, **kw):
     return f
 
 
-def make(path, vehicle, params, course=None):
-    """Bench factory: the model from $LAPLAB_POLICY_ONNX; if $LAPLAB_POLICY_EST is set it must equal the model's
-    estimator spec (the bench candidate's est=)."""
-    model = os.environ.get(ENV_MODEL)
+def make(path, vehicle, params, course=None, model=None):
+    """Bench factory: the model from the candidate's model= field (bench passes it as model=), else from
+    $LAPLAB_POLICY_ONNX; if $LAPLAB_POLICY_EST is set it must equal the model's estimator spec (the bench
+    candidate's est=; bench.driver_stack checks est= against the model's obs_source anyway)."""
+    model = model or os.environ.get(ENV_MODEL)
     if not model:
-        raise RuntimeError(f"set {ENV_MODEL} to the policy's .onnx file")
+        raise RuntimeError(f"give the candidate model=<.onnx> or set {ENV_MODEL}")
     d = PolicyDriver(model, path, vehicle, course=course)
     want = os.environ.get(ENV_EST)
     if want is not None and want.strip() != d.estimator_spec:
