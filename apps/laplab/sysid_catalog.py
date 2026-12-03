@@ -9,6 +9,13 @@ Everything is car-agnostic: build_catalog(probe, area, vehicle) scales speeds, r
 results (probe_scale(): top speed reachable in the area, limit lateral acceleration on a 20 m circle, braking limit)
 and from the area. Every entry is tagged with what it excites (EXCITES: dynfit parameter groups and effects).
 
+Actuator-aware options (build_catalog(act=...), campaign.py --act-probe / --act-profile; off by default, the
+default catalog and its run ids are unchanged): an actuator probe (ACT_KINDS: rate-limited steering ramps
+"act_ramp" and small fast chirps "act_chirp" at standstill, at speed and under lateral load, commanded vs measured
+wheel angle in the bag -> actuator.py ident) first in the plan, and rate-limited shaping of the step / PRBS steering
+inputs (param slew: at most that many normalized units per second) from the identified steering rate.
+docs/14_actuators.md.
+
 Kinds keep maneuvers.py's names where the meaning is the same ("circle", "circle_pedal", "step_steer",
 "ramp_steer", "launch", "throttle_off", "brake", "coast"), so bagdata.py --runs labels, dynfit's episode kinds
 ("launch" stays a launch) and gapeval's circle-limit table read campaign sessions unchanged. Kind names stay
@@ -384,8 +391,29 @@ class SteerChirp(SteerExcite):
         return math.sin(2.0 * math.pi * f0 * (math.exp(k * t) - 1.0) / k)
 
 
+def slew_cmd(m: mv.Maneuver, cmd: Command, o: Obs) -> Command:
+    """Rate-limited shaping (actuator-aware catalogs): with params['slew'] (normalized steer per second) the
+    steering command moves at most slew * dt per frame from the previous command; without it the command is
+    returned unchanged (the default catalog)."""
+    r = m.params.get("slew")
+    if not r:
+        return cmd
+    last, t_last = getattr(m, "_slew_last", None), getattr(m, "_slew_t", None)
+    if last is not None and t_last is not None and o.t > t_last:
+        step = float(r) * (o.t - t_last)
+        cmd = Command(steer=last + max(-step, min(step, cmd.steer - last)), throttle=cmd.throttle, brake=cmd.brake,
+                      gear=cmd.gear)
+    m._slew_last, m._slew_t = cmd.steer, o.t
+    return cmd
+
+
 class SteerPrbs(SteerExcite):
-    """Pseudo-random binary steering (maximum-length sequence, bit time tb_s, params bits, seed)."""
+    """Pseudo-random binary steering (maximum-length sequence, bit time tb_s, params bits, seed; optional slew:
+    rate-limited transitions)."""
+
+    def act(self, o):
+        cmd, done = super().act(o)
+        return slew_cmd(self, cmd, o), done
 
     def signal(self, t):
         p = self.params
@@ -462,7 +490,12 @@ class LaneChange(CampaignManeuver):
 
 
 class AxisStepSteer(mv.StepSteer, CampaignManeuver):
-    """maneuvers.StepSteer from the start of the axis lane (the most lateral room)."""
+    """maneuvers.StepSteer from the start of the axis lane (the most lateral room); optional slew (rate-limited
+    step)."""
+
+    def act(self, o):
+        cmd, done = super().act(o)
+        return slew_cmd(self, cmd, o), done
 
     def straight_start(self):
         x0, y0, h, _ = self.lanes().axis
@@ -647,6 +680,52 @@ class CoastCircle(CampaignManeuver):
         return Command(steer=self.ctl.steer(o, self.ref), throttle=0.0, brake=0.0, gear=self.gear(o)), False
 
 
+class ActSteer(SteerExcite):
+    """Actuator probe (actuator-aware catalogs only): a steering signal for dur_s, commanded vs measured wheel
+    angle logged in the bag (actuator.py ident). v <= 0.5: standstill at the area centre, brake held (the highest
+    steering load: dry-park torque); else SteerExcite on a circle (weak path feedback + the signal; on a tight
+    circle at speed the rate limit is probed under lateral load). params as SteerExcite + the signal's."""
+
+    def start_pose(self):
+        if float(self.params.get("v", 0.0)) <= 0.5:
+            cx, cy = self.area.centre
+            _, _, h, _ = self.lanes().axis
+            self.ref = None
+            return cx, cy, h
+        return super().start_pose()
+
+    def act(self, o):
+        p = self.params
+        if float(p.get("v", 0.0)) > 0.5:
+            return super().act(o)
+        self.ctl.tick(o)
+        if self.phase == "approach":
+            if self.in_phase(o) < p.get("settle_s", 1.0) or abs(o.vx) > 0.2:
+                return Command(steer=0.0, throttle=0.0, brake=1.0, gear=self.gear(o)), False
+            self.enter("excite", o)
+        t = self.in_phase(o)
+        if t >= float(p.get("dur_s", 10.0)):
+            return Command(steer=0.0, throttle=0.0, brake=1.0), True
+        u = float(p["amp"]) * self.signal(t)
+        return Command(steer=max(-1.0, min(1.0, u)), throttle=0.0, brake=1.0, gear=self.gear(o)), False
+
+
+class ActRamp(ActSteer):
+    """Triangle wave of amplitude amp at a commanded rate `rate` (normalized steer / s): above the actuator's
+    rate limit the measured angle lags with its own (load-dependent) slope."""
+
+    def signal(self, t):
+        x = (t * float(self.params["rate"]) / float(self.params["amp"])) % 4.0
+        return x if x < 1.0 else (2.0 - x if x < 3.0 else x - 4.0)
+
+
+class ActChirp(ActSteer):
+    """Small logarithmic sine sweep f0 -> f1 (up to several Hz): actuator bandwidth / phase lag."""
+
+    def signal(self, t):
+        return SteerChirp.signal(self, t)
+
+
 KINDS = {
     "circle": CircleX, "circle_stairs": CircleStairs, "steer_slow": SteerSlow, "steer_chirp": SteerChirp,
     "steer_prbs": SteerPrbs, "sine_dwell": SineDwell, "lane_change": LaneChange, "step_steer": AxisStepSteer,
@@ -682,6 +761,16 @@ EXCITES = {
     "coast_circle": "drag + rolling resistance over the whole speed range (curved), loads.k_v2 vs speed",
 }
 
+# actuator probe kinds (actuator-aware catalogs only; not in KINDS so that the default catalog, its tests and the
+# sysid_ident group ablations stay as they are)
+ACT_KINDS = {"act_ramp": ActRamp, "act_chirp": ActChirp}
+ACT_EXCITES = {
+    "act_ramp": ("steering actuator: rate limit vs load (standstill / speed / lateral load), transport delay, "
+                 "backlash (commanded vs measured wheel angle; actuator.py ident)"),
+    "act_chirp": "steering actuator: bandwidth / phase lag (1st / 2nd order), delay (small amplitude, up to 8 Hz)",
+}
+ACT_GROUP = "actuator"
+
 GROUPS = {
     "probe": ("probe",),
     "steady": ("circle", "circle_stairs", "steer_slow"),
@@ -699,7 +788,7 @@ def group_of(kind: str) -> str:
 
 
 def make(kind: str, **params) -> CampaignManeuver:
-    m = KINDS[kind]()
+    m = (KINDS[kind] if kind in KINDS else ACT_KINDS[kind])()
     m.kind, m.params = kind, dict(params)
     return m
 
@@ -928,6 +1017,68 @@ def build_catalog(pr: Probe, area: mv.Area, veh: VehicleInfo, lanes: Lanes | Non
         out.append(entry("coast_circle", "longitudinal", r=r_big, dir=d, v=q(min(math.sqrt(0.6 * ay * r_big), 0.95 * vt)),
                          v_end=3.0, off_s=120.0))
     return out
+
+
+def actuator_entries(pr: Probe, area: mv.Area, veh: VehicleInfo, lanes: Lanes | None = None,
+                     rates=(0.25, 0.5, 1.0, 2.0, 4.0, 8.0), f1: float = 8.0) -> list[dict]:
+    """The actuator probe (group 'actuator', role 'act_probe'): steering ramps at increasing commanded rates
+    (where the measured slope stops following: the rate limit) and small chirps (bandwidth), at standstill, at two
+    speeds on the big circle and on a tight circle at ~0.6 ay_lim (rate under lateral load)."""
+    rmax = r_max(area)
+    r_big = min(100.0, rmax)
+    r_tight = min(20.0, rmax)
+    vt, ay = pr.v_top, pr.ay_lim
+    out = []
+    for amp in (0.5,):                                  # standstill: dry-park load
+        for rt in rates:
+            out.append(entry("act_ramp", ACT_GROUP, role="act_probe", v=0.0, amp=amp, rate=rt, fade_s=0.0,
+                             dur_s=round(max(2.0, 2 * 4.0 * amp / rt), 2), settle_s=1.0))
+        out.append(entry("act_chirp", ACT_GROUP, role="act_probe", v=0.0, amp=0.05, f0=0.5, f1=f1, dur_s=15.0,
+                         settle_s=1.0))
+    cases = [(q(min(0.3 * vt, math.sqrt(0.5 * ay * r_big))), r_big), (q(min(0.5 * vt, math.sqrt(0.5 * ay * r_big))), r_big),
+             (q(min(math.sqrt(0.6 * ay * r_tight), 0.6 * vt)), r_tight)]
+    for v, r in cases:
+        amp = round(min(0.15, max(0.03, steer_for_ay(0.3 * ay, v, veh))), 3)
+        for rt in rates[1:]:
+            out.append(entry("act_ramp", ACT_GROUP, role="act_probe", v=v, amp=amp, rate=rt, fade_s=0.0,
+                             dur_s=round(max(2.0, 3 * 4.0 * amp / rt), 2), path="circle", r=r, dir=1, lam_weak=30.0))
+        out.append(entry("act_chirp", ACT_GROUP, role="act_probe", v=v, amp=round(0.5 * amp, 3), f0=0.5, f1=f1,
+                         dur_s=15.0, path="circle", r=r, dir=1, lam_weak=30.0))
+    return out
+
+
+def shape_entries(cat: list[dict], steer_rate: float, margin: float = 0.8) -> list[dict]:
+    """Rate-limited shaping of the step / PRBS steering inputs: param slew = margin x the actuator's steering
+    rate (normalized / s); a PRBS bit lasts at least twice its rate-limited transition. Returns new entries."""
+    slew = round(margin * float(steer_rate), 3)
+    out = []
+    for e in cat:
+        if e["kind"] in ("step_steer", "steer_prbs"):
+            e = {**e, "params": {**e["params"], "slew": slew}}
+            if e["kind"] == "steer_prbs":
+                tb = float(e["params"].get("tb_s", 0.15))
+                need = 2.0 * 2.0 * float(e["params"]["amp"]) / max(slew, 1e-6)
+                e["params"]["tb_s"] = max(tb, round(math.ceil(need / 0.05) * 0.05, 2))
+        out.append(e)
+    return out
+
+
+def build_catalog_act(pr: Probe, area: mv.Area, veh: VehicleInfo, lanes: Lanes | None = None,
+                      act: dict | None = None, **kw) -> list[dict]:
+    """build_catalog plus the actuator options act = {"probe": bool, "steer_rate": normalized/s or None,
+    "margin": 0.8}; act None / {} gives exactly build_catalog's list."""
+    cat = build_catalog(pr, area, veh, lanes, **kw)
+    if not act:
+        return cat
+    if act.get("steer_rate"):
+        cat = shape_entries(cat, float(act["steer_rate"]), float(act.get("margin", 0.8)))
+    if act.get("probe"):
+        cat = actuator_entries(pr, area, veh, lanes) + cat
+    return cat
+
+
+def excites(kind: str) -> str:
+    return EXCITES.get(kind) or ACT_EXCITES.get(kind, "")
 
 
 def expand(catalog: list[dict], passes: int = 1) -> list[dict]:

@@ -1,0 +1,31 @@
+{
+ "format": "laplab-vehicle-profile/1",
+ "name": "fs_eps_example",
+ "notes": "ILLUSTRATION ONLY: invented round numbers for a 'typical' formula-student steering motor / EPS and pedal actuators. Not measured on any car, not derived from the game. Replace with the real car's identification (actuator.py ident, docs/14).",
+ "frame_dt": 0.016666666666666666,
+ "actuator": {
+  "steer": {
+   "delay_s": 0.02,
+   "model": "second_order",
+   "wn_rad_s": 25.0,
+   "zeta": 0.8,
+   "rate_max": 2.0,
+   "rate_derate": {"k_v": 0.01, "k_ay": 0.02, "min_frac": 0.35, "v_knots": [0.0, 2.0, 5.0], "v_scale": [0.6, 0.9, 1.0]},
+   "backlash": 0.004,
+   "deadzone": 0.002
+  },
+  "throttle": {"delay_s": 0.01, "tau_s": 0.04, "rate_up": 6.0, "rate_down": 10.0},
+  "brake": {"delay_s": 0.03, "tau_s": 0.08, "rate_up": 4.0, "rate_down": 6.0}
+ },
+ "dr": {
+  "steer.delay_s": {"add": [0.0, 0.034]},
+  "steer.wn_rad_s": {"scale": [0.7, 1.3]},
+  "steer.zeta": {"range": [0.6, 1.0]},
+  "steer.rate_max": {"scale": [0.7, 1.3], "log": true},
+  "steer.rate_derate.k_ay": {"scale": [0.5, 1.5]},
+  "steer.backlash": {"range": [0.0, 0.01]},
+  "throttle.tau_s": {"scale": [0.5, 2.0], "log": true},
+  "brake.tau_s": {"scale": [0.5, 2.0], "log": true},
+  "brake.delay_s": {"add": [0.0, 0.034]}
+ }
+}

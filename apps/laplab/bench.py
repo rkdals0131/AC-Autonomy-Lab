@@ -23,6 +23,9 @@ Candidates (`Candidate`): a driver factory + parameters (+ course options of its
   JSON's delay_frames (an effective value: plant dead time; the measured game transport delay is 1 frame, docs/07).
   Equivalent to the estimator option act=<frames>; recorded in the candidate (results meta) and in row["est"].
   A driver with summary() (e.g. mpc.driver.MpcDriver: solve times, fallback share) adds row["driver"].
+  act_profile=<profile.json>: the real car's actuator (actuator.py, docs/14) between the driver stack and the plant
+  (actuator.ActuatedDriver, outermost): steering delay / dynamics / rate limit / backlash, pedal lags. A DynEnv
+  model's own `actuator` block is then bypassed (applied once). row["act"]: lag / rate saturation summary.
   A driver needs reset() and act(obs) -> Command; optional stop_mode (bool attribute; without it the harness
   brakes after the scored part) and predicted_time(). An MPC, an imitation or RL policy, or an e2e net plugs in
   as such a factory; with `privileged: false` conditions it gets no per-wheel signals, so it must not need them.
@@ -152,6 +155,7 @@ class Candidate:
     friction_circle: str = "auto"        # circuit speed profile (courses.CircuitCourse): auto | on | off
     model: str = ""                      # passed as model= to factories that accept it (e.g. an ONNX policy)
     est_delay: int | None = None         # estimator actuator dead time (frames) instead of the model's delay_frames
+    act_profile: str = ""                # actuator.py vehicle profile: the real car's actuator in front of the plant
 
     def runs(self, kind: str) -> bool:
         if self.events is not None:
@@ -190,7 +194,8 @@ class Candidate:
                          transitions=d.get("transitions", "tangent"), events=ev, source=src,
                          estimator=None if est in (None, "", "none") else est, friction_circle=fc,
                          model=str(d.get("model", "") or ""),
-                         est_delay=None if d.get("est_delay") in (None, "", "none") else int(d["est_delay"]))
+                         est_delay=None if d.get("est_delay") in (None, "", "none") else int(d["est_delay"]),
+                         act_profile=str(d.get("act_profile", d.get("act", "")) or ""))
 
     def spec(self) -> str:
         """Compact one-line description (meta files, logs)."""
@@ -207,6 +212,8 @@ class Candidate:
             s += f",model={self.model}"
         if self.est_delay is not None:
             s += f",est_delay={self.est_delay}"
+        if self.act_profile:
+            s += f",act_profile={self.act_profile}"
         return s
 
 
@@ -241,6 +248,9 @@ def driver_stack(cand, path, vehicle, params: dict, course, est_model: dict | No
     ecfg = candidate_estimator(c)
     if ecfg is not None and own_estimator:
         drv = EstimatedDriver(drv, StateEstimator(vehicle, est_model, ecfg), external_commit=external_commit)
+    if c.act_profile:
+        from actuator import ActuatedDriver, load_profile
+        drv = ActuatedDriver(drv, load_profile(c.act_profile), source=c.act_profile)
     return drv, ecfg
 
 
@@ -257,7 +267,7 @@ def candidate_estimator(cand):
     return ecfg
 
 
-WRAPPERS = ("EstimatedDriver", "PolicyAdapter", "OnlineRefit", "ShadowedDriver")
+WRAPPERS = ("EstimatedDriver", "PolicyAdapter", "OnlineRefit", "ShadowedDriver", "ActuatedDriver")
 
 
 def driver_summary(drv) -> dict | None:
@@ -428,6 +438,10 @@ def run_job(job: dict) -> dict:
     env, off = make_env(envd, ev["kind"], cond.get("model", "nominal"))
     if env is None:
         return {**row, "status": "n/a"}
+    act_plant = None
+    if cand.get("act_profile"):
+        from actuator import bypass_plant_block
+        act_plant = bypass_plant_block(env)
     veh = env.vehicle
     params = {**default_params(), **cand["params"]}
     gt = make_course(ev["track"], veh, event=ev["kind"], scoring=ev["scoring"], **course_options(cand))
@@ -490,6 +504,8 @@ def run_job(job: dict) -> dict:
     dsum = driver_summary(drv)
     if dsum is not None:
         row["driver"] = dsum
+    if act_plant is not None:
+        row["act"] = {**drv.act_summary(), **act_plant}
     if refit is not None:
         row["refits"] = drv.refits
         row["refit_failures"] = drv.failures

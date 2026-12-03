@@ -33,6 +33,10 @@ Optional terms of format laplab-dynenv/2 (absent or zero = the /1 behaviour, bit
 - residual: a bounded MLP correction of (vx_dot, vy_dot, r_dot) per sub-step (ResidualMLP, numpy inference),
   weights in a separate .npz next to the model ("residual": {"file": ...}).
 
+Optional plant actuator block (any format; absent or identity = unchanged, bit for bit): "actuator" (actuator.py,
+docs/14): the commands go through actuator.Actuator (steering motor / pedal dynamics on the normalized commands,
+load from vx and the filtered ay) before the transport delay queues. DynEnv.step only; dynfit's rollouts ignore it.
+
 Sign conventions follow the game's logs: slip angle > 0 gives a positive (leftward) lateral force; slip ratio is
 (omega R - v_long) / |v_long|. Obs x, y are the rear-axle point (base_link); Obs.vy is reported at the point the
 game reports it (chassis "obs_vy_ref_m" ahead of the rear axle; the game's odom twist is not at base_link).
@@ -598,6 +602,11 @@ class DynEnv:
         self._q_steer: deque = deque()
         self._q_pedal: deque = deque()
         self._applied = Command(steer=0.0, throttle=0.0, brake=1.0, gear=0)
+        self.actuator = None              # plant actuator block (docs/14); None: commands go straight to the queues
+        if params.get("actuator"):
+            from actuator import Actuator
+            act = Actuator(params["actuator"], 1, self.model.dt)
+            self.actuator = None if act.identity else act
 
     def reset(self, x: float, y: float, yaw: float) -> Obs:
         self.s = State(1)
@@ -610,9 +619,13 @@ class DynEnv:
         hold = Command(steer=0.0, throttle=0.0, brake=1.0, gear=-2)
         self._q_steer = deque([hold] * self.steer_delay)
         self._q_pedal = deque([hold] * self.pedal_delay)
+        if self.actuator is not None:
+            self.actuator.reset()
         return self._obs()
 
     def step(self, cmd: Command) -> Obs:
+        if self.actuator is not None:
+            cmd = self.actuator.apply(cmd, v=float(self.s.vx[0]), ay=float(self.s.ay_f[0]), dt=self.model.dt)
         self._q_steer.append(cmd)
         self._q_pedal.append(cmd)
         cs = self._q_steer.popleft()

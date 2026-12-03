@@ -11,8 +11,11 @@
       --shadow "name=mpc,driver=mpc.driver:make,est=st,params=<mpc.json>" --est-model <model.json> --agent g1
 
 Candidates: bench.py specs (name=..,driver=path|trim|launch|course|module:attr,params=<json>,est=<estimator>,
-transitions=..,fc=auto|on|off). The primary's commands are executed; every shadow gets the same observation each
-frame (and the same stopping phase) but its command is only logged.
+transitions=..,fc=auto|on|off,act_profile=<profile.json>). The primary's commands are executed; every shadow gets
+the same observation each frame (and the same stopping phase) but its command is only logged.
+act_profile (actuator.py, docs/14): the real car's actuator between the primary and the plant, the same in DynEnv
+and the game; the frame log's cmd is the post-actuator command, log__act_cmd_* the commanded one; meta.json
+act_profile and per episode "act" (lag / rate saturation). A DynEnv model's own actuator block is bypassed.
 
 Estimators: a shadow with the SAME estimator spec as the primary shares the primary's estimator (one state estimate,
 committed with the executed command). A shadow with another spec has its own estimator, which is also committed
@@ -454,6 +457,9 @@ def _run(args, cands, ros: bool) -> int:
             "shadows": [asdict(c) for c in cands[1:]], "env": envd, "event": ev, "condition": args.cond if not ros
             else "game", "condition_def": cond, "seed0": args.seed, "contract": args.contract or None,
             "car_id": session.info.get("car_id") if session else None}
+    if cands[0].act_profile:
+        from actuator import profile_meta
+        meta["act_profile"] = profile_meta(cands[0].act_profile)
     if args.record:
         from frames import FrameRecorder
         rec = FrameRecorder(args.record, meta=meta, overwrite=args.overwrite)
@@ -467,6 +473,11 @@ def _run(args, cands, ros: bool) -> int:
                 env, off = session.env, (0.0, 0.0, 0.0)
             else:
                 env, off = make_offline_env(envd, ev["kind"], cond, seed)
+                if cands[0].act_profile:
+                    from actuator import bypass_plant_block
+                    meta["act_plant"] = bypass_plant_block(env)
+                    if rec is not None:
+                        rec.set_meta(act_plant=meta["act_plant"])
             import robust
             sd, course, path = build_drivers(cands[0], cands[1:], ev["kind"], ev["track"], ev["scoring"],
                                              env.vehicle, est_model)
@@ -508,15 +519,18 @@ def _run(args, cands, ros: bool) -> int:
             sh_sum = {n: s for n, s in ((n, bench.driver_summary(d)) for n, d in sd.shadows.items()) if s is not None}
             if sh_sum:
                 row["shadow_driver"] = sh_sum
-            if type(sd.primary).__name__ == "EstimatedDriver":
+            if type(sd.primary).__name__ == "EstimatedDriver" or (type(sd.primary).__name__ == "ActuatedDriver"
+                                                                  and getattr(sd.primary, "est", None) is not None):
                 row["est"] = sd.primary.est.summary()
+            if type(sd.primary).__name__ == "ActuatedDriver":
+                row["act"] = sd.primary.act_summary()
             if hasattr(env, "summary") and not ros:
                 row["loc"] = env.summary()
             if rec is not None and rec.meta["episodes"]:
                 ent = rec.meta["episodes"][-1]
                 ent.update({"seed": seed, "condition": meta["condition"], "attempts": res.get("attempts"),
                             "shadow_errors": dict(sd.shadow_errors)})
-                for k in ("driver", "shadow_driver", "est"):
+                for k in ("driver", "shadow_driver", "est", "act"):
                     if k in row:
                         ent[k] = row[k]
                 row["shadows"] = ent.get("shadows")

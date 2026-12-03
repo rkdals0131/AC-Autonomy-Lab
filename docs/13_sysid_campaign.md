@@ -191,3 +191,4 @@ pixi run python apps/laplab/sysid_ident.py grade --model bridge/recordings/model
 - 차 id는 relay에서 받아 `meta.json`에 남깁니다. probe가 속도·반경·진폭을 정하므로 다른 AC 차도 같은 명령입니다. 세션 이름만 차마다 다르게 줍니다.
 - 다단 변속 차는 지금 1단 고정 요청(`gear 1`, 이후 유지)입니다. 자동 변속 차는 `VehicleInfo.auto_shift`를 따르도록 기동의 기어 처리를 넓혀야 합니다(아직 안 함).
 - 실차: 같은 카탈로그가 ISO·SAE 표준 시험(정상 원선회 ISO 4138, 스텝·램프 ISO 7401, 사인 스윕/PRBS 주파수 응답, sine with dwell FMVSS 126, 이중 차선 변경 ISO 3888-1, 선회 중 제동 ISO 7975, 리프트오프 ISO 9816, coast-down)에 대응합니다. 실차에는 바퀴 힘이 없으므로 곡선 coast-down 대신 직선 구간(`coast`)을 쓰고, 모터 토크(EV)로 구동력을 잡습니다.
+- 액추에이터(조향 모터/EPS, 페달): 게임에는 변화율 한계가 없어 식별할 것이 없지만 실차에는 있습니다. `--act-probe`(계획 맨 앞에 조향 변화율·대역폭 probe: 변화율을 올려 가는 램프와 작은 chirp, 정지·주행·횡하중)와 `--act-profile` / `--act-steer-rate`(계단·PRBS 조향을 식별된 변화율 아래로 제한)가 있습니다. 둘 다 새 계획을 만들 때만 작용하고 기본 카탈로그와 실행 ID는 그대로입니다. 실차에서는 먼저 probe 세션으로 액추에이터를 식별(`actuator.py ident`)하고, 그 프로파일로 본 캠페인을 달려 계단·PRBS가 변화율 포화(비선형)에 걸리지 않게 합니다. docs/14_actuators.md.

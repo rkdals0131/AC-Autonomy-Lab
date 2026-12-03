@@ -19,6 +19,11 @@ Phases (docs/13_sysid_campaign.md):
 3. post-step (game, all runs done): the MCAP bag pieces that overlap the campaign's wall-clock windows are converted
    with bagdata.py --runs runs.jsonl into npz/ (maneuver labels per frame) -> post.json.
 
+Actuator-aware options (docs/14; off by default: the default plan and run ids do not change; they only act when a
+NEW plan is created): --act-probe puts the actuator probe (steering ramps at rising commanded rates, small fast
+chirps; standstill / speed / lateral load) first in the plan; --act-profile <profile.json> (actuator.py ident of a
+probe session, or the real car's) or --act-steer-rate <1/s> rate-limits the step / PRBS steering inputs (slew).
+
 Robustness: checkpoint after every run (a rerun skips done runs; failed runs are retried on the next start);
 non-human interruptions are retried (--retries; stale data / relay stall: the ROS node is recreated, drive.py's
 RosSession); a paused game is waited for (--pause-wait-s); the game process gone (acs.exe) stops cleanly; a human
@@ -321,6 +326,7 @@ class Options:
     traj_hz: float = 10.0
     resume_cmd: str = ""
     env_name: str = "ros"
+    act: dict | None = None          # actuator-aware catalog (sysid_catalog.build_catalog_act); None: the default
 
 
 class Stop(Exception):
@@ -484,13 +490,19 @@ class Campaign:
         pp = self.root / "plan.json"
         if pp.exists():
             return json.loads(pp.read_text(encoding="utf-8"))
-        cat = sc.build_catalog(pr, self.area, self.veh, self.lanes)
+        if self.opts.act:
+            cat = sc.build_catalog_act(pr, self.area, self.veh, self.lanes, act=act_config(self.opts.act, pr))
+        else:
+            cat = sc.build_catalog(pr, self.area, self.veh, self.lanes)
         runs = sc.expand(cat, self.opts.passes)
         for r in runs:
             r["est_s"] = round(estimate_s(r, pr), 1)
         plan = {"created": now_iso(), "probe": asdict(pr), "passes": self.opts.passes, "catalog": cat,
                 "runs": [{k: r[k] for k in ("id", "kind", "group", "role", "params", "est_s")} for r in runs],
                 "excites": sc.EXCITES}
+        if self.opts.act:
+            plan["actuator"] = act_config(self.opts.act, pr)
+            plan["excites"] = {**sc.EXCITES, **sc.ACT_EXCITES}
         write_json(pp, plan)
         return plan
 
@@ -555,9 +567,28 @@ class Campaign:
                 "est_ratio": round(ratio, 3)}
 
 
+def act_config(act: dict, pr: sc.Probe) -> dict:
+    """Options.act ({"probe": bool, "profile": path, "steer_rate": 1/s, "margin"}) -> build_catalog_act's act:
+    the shaping rate is the given one, else the profile's steering rate at the slower of standstill and
+    (0.7 v_top, 0.5 ay_lim) (it drops with load)."""
+    out = {"probe": bool(act.get("probe")), "margin": float(act.get("margin", 0.8)), "steer_rate": None}
+    if act.get("steer_rate"):
+        out["steer_rate"] = float(act["steer_rate"])
+    elif act.get("profile"):
+        from actuator import load_profile, steer_rate
+        prof = load_profile(act["profile"])
+        r = min(steer_rate(prof, 0.0, 0.0), steer_rate(prof, 0.7 * pr.v_top, 0.5 * pr.ay_lim))
+        out["steer_rate"] = round(r, 4) if math.isfinite(r) else None
+        out["profile"] = str(act["profile"])
+    return out
+
+
 def estimate_s(r: dict, pr: sc.Probe) -> float:
     """Rough sim seconds of a run including the stop (refined at run time by the observed / estimated ratio)."""
     p, k = r["params"], r["kind"]
+    if k in sc.ACT_KINDS:
+        v = float(p.get("v", 0.0))
+        return (2.0 if v <= 0.5 else v / max(pr.a_launch * 0.7, 2.0) + 7.5 + v / 4.0) + float(p.get("dur_s", 10.0))
     a_up = max(pr.a_launch * 0.7, 2.0)
     v = float(p.get("v", p.get("v0", 10.0)))
     up = v / a_up + 1.5
@@ -834,6 +865,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-post", action="store_true")
     ap.add_argument("--bags-root", default=str(BAGS_ROOT))
     ap.add_argument("--traj-hz", type=float, default=10.0)
+    ap.add_argument("--act-probe", action="store_true", help="new plan: actuator probe runs first (docs/14)")
+    ap.add_argument("--act-profile", default="", help="new plan: rate-limit step / PRBS steering by this vehicle "
+                                                      "profile's steering rate (actuator.py)")
+    ap.add_argument("--act-steer-rate", type=float, default=0.0, help="new plan: rate limit (normalized/s) instead")
     args = ap.parse_args(argv)
 
     def sdir(name: str) -> Path:
@@ -857,13 +892,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.probe:
         probe = parse_probe(args.probe)
     only = tuple(k.strip() for k in args.only.split(",") if k.strip())
-    bad = set(only) - set(sc.KINDS) - set(sc.GROUPS)
+    bad = set(only) - set(sc.KINDS) - set(sc.GROUPS) - set(sc.ACT_KINDS) - {sc.ACT_GROUP}
     if bad:
         ap.error(f"unknown kinds / groups {sorted(bad)}")
     resume = "pixi run python apps/laplab/campaign.py " + " ".join(a for a in (argv if argv is not None else sys.argv[1:]))
     opts = Options(passes=args.passes, only=only, max_runs=args.max_runs, hours=args.hours, retries=args.retries,
                    max_fail=args.max_fail, pause_wait_s=args.pause_wait_s, probe=probe, traj_hz=args.traj_hz,
                    resume_cmd=resume, env_name=args.env)
+    if args.act_probe or args.act_profile or args.act_steer_rate > 0:
+        opts.act = {"probe": args.act_probe, "profile": args.act_profile, "steer_rate": args.act_steer_rate or None}
 
     if args.list:
         return _list(args, root, probe, opts)
@@ -893,7 +930,10 @@ def _list(args, root: Path, probe: dict | None, opts: Options) -> int:
     pr = sc.Probe(**{**asdict(sc.Probe.fallback()), "notes": [], **(probe or {}),
                      "source": "given" if probe else "fallback"})
     lanes = sc.Lanes.of(area, keepout=_keepout_for(args, track))
-    cat = sc.build_catalog(pr, area, VehicleInfo(), lanes)
+    if opts.act:
+        cat = sc.build_catalog_act(pr, area, VehicleInfo(), lanes, act=act_config(opts.act, pr))
+    else:
+        cat = sc.build_catalog(pr, area, VehicleInfo(), lanes)
     runs = sc.expand(cat, args.passes)
     tot = 0.0
     by: dict[str, list] = {}
@@ -907,7 +947,7 @@ def _list(args, root: Path, probe: dict | None, opts: Options) -> int:
     print(f"probe {asdict(pr)}")
     print(f"area {area}, lanes {lanes}")
     for k, rs in by.items():
-        print(f"  {k:14s} {len(rs):4d} runs  ~{sum(r['est_s'] for r in rs) / 60:5.1f} min  ({sc.EXCITES[k][:90]})")
+        print(f"  {k:14s} {len(rs):4d} runs  ~{sum(r['est_s'] for r in rs) / 60:5.1f} min  ({sc.excites(k)[:90]})")
     print(f"{len(runs)} runs (+3 probe), ~{tot / 60:.0f} min estimated")
     return 0
 

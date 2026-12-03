@@ -25,6 +25,11 @@ car on full throttle):
 - slew limit on throttle and brake (`PEDAL_RATE` per second);
 - rear guard: rear slip angle above `rear_cap` cuts the throttle (power oversteer).
 
+Steering slew (optional): params["tr_steer_rate"] > 0 limits the steering command to that many normalized units
+per second (actuator.trim_steer_rate(profile) gives it from a vehicle profile, docs/14); 0 / absent = off, the
+command is unchanged. steer_prev is the last command it slews from: a caller that executed something else (the
+MPC falling back to trim) sets it to the executed steer before act().
+
 Learned feedforward (ilc.py): `ilc = {"s": [...], "dk": [...], "dv": [...]}` adds dk(s) to the path curvature the
 steering reads and dv(s) to the speed target. `trace` keeps (s, e_y, v, alpha_f) of every frame for the next ILC
 update.
@@ -60,6 +65,7 @@ class TrimDriver(PathDriver):
         self.last_t = None
         self.last_kappa_sign = 0.0
         self.t_turn = -1e9
+        self.steer_prev = None
         self.trace: list[tuple[float, float, float]] = []
         self.log: dict[str, float] = {}
 
@@ -125,6 +131,10 @@ class TrimDriver(PathDriver):
             fb = 0.0                           # past the front peak: do not ask for more steer
         delta = math.atan(veh.wheelbase_m * kappa_des) + p["k_us"] * v * v * kappa_des + fb
         steer = max(-1.0, min(1.0, delta / veh.max_wheel_steer_rad))
+        rate = p.get("tr_steer_rate", 0.0)
+        if rate > 0.0 and self.steer_prev is not None and dt > 0.0:
+            steer = self.steer_prev + max(-rate * dt, min(rate * dt, steer - self.steer_prev))
+        self.steer_prev = steer
 
         # ---- speed: profile + PI (base class), with the front-slip cut on the target
         v_t = 0.0 if self.stop_mode else trk.interp(self.profile, pr.s + v * p["t_preview"])
