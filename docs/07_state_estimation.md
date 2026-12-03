@@ -308,7 +308,7 @@ pixi run python apps/laplab/latency.py --session lat1 --analyse          # 저�
   - **`publish_hz` 240은 효과가 없었습니다.** 관측 나이가 두 번 모두 1–16 ms에 고르게 퍼지고, 연속 수신 간격의 중앙값이 15.5 ms입니다. relay 타이머가 설정과 관계없이 Windows 기본 타이머 해상도(15.6 ms, 약 64 Hz)로 돕니다. 게다가 relay는 주기를 `max(5, int(1000 / publish_hz))` ms로 잡아 240은 5 ms(200 Hz)가 됩니다. 관측 나이와 k+2로 밀리는 4 %를 줄이려면 relay가 `timeBeginPeriod(1)`이나 대기 가능한 고해상도 타이머를 쓰거나, MMF의 프레임 이벤트를 기다려야 합니다(시험 안 함).
   - `latency.py`는 이제 프레임마다 받은 `/ac/vehicle/state` 수(`frames.npz`의 `vs_n`)를 저장하고, `frame_rates`에 `ros_missed`(게임이 썼지만 ROS로 오지 않은 프레임)와 `ros_duplicated`를 씁니다.
 - **시계 메모:** Lua 쪽 `qpc_ns`는 속도는 맞지만 원점이 호스트 QPC(`time.perf_counter_ns`, relay의 `now_qpc_ns`)와 다릅니다(이번 세션 316763 s 차이, AC 프로세스 시작 시점이 원점으로 보임). 측정 도구는 (읽은 시각 − qpc_ns)의 최솟값으로 원점을 맞춥니다. 같은 이유로 Lua가 relay의 `sent_qpc_ns`로 명령 나이를 재는 검사는 항상 음수가 되어 동작하지 않고, 로컬 수신 시각 기준의 lease만 동작합니다.
-- **relay 타이머와 명령 시각 수정 (2026-12-03, mock에서 확인, 게임 확인은 아직):**
+- **relay 타이머와 명령 시각 수정 (2026-12-03, mock에서 확인, 게임 확인은 아래 `lat_game3`):**
   - **타이머:** relay가 시작할 때 `timeBeginPeriod(1)`을 걸고(끝날 때 `timeEndPeriod`, Windows 11 전원 제한의 타이머 해상도 무시도 끔) 상태 MMF를 1 kHz(`poll_hz`, 기본 1000)로 봅니다. 새 프레임을 보면 바로 발행합니다. `publish_hz`는 이제 **발행 상한**입니다(직전 발행 뒤 0.9/`publish_hz`보다 빨리 온 프레임은 다음 poll까지 기다림). 새 프레임이 없으면 seqlock 카운터만 보고 돌아갑니다.
   - **mock 측정 (`ros_relay_e2e_test` `PublishLatencyAgainstMock`, mock 60 Hz `--precise-rate`, 상태 기록 → 구독자 수신):**
 
@@ -322,3 +322,16 @@ pixi run python apps/laplab/latency.py --session lat1 --analyse          # 저�
     - 고친 방법: relay가 새 상태 프레임마다 (읽은 호스트 시각 − Lua `qpc_ns`)의 최솟값(1–2 s 창, 세션이 바뀌면 초기화)으로 Lua 시계 원점을 추정합니다(`bridge/common/producer_clock.hpp`). 그리고 명령 시각을 **Lua 시계로 바꿔** `sent_qpc_ns`에 쓰고 `cmd_flags`(이전 `cmd_reserved`)에 `kCmdFlagStampProducerClock`을 켭니다. sim-command는 `req_flags`에 `kSimReqFlagStampProducerClock`을 켭니다.
     - Lua(`ac_autonomy_bridge.lua`, `sim_commands.lua`)는 플래그가 켜져 있으면 자기 시계로 나이를 잽니다. 50 ms 넘게 미래인 시각은 다른 시계 원점에서 온 것으로 보고 stale로 처리합니다. 레이아웃·ABI 버전은 그대로이므로 새 relay + 옛 Lua, 옛 relay + 새 Lua 조합 모두 이전처럼(lease만) 동작합니다.
     - mock의 `--lua-clock` / `--lua-clock-origin-ns`가 이 Lua 시계를 흉내 냅니다. `StaleCommandRejectedFreshAccepted`는 명령을 멈추고 600 ms 뒤 producer를 다시 띄웁니다. 수정 후에는 남은 명령이 `LeaseTimeout`으로 거부되고 새 명령은 받아들여집니다. 이전 relay에서는 다시 뜬 producer가 옛 명령으로 7프레임 동안 arm됐습니다.
+- **새 relay의 게임 확인 (`lat_game3`, 03b8e85 relay + 새 Lua 앱, 조향 계단만 3회 = 24계단, 60 FPS 제한):**
+
+  | 항목 (60 Hz 구간) | lat_game2 (이전 relay) | lat_game3 (1 kHz poll) |
+  | --- | --- | --- |
+  | 관측의 나이 (Lua 기록 → 구독자 수신, 중앙값 / p90 / 최소) | 9.1 / 15.3 / 1.1 ms | **2.8 / 4.6** / 1.0 ms |
+  | 연속 수신 간격 (중앙값, p10–p90) | 15.5 ms | **16.6** ms (14.9–18.4) |
+  | ROS로 오지 않은 프레임 | 12 / 14169 (0.08 %) | **0 / 936** |
+  | 명령을 k+1에 받아 감 | 268 / 279 (96.1 %) | **24 / 24** |
+  | 조향 응답 (`car.steer`, 앞바퀴 각도 50 %) | k+2 97 % | k+2 24 / 24 |
+
+  - 관측 나이 분포가 1–16 ms 균등에서 2–5 ms로 모였고(p99 14 ms), 수신 간격이 게임 프레임(16.7 ms)과 같아졌습니다. 명령은 모두 다음 프레임에 받아 갔습니다.
+  - 중앙값은 mock(0.8 ms)보다 2 ms 큽니다. 측정 때 오프라인 워커 약 10개(BelowNormal)가 CPU 16스레드의 약 97 %를 쓰고 있었고, 측정 도구 자신의 MMF 폴링 루프도 밀렸습니다(읽기 지연 중앙값 0.8, p90 2.6 ms; `lat_game2`는 0.5 / 1.0 ms). 수신 시각은 같은 Python 루프의 `spin_once`에서 찍으므로 이 지연이 그대로 더해집니다. 측정 프로세스만 HIGH 우선순위로 올린 재측정(`lat_game3_hi`)은 3.4 / 5.9 ms로 나아지지 않았으므로, 남은 몫은 rclpy 수신 경로와 CPU 부하(같은 코어의 하이퍼스레드)로 봅니다. 부하 없는 상태의 게임 값은 아직 재지 않았습니다.
+  - 명령 뒤 제어 MMF를 한 번 읽음: `cmd_flags` = 1(`kCmdFlagStampProducerClock`), `sent_qpc_ns`는 Lua 시계 척도입니다(상태 `qpc_ns` − `sent_qpc_ns` = 98.8 s = 마지막 명령 뒤 지난 시간. 호스트 QPC 기준으로는 342476 s 차이).
