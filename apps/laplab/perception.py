@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, fields, replace
+from pathlib import Path
 
 import numpy as np
 
@@ -81,6 +82,14 @@ PERC_LEVELS: dict[str, PercNoise] = {
 }
 
 
+# Fitted error tables shipped with the code (perception_eval.fit_table + fit_temporal of our own detectors; docs/17)
+TABLE_LEVELS = {
+    # LiDAR cone detector (perception_lidar) on a 64-beam rotating LiDAR at the main hoop, odometry deskew,
+    # camera colour classifier; time-correlated errors per cone
+    "lidar": str(Path(__file__).resolve().parent / "perception_tables" / "lidar_hoop64.json"),
+}
+
+
 def perc_noise(spec) -> PercNoise | None:
     """None / 'none' (GT map, no perception), a preset name, 'mid*2', a dict (with optional 'base'), or a
     PercNoise."""
@@ -88,6 +97,9 @@ def perc_noise(spec) -> PercNoise | None:
         return None
     if isinstance(spec, PercNoise):
         return spec
+    if isinstance(spec, str) and spec.split("*")[0] in TABLE_LEVELS:   # a shipped table, e.g. 'lidar*2'
+        name, _, k = spec.partition("*")
+        return perc_noise(f"table:{TABLE_LEVELS[name]}" + (f"*{k}" if k else ""))
     if isinstance(spec, str) and spec.startswith("table:"):   # table:<file>[*k] (perception_eval.fit_table)
         from perception_eval import load_table
         path, _, k = spec[6:].partition("*")
@@ -138,7 +150,7 @@ class ConeDetector:
         vis = (r <= c.range_m) & (np.abs(b) <= math.radians(0.5 * c.fov_deg)) & (r > 0.3)
         if self.table is not None:
             idx = np.nonzero(vis)[0]
-            rr, bb, out_l = self.table.draw(r[idx], b[idx], [labs[i] for i in idx], self.label_set, rng)
+            rr, bb, out_l = self.table.draw(r[idx], b[idx], [labs[i] for i in idx], self.label_set, rng, ids=idx)
             return np.stack([c.sensor_x_m + rr * np.cos(bb), rr * np.sin(bb)], axis=1).reshape(-1, 2), out_l
         if c.p_miss_near > 0 or c.p_miss_far > 0:
             pm = c.p_miss_near + (c.p_miss_far - c.p_miss_near) * np.clip(r / c.range_m, 0, 1) ** 2

@@ -37,7 +37,7 @@ import perception_eval as E
 import perception_lidar as L
 import perception_sim as S
 
-T_OFFSET = -1.0 / 60.0
+T_OFFSET = None                      # None: per bag, BagFrames.camera_stamp_offset (0 for capture-stamped relays)
 SELF_BOX = (-0.6, 2.5, 0.8)        # the car's body around base_link (x from, x to, |y|): a real LiDAR's self-mask
 HOOP_LIDAR = S.RelayLidarCfg(rings=32, min_elev_deg=-16.0, max_elev_deg=4.0, horiz_fov_deg=100.0, horiz_samples=600,
                              min_range_m=0.5, max_range_m=45.0)
@@ -89,13 +89,15 @@ def odom_twist(fr: D.Frame, cam: S.CameraModel, rng: np.random.Generator, scale_
     return vx * k, vy * k, wz + rng.normal(0.0, yaw_sigma)
 
 
-def run_bag(bag: Path, source: str, clf: C.ColourClassifier | None, t_offset: float = T_OFFSET,
+def run_bag(bag: Path, source: str, clf: C.ColourClassifier | None, t_offset: float | None = T_OFFSET,
             every: int = 1, static_every: int = 2, seed: int = 0, deskew_on: bool = True) -> dict:
     bf, cam, mount, dcfg, need = source_setup(bag, source)
     det = L.LidarConeDetector(dcfg, mount, seed)
     rng = np.random.default_rng(seed)
     ev = E.FrameEval(sensor_xy=tuple(mount.t[:2]), fov_deg=100.0 if source != "nose" else 110.0, max_range=40.0)
     rows = {"t": [], "pose": [], "speed": [], "det_xy": [], "det_col": [], "det_large": [], "lat_ms": []}
+    if t_offset is None:
+        t_offset = bf.camera_stamp_offset
     for fr in bf.frames(every, static_every, need=need, t_offset=t_offset):
         scan = make_scan(source, fr, cam, rng)
         t1 = time.perf_counter()
@@ -112,7 +114,8 @@ def run_bag(bag: Path, source: str, clf: C.ColourClassifier | None, t_offset: fl
         lat = 1e3 * (time.perf_counter() - t1)          # detector + colour (the scan emulation is not counted)
         lab = D.label_frame(bf.st, fr, cam, mount)
         ev.add(out.xy, np.column_stack([lab["x"], lab["y"]]) if len(lab["x"]) else np.zeros((0, 2)),
-               gt_vis=lab["vis"], det_col=col, gt_col=gt_class(lab["colour"]), gt_nl=lab["n_lidar"], latency_ms=lat)
+               gt_vis=lab["vis"], det_col=col, gt_col=gt_class(lab["colour"]), gt_nl=lab["n_lidar"], latency_ms=lat,
+               gt_id=lab["idx"], t=fr.t)
         rows["t"].append(fr.t)
         rows["pose"].append((fr.pose.p[0], fr.pose.p[1], fr.pose.yaw))
         rows["speed"].append(float(np.hypot(fr.pose.v[0], fr.pose.v[1])))
@@ -146,8 +149,12 @@ def load_ev(files: list[Path]) -> E.FrameEval:
         if ev is None:
             ev = E.FrameEval(sensor_xy=tuple(z["sensor_xy"]), fov_deg=float(z["fov_deg"]), max_range=40.0)
         base = ev.n_frames
-        ev.gt_rows += [tuple(x[:9]) + (x[9] + base,) for x in z["G"]]
-        ev.det_rows += [tuple(x[:3]) + (x[3] + base,) for x in z["D"]]
+        k = files.index(f)
+        # older runs have 10 columns (no gt_id / t); ids are made unique per file (tracks never span files)
+        ev.gt_rows += [tuple(x[:9]) + (x[9] + base,) + ((x[10] + 100000 * k if x[10] >= 0 else -1, x[11])
+                                                       if len(x) >= 12 else (-1, float("nan"))) for x in z["G"]]
+        ev.det_rows += [tuple(x[:3]) + (x[3] + base,) + (tuple(x[4:9]) if len(x) >= 9 else (-2, np.nan, np.nan, -1, np.nan))
+                        for x in z["D"]]
         ev.lat_ms += list(z["lat_ms"])
         ev.n_frames += int(z["n_frames"])
     return ev
@@ -157,7 +164,8 @@ def load_ev(files: list[Path]) -> E.FrameEval:
 def colour_samples(bag: Path, source: str, every: int = 2, vis_min: float = 0.6, min_px: int = 6):
     bf, cam, mount, _, need = source_setup(bag, source)
     X, y, r = [], [], []
-    for fr in bf.frames(every, 10, need=tuple(n for n in need if n != "lidar"), t_offset=T_OFFSET):
+    for fr in bf.frames(every, 10, need=tuple(n for n in need if n != "lidar"),
+                        t_offset=bf.camera_stamp_offset):
         lab = D.label_frame(bf.st, fr, cam, mount)
         cls = gt_class(lab["colour"])
         for i in range(len(cls)):
@@ -252,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
             det = L.LidarConeDetector(dcfg, mount)
             rng = np.random.default_rng(0)
             frames = []
-            for fr in bf.frames(3, 1000, need=need, t_offset=T_OFFSET):
+            for fr in bf.frames(3, 1000, need=need, t_offset=bf.camera_stamp_offset):
                 frames.append((fr, make_scan(a.source, fr, cam, rng)))
                 if len(frames) >= 60:
                     break
@@ -277,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "table":
         ev = load_ev([Path(f) for f in a.runs])
         t = E.fit_table(ev, source=",".join(Path(f).name for f in a.runs))
+        t["temporal"] = E.fit_temporal(ev, t)
         E.save_table(t, out / "perc_table.json")
         pre = E.preset_from_table(t, max_range_m=40.0)
         with open(out / "cone_detector_fit.json", "w") as fh:

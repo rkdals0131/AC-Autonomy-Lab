@@ -16,7 +16,12 @@ Formula Student의 Acceleration과 Skidpad를 대상으로, relay가 게임에�
 | `apps/laplab/perception_bench.py` | bag 위에서 센서 소스별 검출기 실행, 색 분류기 학습, 시각 오프셋 측정, 가상 검출기 평가, 표 적합, 지연 측정 CLI |
 | `apps/laplab/perception_loop.py` | 오프라인 폐루프: 검출 → `ConeMapper` → `CourseEstimator` → GT 코스 대비 오차, 소스별 비교 |
 | `apps/laplab/perception.py` | `PercNoise.table` / `table_scale`, `perc_noise("table:<file>[*k]")`: 적합한 표를 bench/DynEnv 인지 노이즈로 사용 |
+| `apps/laplab/perception_check.py` | 배포 뒤 실시간 확인: 카메라 stamp 나이, config `camera_stamp`, LiDAR `time` 필드 (§9.1) |
+| `apps/laplab/perception_tables/lidar_hoop64.json` | 코드에 넣은 노이즈 수준 `lidar`의 표(우리 검출기 지표, §9.3) |
+| `bridge/core/depth_lidar.*`, `bridge/windows/ac_relay_node.cpp`, `ac_app/ac_autonomy_bridge/*.lua`, `bridge/presets/fsk_e_ucm2016.json` | relay 센서 수정(§9.1, 브랜치 `p1/relay-sensors`) |
 | `tests/python/test_perception_p1.py` | 합성 점군/영상 테스트 |
+| `tests/test_core.cpp`, `ros2/src/ac_relay/test/ros_relay_e2e_test.cpp` | relay 수정의 C++ 단위 테스트와 e2e(mock) 테스트 (같은 브랜치) |
+| `apps/laplab/perception_cam.py` | 카메라 콘 검출기(CenterNet형 CNN, ONNX 계약 메타데이터, 거리별 평가, LiDAR+카메라 융합; §9.4) |
 
 ## 2. 합성 센서 감사 (실제 FS 하드웨어 대비)
 
@@ -180,3 +185,44 @@ python perception_bench.py latency --source hoop_real --clf <eval>/colour_front.
 4. 조명·트랙 다양화: 낮 시간 세션, FSK 트랙, 다른 콘 텍스처로 색 분류기와 표의 일반화 확인.
 5. 시간 상관 노이즈를 표 모델에 추가(콘별 고정 바이어스 + 프레임 노이즈)해서 survey 결과도 검출기와 맞추기.
 6. 실시간 노드: 검출기(약 8 ms) + 색(약 17 ms)을 ROS 2 노드로 감싸 `/ac/sensing/cones`와 같은 메시지로 발행.
+
+## 9. Phase 2
+
+### 9.1 relay 센서 수정 (§2의 1·2·3·5번)
+
+relay·앱·C++ 쪽 변경은 브랜치 `p1/relay-sensors`에 있고 배포할 때 main에 합칩니다(앱 파일이 설치본과 같아야 하는 `test_csp_lua_app_installed_and_synced` 때문에, 설치 전에는 main에 둘 수 없음). 아래 Python 쪽(`time` 필드 읽기, `camera_stamp_offset`, `perception_check.py`)은 main에 있고 옛 relay에서도 그대로 동작합니다.
+
+| 수정 | 내용 | 시험 |
+| --- | --- | --- |
+| 렌더 시각 stamp | 앱이 카메라를 렌더할 때 paused-sim 시각을 기록하고, 상태를 쓸 때 `AcCameraStreamSlot.capture_age_us`(이전 `reserved`, 같은 배치)에 "상태 시각 − 렌더 시각"을 씁니다. relay는 카메라·깊이·camera_info·LiDAR의 stamp를 `상태 stamp − capture_age_us`로 붙이고(`ac_core::capture_stamp_us`), `/ac/sensors/config`에 `"camera_stamp": "capture"`를 냅니다. 옛 앱은 0을 쓰므로 옛 동작 그대로이고, 옛 relay는 그 칸을 읽지 않습니다(어느 순서로 배포해도 됨). `perception_data.BagFrames.camera_stamp_offset`이 bag의 config를 보고 0 또는 −1/60 s를 고릅니다. | `test_core` capture stamp, e2e `RigFollowsAutoMatchedPreset`(config 키), 배포 뒤 `perception_check.py` |
+| 스윕 점 시간 | LiDAR 설정 `scan_period_s`(> 0이면 회전 스윕): 점마다 `time`(stamp 뒤 초, float32, velodyne 규약, `point_step` 24)을 붙이고, 차의 twist(기준점 속도 + ω × 장착 위치, 장착 축으로 회전)로 그 시각에 센서가 보았을 자리로 옮깁니다(실제 스윕의 모션 왜곡; 소비자는 오도메트리로 디스큐, `LidarConeDetector.detect(twist=...)`). 0이면 시간 0, 왜곡 없음(옛 동작). | `test_core` 스윕 시간·왜곡·twist |
+| 장착 변형 + 자기 차 마스크 | 프리셋 `sensors.mount_variants.<이름>`이 카메라/LiDAR 항목의 키를 덮어씁니다. relay 설정 `"sensor_mount_variant"`로 고릅니다(없거나 모르는 이름이면 기본 rig, 경고). `fsk_e_ucm2016`에 `nose_front`(노즈 카메라/LiDAR를 차 앞 x 2.15 m, z 0.30 m로, 32링)와 `hoop`(x 0.45 m, z 1.12 m, 6° 아래, 32링 −16~+4°, 100°)을 넣었습니다. 둘 다 `scan_period_s` 0.1과 `self_mask`(base_link 상자 안의 점 제거)를 켭니다. 이름(`C_NOSE_WIDE`, `lidar_nose_link`)은 그대로라 소비자 변경이 없습니다. | `test_core` 프리셋 변형·self mask |
+| 프리셋 전환 시 rig 재구성 | 자동 전환 때 카메라/LiDAR 퍼블리셔를 다시 만들고 `/tf_static`과 rig(앱이 새 장착에서 렌더)를 다시 보냅니다. | e2e `RigFollowsAutoMatchedPreset`: mock 차 ucm_2016 + 설정 프리셋 m17c에서 `camera_C_NOSE_WIDE_link` x가 ucm 값(1.68)인지. 수정 전 relay로 돌리면 1.62로 실패 |
+
+배포 순서는 보고서에 따로 적었습니다(빌드는 relay를 멈춘 뒤 `pixi run build`, 앱은 `scripts/install_ac_app.py`). 확인은 `pixi run python apps/laplab/perception_check.py`(카메라 stamp 나이가 한 프레임 이상, config `capture`, LiDAR `time` 필드)와 짧은 녹화 뒤 `perception_bench.py offset --source hoop`(최적 dt가 0으로 바뀌어야 함)입니다.
+
+### 9.2 시간 상관과 유령 검출을 넣은 표 모델
+
+§6에서 표 모델이 survey에서 낙관적이었던 이유를 찾았습니다.
+
+- **위치 오차는 시간 상관이 거의 없습니다.** 평가 행에 GT 콘 id와 시각을 넣고(`FrameEval.add(gt_id=, t=)`) 같은 콘의 연속 관측으로 AR(1)을 적합했습니다(`fit_temporal`, 14093쌍): 정규화한 거리 잔차의 한 스텝(0.1 s) 상관 ρ = 0.05, 방위 0.04, 검출 지속성 κ = 0.08, 색 오류 지속성 0.24. 지연 2·5·10·20 스텝 상관도 0 근처입니다.
+- **원인은 콘에 묶인 오검출(유령)이었습니다.** 검출기 결과를 GT 위치로 바꾸면 코스 오차가 0, 같은 크기의 독립 노이즈를 더해도 0.1~0.3 cm인데, 참 검출만 남기면 3.3 cm → 0.2 cm로 줄었습니다(fskid_fast). 오검출의 위치를 보니 가장 가까운 콘의 센서 광선 위(가로 중앙값 5 cm)에 있고 광선을 따라 중앙값 +1.0 m 뒤(10~90 %: −0.6~+2.1 m)에 있습니다(혼합 픽셀과 빔 퍼짐이 콘 뒤로 끌리는 점). 세계 좌표의 같은 자리에 반복해서 생기지는 않습니다. 지도에서는 콘 옆에 붙어 원 적합을 끌어당깁니다.
+- 표에 `ghosts`(콘 거리 구간별 검출 콘당 유령 확률 2~4 %, 광선 방향 오프셋 분위수, 가로 σ 7 cm, 콘과 같은 색일 확률 0.88)와 `temporal`(위 ρ, κ)을 넣었습니다. 균일 오검출(`fp_per_frame`)은 유령을 뺀 나머지입니다. `TableNoise.draw(ids=...)`는 콘마다 상태를 들고 AR(1) 잔차, 지속 검출, 지속 색 오류(틀린 색이 이어짐)를 뽑고, 검출된 콘마다 유령을 만듭니다. `ConeDetector`가 콘 번호를 넘깁니다.
+
+폐루프(§6과 같은 방식, skidpad survey, 시드 5개 × bag 2개):
+
+| 소스 | 원 중심 오차 cm | 안쪽 반경 cm | 바깥 반경 cm |
+| --- | --- | --- | --- |
+| hoop_real 검출기 (bag 2개의 값) | 3.3, 0.3 | 2.8, 0.7 | 3.6, 1.2 |
+| 이전 표 모델(독립, 유령 없음; 6회 평균 / 최대) | 0.3 / 0.3 | 0.4 / 0.7 | 0.7 / 0.8 |
+| 새 표 모델 `lidar` (10회 중앙값 / 최대) | 1.8 / 5.4 | 1.9 / 49 | 3.1 / 12.3 |
+
+새 모델은 검출기와 같은 범위에 있고 10번 중 2번은 유령이 안쪽 원에 붙어 반경이 40~50 cm 틀립니다(꼬리 위험). 낙관적이지 않은 쪽으로 맞췄습니다. accel은 두 모델 모두 결승선 횡오차 수 mm입니다.
+
+### 9.3 코드에 넣은 노이즈 수준 `lidar`
+
+`perc_noise("lidar")`(배율: `"lidar*2"`)는 `apps/laplab/perception_tables/lidar_hoop64.json`을 읽습니다. 이 표는 우리 검출기(후프 64빔 LiDAR 모델, 디스큐, 색 분류)를 KSAE skidpad 2회·accel 2회(9~27 m/s)에서 잰 지표만 담습니다(거리 8 × 방위 3 구간의 검출 확률·바이어스·σ·색 오류·오검출, `temporal`, `ghosts`). 게임 파일 값은 없습니다. `mid`/`high` 대신 쓰면 되고, 강건성 시험은 `lidar*2`를 권합니다(§6에서 `high`는 위치 오차가 5~8배 비관적이었음).
+
+### 9.4 카메라 콘 검출기와 융합 (진행 중)
+
+`perception_cam.py`: C_FRONT 영상(1280×720을 640×360으로 평균 축소, 아래를 채워 384)에서 콘 4종(파랑, 노랑, 주황, 큰 주황)을 찾는 작은 CenterNet형 CNN(인코더 5단 + 스킵 디코더, stride 4, 히트맵·크기·오프셋 머리)입니다. 라벨은 자동 라벨(`label_frame`의 GT 콘 상자, 보이는 비율 ≥ 0.3)이고, 학습은 fskid_fast + faccel_fast, 평가는 fskid_slow + faccel_mid(거리 구간별 재현율·정밀도·색 정확도, 지연)입니다. ONNX에는 `contract = ac-cone-detector-cam`, `contract_version`, 클래스, 입력 크기, 축소 방식, stride, 출력 이름을 넣고 `CamDetector`가 다르면 거부합니다. 융합(`fuse`)은 LiDAR 검출의 위치를 그대로 쓰고, 카메라 상자와 겹치는 LiDAR 검출에 카메라 색을 붙이며, 같은 광선 위에서 상자를 다른(앞의) LiDAR 검출에 빼앗긴 검출은 유령으로 버립니다. 데이터셋과 모델은 `data/recordings/perception/cam/`에만 둡니다. 학습은 게임 락이 비어 있을 때만 GPU로 돌리고(락이 잡히면 멈춤), 결과는 이 절에 이어 적습니다.

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import json
 import math
 import sys
 from dataclasses import dataclass, field
@@ -56,16 +57,32 @@ def read_bag(path: Path, topics: list[str]):
 
 
 def cloud_to_array(m) -> np.ndarray:
-    """PointCloud2 with x, y, z, range (float32) and ring (uint16) -> (N, 5) float32."""
+    """PointCloud2 -> (N, 7) float32: x, y, z, range, ring, intensity (NaN without the field), time (s after the
+    stamp: the relay's / velodyne's float32 `time` or `t`, an Ouster-style uint32 `t` in ns converted; 0 without).
+    Same columns as perception_sim.emulate_lidar."""
     n = m.width * m.height
     if n == 0:
-        return np.zeros((0, 5), np.float32)
+        return np.zeros((0, 7), np.float32)
     off = {f.name: f.offset for f in m.fields}
+    dtype = {f.name: getattr(f, "datatype", 7) for f in m.fields}
     raw = np.frombuffer(bytes(m.data), np.uint8).reshape(n, m.point_step)
-    cols = [raw[:, off[k]:off[k] + 4].copy().view(np.float32)[:, 0] for k in ("x", "y", "z", "range")]
+
+    def f32(k):
+        return raw[:, off[k]:off[k] + 4].copy().view(np.float32)[:, 0]
+
+    cols = [f32(k) for k in ("x", "y", "z")]
+    cols.append(f32("range") if "range" in off else np.linalg.norm(np.column_stack(cols), axis=1).astype(np.float32))
     ring = raw[:, off["ring"]:off["ring"] + 2].copy().view(np.uint16)[:, 0].astype(np.float32) if "ring" in off \
         else np.zeros(n, np.float32)
-    return np.column_stack(cols + [ring]).astype(np.float32)
+    inten = f32("intensity") if "intensity" in off else np.full(n, np.nan, np.float32)
+    tk = "time" if "time" in off else ("t" if "t" in off else None)
+    if tk is None:
+        t = np.zeros(n, np.float32)
+    elif dtype[tk] == 6:                 # UINT32 ns (Ouster)
+        t = raw[:, off[tk]:off[tk] + 4].copy().view(np.uint32)[:, 0].astype(np.float64) * 1e-9
+    else:
+        t = f32(tk)
+    return np.column_stack(cols + [ring, inten, t]).astype(np.float32)
 
 
 def image_to_array(m) -> np.ndarray:
@@ -228,6 +245,17 @@ class BagFrames:
         if not len(self.st.speed_t):
             return float("nan")
         return float(np.interp(t, self.st.speed_t, self.st.speed))
+
+    @property
+    def camera_stamp_offset(self) -> float:
+        """Pose-lookup offset for the bag's camera / depth / LiDAR stamps: 0 when the relay stamps the render
+        time (/ac/sensors/config camera_stamp == "capture"), else -1/60 s (older relays stamp a frame one game
+        frame after it was rendered; measured with perception_bench.py offset)."""
+        try:
+            cfg = json.loads(self.st.config) if self.st.config else {}
+        except ValueError:
+            cfg = {}
+        return 0.0 if cfg.get("camera_stamp") == "capture" else -1.0 / 60.0
 
     def frames(self, every: int = 1, static_every: int = 10, need=("lidar", "rgb", "depth"), t_offset: float = 0.0):
         """Synced frames (all of `need` present for one stamp). Every `every`-th moving frame, every

@@ -64,12 +64,16 @@ class FrameEval:
     gate: float = 0.5
     fov_deg: float = 110.0
     max_range: float = 40.0
-    gt_rows: list = field(default_factory=list)     # r, b, vis, det, dr, db, col_true, col_pred, n_lidar, frame
-    det_rows: list = field(default_factory=list)    # r, b, tp, frame
+    gt_rows: list = field(default_factory=list)     # r, b, vis, det, dr, db, col_true, col_pred, n_lidar, frame,
+    #                                                 gt_id (-1 unknown), t (frame time, s; nan unknown)
+    det_rows: list = field(default_factory=list)    # r, b, tp, frame, col_pred, then for a false positive the
+    #                                                 offset from the nearest GT cone along / across its ray from the
+    #                                                 sensor (d_rad, d_tan, m), that cone's colour and range
     lat_ms: list = field(default_factory=list)
     n_frames: int = 0
 
-    def add(self, det_xy, gt_xy, gt_vis=None, det_col=None, gt_col=None, gt_nl=None, latency_ms: float | None = None):
+    def add(self, det_xy, gt_xy, gt_vis=None, det_col=None, gt_col=None, gt_nl=None, latency_ms: float | None = None,
+            gt_id=None, t: float = float("nan")):
         det_xy = np.asarray(det_xy, float).reshape(-1, 2)
         gt_xy = np.asarray(gt_xy, float).reshape(-1, 2)
         rg, bg = polar(gt_xy, self.sensor_xy)
@@ -78,31 +82,42 @@ class FrameEval:
         vis = np.ones(len(gt_xy)) if gt_vis is None else np.asarray(gt_vis, float)[inview]
         gcol = [-1] * len(gt_xy) if gt_col is None else list(np.asarray(gt_col)[inview])
         gnl = np.full(len(gt_xy), -1) if gt_nl is None else np.asarray(gt_nl)[inview]
+        gid = np.full(len(gt_xy), -1) if gt_id is None else np.asarray(gt_id)[inview]
         pairs, ud, _ = match(det_xy, gt_xy, self.gate)
+        all_gt = gt_xy                                       # (in view) for the false-positive offsets
         rd, bd = polar(det_xy, self.sensor_xy)
         det_of = {j: i for i, j in pairs}
         f = self.n_frames
         for j in range(len(gt_xy)):
             i = det_of.get(j)
             if i is None:
-                self.gt_rows.append((rg[j], bg[j], vis[j], 0, np.nan, np.nan, gcol[j], -2, gnl[j], f))
+                self.gt_rows.append((rg[j], bg[j], vis[j], 0, np.nan, np.nan, gcol[j], -2, gnl[j], f, gid[j], t))
             else:
                 pc = -2 if det_col is None else int(det_col[i])
                 self.gt_rows.append((rg[j], bg[j], vis[j], 1, rd[i] - rg[j], float(wrap(bd[i] - bg[j])), gcol[j], pc,
-                                     gnl[j], f))
+                                     gnl[j], f, gid[j], t))
         matched = {i for i, _ in pairs}
+        sxy = np.asarray(self.sensor_xy, float)
         for i in range(len(det_xy)):
             # detections outside the evaluated field of view do not count as false positives
             if abs(bd[i]) > math.radians(0.5 * self.fov_deg) or rd[i] > self.max_range:
                 continue
-            self.det_rows.append((rd[i], bd[i], 1 if i in matched else 0, f))
+            pc = -2 if det_col is None else int(det_col[i])
+            off = (np.nan, np.nan, -1, np.nan)
+            if i not in matched and len(all_gt):
+                j = int(np.argmin(np.linalg.norm(all_gt - det_xy[i], axis=1)))
+                cg = all_gt[j] - sxy
+                u = cg / max(np.linalg.norm(cg), 1e-6)
+                d = det_xy[i] - all_gt[j]
+                off = (float(d @ u), float(d @ np.array([-u[1], u[0]])), gcol[j], float(np.linalg.norm(cg)))
+            self.det_rows.append((rd[i], bd[i], 1 if i in matched else 0, f, pc) + off)
         if latency_ms is not None:
             self.lat_ms.append(float(latency_ms))
         self.n_frames += 1
 
     def arrays(self):
-        G = np.array(self.gt_rows, float).reshape(-1, 10)
-        D = np.array(self.det_rows, float).reshape(-1, 4)
+        G = np.array(self.gt_rows, float).reshape(-1, 12)
+        D = np.array(self.det_rows, float).reshape(-1, 9)
         return G, D
 
 
@@ -189,7 +204,7 @@ def fit_table(ev: FrameEval, r_edges=RANGE_EDGES, b_edges=BEARING_EDGES, hz: flo
             if len(cm) >= min_n:
                 pcol[i] = float((cm[:, 6] != cm[:, 7]).mean())
         d = D[(D[:, 0] >= lo) & (D[:, 0] < hi)] if len(D) else D
-        fp[i] = float((d[:, 2] == 0).sum()) / max(1, ev.n_frames) if len(D) else 0.0
+        fp[i] = float(((d[:, 2] == 0) & ~_ghost_mask(d)).sum()) / max(1, ev.n_frames) if len(D) else 0.0
     t = {"format": "laplab-perc-table/1", "range_edges": list(r_edges), "bearing_edges": list(b_edges),
          "p_det": _fill2(p_det), "p_det_vis": _fill2(p_vis), "range_bias": _fill(rbias, 0.0),
          "range_sigma": [max(0.01, v) for v in _fill(rsig, 0.05)],
@@ -197,7 +212,101 @@ def fit_table(ev: FrameEval, r_edges=RANGE_EDGES, b_edges=BEARING_EDGES, hz: flo
          "p_colour_err": _fill(pcol, 0.0), "fp_per_frame": _fill(fp, 0.0), "counts": cnt.tolist(),
          "fov_deg": ev.fov_deg, "range_m": float(r_edges[-1]), "hz": hz, "sensor_x_m": float(ev.sensor_xy[0]),
          "n_frames": ev.n_frames, "source": source}
+    t["ghosts"] = fit_ghosts(G, D, r_edges)
     return t
+
+
+GHOST_TAN_M = 0.25        # a false positive this close to the ray of a GT cone (and within GHOST_RAD_M along it)
+GHOST_RAD_M = 3.5         # is a "ghost" of that cone (mixed pixels / beam spread trailing along the ray)
+
+
+def _ghost_mask(D: np.ndarray) -> np.ndarray:
+    if len(D) == 0 or D.shape[1] < 9:
+        return np.zeros(len(D), bool)
+    return (D[:, 2] == 0) & (np.abs(D[:, 6]) < GHOST_TAN_M) & (np.abs(D[:, 5]) < GHOST_RAD_M)
+
+
+def fit_ghosts(G: np.ndarray, D: np.ndarray, r_edges=RANGE_EDGES) -> dict:
+    """False positives tied to a real cone: on its ray from the sensor, displaced along it. Unlike uniform false
+    positives they land next to the cones every frame and pull the map / course fit. Per range bin of the cone:
+    ghosts per detected cone; the along-ray offset as quantiles; whether the ghost carries the cone's colour."""
+    nr = len(r_edges) - 1
+    out = {"tan_m": GHOST_TAN_M, "rad_m": GHOST_RAD_M, "p_per_det": [0.0] * nr, "rad_quantiles": [],
+           "tan_sigma_m": 0.0, "same_colour": 1.0, "n": 0}
+    gm = _ghost_mask(D)
+    if not gm.any():
+        return out
+    g = D[gm]
+    out["n"] = int(len(g))
+    p = []
+    for lo, hi in zip(r_edges[:-1], r_edges[1:]):
+        n_det = int(((G[:, 3] == 1) & (G[:, 0] >= lo) & (G[:, 0] < hi)).sum()) if len(G) else 0
+        n_g = int(((g[:, 8] >= lo) & (g[:, 8] < hi)).sum())
+        p.append(n_g / n_det if n_det >= 20 else np.nan)
+    out["p_per_det"] = _fill(np.array(p), 0.0)
+    out["rad_quantiles"] = [round(float(x), 4) for x in np.quantile(g[:, 5], np.linspace(0, 1, 11))]
+    out["tan_sigma_m"] = round(float(np.std(g[:, 6])), 4)
+    known = (g[:, 4] >= 0) & (g[:, 7] >= 0)
+    if known.sum() >= 10:
+        out["same_colour"] = round(float((g[known, 4] == g[known, 7]).mean()), 4)
+    return out
+
+
+def fit_temporal(ev: FrameEval, t: dict, lags=(1, 2, 5, 10, 20)) -> dict:
+    """Time correlation of the errors of each GT cone over the frames it is in view (rows need gt_id and t).
+
+    Model (one step = 1/hz): normalised range / bearing residuals z = (e - bias(r)) / sigma(r) follow AR(1),
+    z_k = rho z_{k-1} + sqrt(1 - rho^2) xi; detection and colour error are two-state chains with the table's
+    marginal p and persistence kappa, P(x_k = 1 | x_{k-1}) = p + kappa (x_{k-1} - p). rho, kappa are fitted from
+    consecutive steps (kappa by regression of (x_k - p) on (x_{k-1} - p)); the correlation at longer lags is kept
+    to check the AR(1) decay (rho^lag)."""
+    G, _ = ev.arrays()
+    out = {"step_s": 1.0 / float(t.get("hz", 10.0)), "n_pairs": 0}
+    if len(G) == 0 or G.shape[1] < 12 or not (G[:, 10] >= 0).any():
+        return out
+    G = G[(G[:, 10] >= 0) & np.isfinite(G[:, 11])]
+    G = G[np.lexsort((G[:, 11], G[:, 10]))]
+    step = out["step_s"]
+    tn = TableNoise(t, temporal=False)
+    ri, bi = tn._ri(G[:, 0]), tn._bi(G[:, 1])
+    p_det = np.asarray(t["p_det"], float)[ri, bi]
+    zr = (G[:, 4] - np.asarray(t["range_bias"])[ri]) / np.asarray(t["range_sigma"])[ri]
+    zb = (np.degrees(G[:, 5]) - np.asarray(t["bearing_bias_deg"])[ri]) / np.asarray(t["bearing_sigma_deg"])[ri]
+    pcol = np.asarray(t["p_colour_err"])[ri]
+    cerr = np.where((G[:, 3] == 1) & (G[:, 6] >= 0) & (G[:, 7] > -2), (G[:, 6] != G[:, 7]).astype(float), np.nan)
+
+    def pairs(lag):
+        same = G[lag:, 10] == G[:-lag, 10]
+        dt = G[lag:, 11] - G[:-lag, 11]
+        ok = same & (np.abs(dt - lag * step) < 0.4 * step)
+        j = np.nonzero(ok)[0]
+        return j, j + lag            # previous, current
+
+    def corr(z, a, b):
+        x, y = z[a], z[b]
+        m = np.isfinite(x) & np.isfinite(y) & (np.abs(x) < 6) & (np.abs(y) < 6)
+        return float(np.corrcoef(x[m], y[m])[0, 1]) if m.sum() > 30 else float("nan")
+
+    def kappa(x, p, a, b):
+        m = np.isfinite(x[a]) & np.isfinite(x[b])
+        u, v = x[a][m] - p[b][m], x[b][m] - p[b][m]
+        return float(np.clip((u * v).sum() / max((u * u).sum(), 1e-9), 0.0, 0.99)) if m.sum() > 30 else 0.0
+
+    lag_r, lag_b, lag_d = {}, {}, {}
+    for lag in lags:
+        a, b = pairs(lag)
+        if lag == 1:
+            out["n_pairs"] = int(len(a))
+        lag_r[str(lag)] = round(corr(zr, a, b), 4)
+        lag_b[str(lag)] = round(corr(zb, a, b), 4)
+        lag_d[str(lag)] = round(kappa(G[:, 3].astype(float), p_det, a, b), 4)
+    a, b = pairs(1)
+    rho_r, rho_b = lag_r["1"], lag_b["1"]
+    out.update({"rho_range": round(float(np.clip(np.nan_to_num(rho_r), 0, 0.99)), 4),
+                "rho_bearing": round(float(np.clip(np.nan_to_num(rho_b), 0, 0.99)), 4),
+                "kappa_det": lag_d["1"], "kappa_colour": round(kappa(cerr, pcol, a, b), 4),
+                "lag_corr_range": lag_r, "lag_corr_bearing": lag_b, "lag_kappa_det": lag_d})
+    return out
 
 
 def _fill(v: np.ndarray, default: float) -> list[float]:
@@ -235,12 +344,25 @@ def load_table(path) -> dict:
 
 
 class TableNoise:
-    """Draws noisy detections from GT cones with a fitted table (perception.py ConeDetector delegates here)."""
+    """Draws noisy detections from GT cones with a fitted table (perception.py ConeDetector delegates here).
 
-    def __init__(self, table: dict, scale: float = 1.0):
+    With the table's "temporal" block (fit_temporal) and cone ids passed to draw(), each cone keeps its state from
+    call to call (one call = one step of 1/hz): AR(1) range / bearing residuals, a persistent detection state and
+    a persistent colour error (the same wrong colour while it lasts). Without ids or the block every draw is
+    independent (the optimistic case: averaging over frames removes the noise)."""
+
+    def __init__(self, table: dict, scale: float = 1.0, temporal: bool = True):
         self.t, self.k = table, scale
         self.re = np.asarray(table["range_edges"], float)
         self.be = np.radians(np.asarray(table["bearing_edges"], float))
+        tm = table.get("temporal") or {}
+        self.temporal = bool(temporal and "rho_range" in tm)
+        self.rho_r = float(tm.get("rho_range", 0.0))
+        self.rho_b = float(tm.get("rho_bearing", 0.0))
+        self.kap_d = float(tm.get("kappa_det", 0.0))
+        self.kap_c = float(tm.get("kappa_colour", 0.0))
+        self.step = 0
+        self.state: dict = {}         # id -> [step, z_r, z_b, detected, colour_error, wrong_label]
 
     def _ri(self, r):
         return np.clip(np.searchsorted(self.re, r, side="right") - 1, 0, len(self.re) - 2)
@@ -249,25 +371,69 @@ class TableNoise:
         return np.clip(np.searchsorted(self.be, np.abs(b), side="right") - 1, 0, len(self.be) - 2)
 
     def draw(self, r: np.ndarray, b: np.ndarray, labels: list[str], label_set: list[str],
-             rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray, list[str]]:
+             rng: np.random.Generator, ids=None) -> tuple[np.ndarray, np.ndarray, list[str]]:
         """True sensor-frame polar coordinates of the cones in view -> measured (r, b, labels) incl. false
-        positives."""
+        positives. ids: a stable id per cone (enables the time-correlated errors)."""
         t, k = self.t, self.k
+        r, b = np.asarray(r, float), np.asarray(b, float)
         ri, bi = self._ri(r), self._bi(b)
         pd = np.asarray(t["p_det"], float)[ri, bi]
         pd = 1.0 - np.minimum(0.95, (1.0 - pd) * k)
-        keep = rng.random(len(r)) < pd
-        r, b, ri = r[keep], b[keep], ri[keep]
-        labs = [lab for lab, kk in zip(labels, keep) if kk]
-        rr = r + np.asarray(t["range_bias"])[ri] + rng.normal(0, 1, len(r)) * np.asarray(t["range_sigma"])[ri] * k
-        bb = b + np.radians(np.asarray(t["bearing_bias_deg"])[ri]
-                            + rng.normal(0, 1, len(b)) * np.asarray(t["bearing_sigma_deg"])[ri] * k)
         pc = np.minimum(0.95, np.asarray(t["p_colour_err"])[ri] * k)
+        n = len(r)
+        u, zr, zb, ue = rng.random(n), rng.normal(0, 1, n), rng.normal(0, 1, n), rng.random(n)
+        corr = self.temporal and ids is not None
+        self.step += 1
+        prev = [None] * n
+        if corr:
+            ids = list(ids)
+            for j in range(n):
+                s = self.state.get(ids[j])
+                if s is not None:
+                    gap = self.step - s[0]
+                    prev[j] = s
+                    pr, pb = self.rho_r ** gap, self.rho_b ** gap
+                    zr[j] = pr * s[1] + math.sqrt(1 - pr * pr) * zr[j]
+                    zb[j] = pb * s[2] + math.sqrt(1 - pb * pb) * zb[j]
+                    kd, kc = self.kap_d ** gap, self.kap_c ** gap
+                    pd[j] = pd[j] + kd * (s[3] - pd[j])
+                    pc[j] = pc[j] + kc * (s[4] - pc[j])
+        keep = u < pd
+        cerr = ue < pc
+        wrong = [None] * n
         if len(label_set) > 1:
-            for j in range(len(labs)):
-                if labs[j] in label_set and rng.random() < pc[j]:
-                    others = [x for x in label_set if x != labs[j]]
-                    labs[j] = others[int(rng.integers(len(others)))]
+            for j in range(n):
+                if cerr[j] and labels[j] in label_set:
+                    s = prev[j]
+                    if s is not None and s[4] and s[5] is not None and s[5] != labels[j]:
+                        wrong[j] = s[5]                  # the same wrong colour while the error lasts
+                    else:
+                        others = [x for x in label_set if x != labels[j]]
+                        wrong[j] = others[int(rng.integers(len(others)))]
+        if corr:
+            for j in range(n):
+                self.state[ids[j]] = [self.step, zr[j], zb[j], float(keep[j]), float(cerr[j]), wrong[j]]
+        rr = r + np.asarray(t["range_bias"])[ri] + zr * np.asarray(t["range_sigma"])[ri] * k
+        bb = b + np.radians(np.asarray(t["bearing_bias_deg"])[ri] + zb * np.asarray(t["bearing_sigma_deg"])[ri] * k)
+        labs = [wrong[j] if wrong[j] is not None else labels[j] for j in range(n) if keep[j]]
+        rr, bb, rik = rr[keep], bb[keep], ri[keep]
+        gh = t.get("ghosts") or {}
+        if gh.get("rad_quantiles") and len(rr):
+            pg = np.minimum(0.95, np.asarray(gh["p_per_det"], float)[rik] * k)
+            hit = np.nonzero(rng.random(len(rr)) < pg)[0]
+            if len(hit):
+                q = np.asarray(gh["rad_quantiles"], float)
+                off = np.interp(rng.random(len(hit)), np.linspace(0, 1, len(q)), q)
+                gr = np.maximum(0.3, rr[hit] + off)
+                gb = bb[hit] + rng.normal(0, gh.get("tan_sigma_m", 0.05), len(hit)) / gr
+                gl = []
+                for j in hit:
+                    if rng.random() < gh.get("same_colour", 1.0) or labs[j] not in label_set or len(label_set) < 2:
+                        gl.append(labs[j])
+                    else:
+                        others = [x for x in label_set if x != labs[j]]
+                        gl.append(others[int(rng.integers(len(others)))])
+                rr, bb, labs = np.concatenate([rr, gr]), np.concatenate([bb, gb]), labs + gl
         half = math.radians(0.5 * t["fov_deg"])
         fr, fb = [], []
         for i, lam in enumerate(t["fp_per_frame"]):

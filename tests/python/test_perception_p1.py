@@ -213,6 +213,79 @@ class TestEvalAndTable(unittest.TestCase):
             self.assertIsNotNone(json.loads(json.dumps(cfg.to_dict())))
 
 
+    def test_fit_temporal_recovers_ar1_and_persistence(self):
+        rng = np.random.default_rng(3)
+        ev = E.FrameEval(sensor_xy=(0.0, 0.0), fov_deg=110.0, max_range=40.0)
+        cones = np.array([[x, y] for x in np.arange(5, 30, 2.5) for y in (-1.5, 1.5)])
+        rho, kap = 0.7, 0.5
+        z = rng.normal(0, 1, (len(cones), 2))
+        det = rng.random(len(cones)) < 0.8
+        for k in range(300):
+            z = rho * z + np.sqrt(1 - rho * rho) * rng.normal(0, 1, z.shape)
+            p = 0.8 + kap * (det - 0.8)
+            det = rng.random(len(cones)) < p
+            r, b = np.hypot(cones[:, 0], cones[:, 1]), np.arctan2(cones[:, 1], cones[:, 0])
+            rr, bb = r + 0.05 * z[:, 0], b + np.radians(0.5 * z[:, 1])
+            xy = np.column_stack([rr * np.cos(bb), rr * np.sin(bb)])[det]
+            ev.add(xy, cones, gt_id=np.arange(len(cones)), t=0.1 * k)
+        t = E.fit_table(ev)
+        tm = E.fit_temporal(ev, t)
+        self.assertGreater(tm["n_pairs"], 1000)
+        self.assertAlmostEqual(tm["rho_range"], rho, delta=0.1)
+        self.assertAlmostEqual(tm["rho_bearing"], rho, delta=0.1)
+        self.assertAlmostEqual(tm["kappa_det"], kap, delta=0.12)
+        self.assertLess(abs(tm["lag_corr_range"]["5"] - rho ** 5), 0.12)      # AR(1) decay
+
+    def test_table_noise_time_correlation(self):
+        t = E.fit_table(self.synthetic_eval())
+        t["temporal"] = {"rho_range": 0.95, "rho_bearing": 0.95, "kappa_det": 0.0, "kappa_colour": 0.0}
+        r, b = np.full(200, 10.0), np.zeros(200)
+        labs = ["blue"] * 200
+
+        def errs(ids):
+            tn = E.TableNoise(t)
+            tn.t = dict(t, p_det=[[1.0] * 3] * 8, fp_per_frame=[0.0] * 8, ghosts={})
+            rng = np.random.default_rng(0)
+            e1 = tn.draw(r, b, labs, ["blue"], rng, ids=ids)[0] - 10.0
+            e2 = tn.draw(r, b, labs, ["blue"], rng, ids=ids)[0] - 10.0
+            return np.corrcoef(e1, e2)[0, 1]
+        self.assertGreater(errs(np.arange(200)), 0.85)
+        self.assertLess(abs(errs(None)), 0.25)
+
+    def test_ghosts_fit_and_draw(self):
+        rng = np.random.default_rng(4)
+        ev = E.FrameEval(sensor_xy=(0.0, 0.0), fov_deg=110.0, max_range=40.0)
+        cones = np.array([[x, y] for x in np.arange(6, 30, 3.0) for y in (-1.5, 1.5)])
+        for k in range(150):
+            g = rng.random(len(cones)) < 0.3
+            u = cones / np.linalg.norm(cones, axis=1, keepdims=True)
+            ghosts = cones[g] + u[g] * 1.0
+            ev.add(np.vstack([cones, ghosts]), cones, gt_id=np.arange(len(cones)), t=0.1 * k)
+        t = E.fit_table(ev)
+        gh = t["ghosts"]
+        self.assertAlmostEqual(float(np.mean(gh["p_per_det"][2:6])), 0.3, delta=0.06)
+        self.assertAlmostEqual(gh["rad_quantiles"][5], 1.0, delta=0.05)
+        self.assertLess(max(t["fp_per_frame"]), 0.05)                 # ghosts are not counted as uniform clutter
+        tn = E.TableNoise(t)
+        rr, bb, labs = tn.draw(np.full(1000, 15.0), np.zeros(1000), ["blue"] * 1000, ["blue", "yellow"],
+                               np.random.default_rng(1))
+        extra = len(rr) - int((np.abs(rr - 15.0) < 0.3).sum())
+        self.assertGreater(extra, 200)
+        self.assertLess(extra, 400)
+
+    def test_shipped_lidar_level(self):
+        cfg = P.perc_noise("lidar")
+        self.assertTrue(Path(cfg.table).is_file())
+        self.assertAlmostEqual(P.perc_noise("lidar*2").table_scale, 2.0)
+        t = E.load_table(cfg.table)
+        for k in ("temporal", "ghosts", "p_det", "range_sigma"):
+            self.assertIn(k, t)
+        cones = np.array([[x, y] for x in np.arange(3, 30, 3.0) for y in (-1.5, 1.5)])
+        det = P.ConeDetector(cfg, cones, ["blue" if y > 0 else "yellow" for _, y in cones], np.random.default_rng(0))
+        n = [len(det.detect(0.0, 0.0, 0.0)[0]) for _ in range(20)]
+        self.assertGreater(np.mean(n), 0.5 * len(cones))
+
+
 class TestBagHelpers(unittest.TestCase):
     def test_cloud_to_array(self):
         import perception_data as D
@@ -222,8 +295,17 @@ class TestBagHelpers(unittest.TestCase):
         f = [SimpleNamespace(name=n, offset=o) for n, o in (("x", 0), ("y", 4), ("z", 8), ("range", 12), ("ring", 16))]
         m = SimpleNamespace(width=2, height=1, point_step=20, fields=f, data=raw)
         a = D.cloud_to_array(m)
+        self.assertEqual(a.shape, (2, 7))
         self.assertTrue(np.allclose(a[:, :4], pts))
         self.assertEqual(list(a[:, 4]), [3, 7])
+        self.assertTrue(np.isnan(a[:, 5]).all())
+        self.assertEqual(list(a[:, 6]), [0, 0])
+        # relay with the sweep time field (point_step 24, float32 "time" at 20)
+        tt = np.array([0.0, 0.0125], np.float32)
+        raw = b"".join(p.tobytes() + r.tobytes() + b"\x00\x00" + t.tobytes() for p, r, t in zip(pts, ring, tt))
+        f.append(SimpleNamespace(name="time", offset=20, datatype=7))
+        a = D.cloud_to_array(SimpleNamespace(width=2, height=1, point_step=24, fields=f, data=raw))
+        self.assertTrue(np.allclose(a[:, 6], tt))
 
     def test_visible_fraction_occlusion(self):
         import perception_data as D
@@ -251,3 +333,64 @@ class TestBagHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCameraDetector(unittest.TestCase):
+    def test_targets_decode_roundtrip(self):
+        import perception_cam as K
+        boxes = np.array([[100.0, 150.0, 112.0, 170.0], [300.0, 160.0, 306.0, 170.0]])   # half-res pixels
+        cls = np.array([0, 2])
+        heat, ind, wh, off, msk = K.targets(boxes, cls)
+        self.assertEqual(heat.shape, (4, K.OUT_H, K.OUT_W))
+        WH = np.zeros((2, K.OUT_H * K.OUT_W), np.float32)
+        OF = np.zeros((2, K.OUT_H * K.OUT_W), np.float32)
+        for j in range(2):
+            WH[:, ind[j]], OF[:, ind[j]] = wh[j], off[j]
+        d = K.decode(heat, WH.reshape(2, K.OUT_H, K.OUT_W), OF.reshape(2, K.OUT_H, K.OUT_W), thr=0.5)
+        self.assertEqual(len(d), 2)
+        d = d[np.argsort(d[:, 0])]
+        self.assertTrue(np.allclose(d[:, :4], boxes * 2.0, atol=1e-3))
+        self.assertEqual(list(d[:, 5].astype(int)), [0, 2])
+
+    def test_iou_and_match(self):
+        import perception_cam as K
+        a = np.array([[0, 0, 10, 10, 0.9, 0], [50, 50, 60, 60, 0.8, 1]], float)
+        g = np.array([[1, 1, 11, 11], [100, 100, 110, 110]], float)
+        self.assertAlmostEqual(K.iou(a[:1, :4], g[:1])[0, 0], 81 / 119, places=6)
+        self.assertEqual(K.match_boxes(a, g, 0.3), [(0, 0)])
+
+    def test_fuse_colour_and_ghost_rejection(self):
+        import perception_cam as K
+        cone, ghost, other = np.array([10.0, 0.0]), np.array([11.2, 0.0]), np.array([12.0, 2.0])
+        b0 = C.cone_box(HOOP, cone, 0.325)
+        b2 = C.cone_box(HOOP, other, 0.325)
+        cam = np.array([[*b0, 0.9, 1], [*b2, 0.8, 0]], float)
+        xy = np.array([cone, ghost, other])
+        h = np.array([0.33, 0.33, 0.33])
+        cls, keep = K.fuse(xy, h, cam, HOOP)
+        self.assertEqual(list(cls), [1, -1, 0])
+        self.assertEqual(list(keep), [True, False, True])
+        cls, keep = K.fuse(xy, h, cam, HOOP, reject_ghosts=False)
+        self.assertTrue(keep.all())
+
+    def test_onnx_contract(self):
+        try:
+            import onnx  # noqa: F401
+            import onnxruntime  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch / onnx / onnxruntime not installed")
+        import onnx
+        import perception_cam as K
+        with tempfile.TemporaryDirectory() as d:
+            p = K.export_onnx(K.make_model().eval(), Path(d) / "m.onnx")
+            det = K.CamDetector(p, providers=["CPUExecutionProvider"])
+            out = det(np.zeros((K.SRC_H, K.SRC_W, 3), np.uint8))
+            self.assertEqual(out.shape[1], 6)
+            m = onnx.load(str(p))
+            for e in m.metadata_props:
+                if e.key == "contract_version":
+                    e.value = "0"
+            onnx.save(m, str(p))
+            with self.assertRaises(K.ContractError):
+                K.CamDetector(p, providers=["CPUExecutionProvider"])
