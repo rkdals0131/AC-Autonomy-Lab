@@ -252,3 +252,99 @@ relay·앱·C++ 쪽 변경은 브랜치 `p1/relay-sensors`에 있고 배포할 �
 - 색은 카메라만 쓰면 틀린 색이 1 % 아래로 줄지만 카메라 상자가 없는 검출(먼 콘, 가려진 콘)이 9~20 % "모름"이 됩니다. HSV 대체를 넣으면 틀림·모름 모두 hoop_real보다 작습니다.
 - 유령 거부는 유령의 약 35 %만 없앱니다(나머지는 카메라 상자가 아예 없는 먼 거리 또는 콘과 거리 차가 커서 상자가 겹치지 않음). 그래서 정밀도는 +0.8~1.1 %p, 재현율은 −0.2~1.8 %p(참 콘 일부가 버려짐)이고, fskid_fast의 코스 적합 오차(3.3 cm, 남은 유령이 원 적합을 끌어당김)는 그대로입니다. 지도 단계에서 같은 콘 뒤의 반복 관측을 묶는 쪽(또는 유령을 아는 원 적합)이 다음 할 일입니다.
 - 지연: LiDAR 검출기 7 ms + 카메라 21 ms(전처리 15 + 실행 4 + 디코드 2, CUDA) + 융합 1 ms 미만. 일괄 평가 중의 지연 수치는 기계 부하(다른 작업)로 크게 흔들려 따로 잰 값을 적었습니다.
+
+## 10. 인지를 루프에 넣은 주행 (P1, FS 종목)
+
+### 10.1 지도 단계의 유령 처리 (`perception_map.py`)
+
+콘-광선 유령(진짜 콘 뒤 같은 센서 광선 위, 중앙값 +1 m)은 매 프레임 다른 곳에 생기므로 지도에서는 진짜 콘 옆의 약한 군집이 되어 원·차로 적합을 끌어당깁니다(§9.4의 fskid_fast 3.3 cm). GT 없이 실시간으로 쓸 수 있는 두 단계를 넣었습니다.
+
+- `shadow_filter`(한 스캔): 같은 광선(방위 차 ≤ 1.5° 또는 횡 거리 ≤ 0.15 m) 위에서 거리 차 0.25~3.5 m인 두 검출 중 먼 쪽을 버립니다.
+- `GhostAwareMapper`(`ConeMapper` 확장): 검출마다 그 순간 같은 스캔의 더 가까운 검출이나 히트 5회 이상인 더 가까운 지도 콘의 광선 그림자 안에 있었는지 기록합니다. 그림자 안 검출은 지도에 더하지 않고, 그 검출이 붙었을 지도 콘의 "그림자 히트"로만 셉니다. 그림자 히트 비율이 0.5를 넘는 콘은 `cones()`에서 빠지고 `ghosts()`로 나옵니다.
+
+`perception_loop.py --mapper plain|ghost`, `bench.py` 조건의 `"mapper": "ghost"`로 고릅니다. 결과(survey 프로토콜, 원 중심 / 안쪽 / 바깥 반지름 오차, cm; "오라클" = 검출 중 참 콘만 남긴 지도):
+
+| 소스 | 매퍼 | fskid_fast | fskid_slow |
+| --- | --- | --- | --- |
+| hoop_real | plain | 3.28 / 2.83 / −3.64 | 0.27 / 0.68 / −1.16 |
+| hoop_real | ghost | 0.23 / 0.84 / −0.85 | 0.27 / 0.48 / −0.96 |
+| hoop_real | 오라클 | 0.23 / 0.73 / −0.92 | 0.31 / 0.70 / −1.12 |
+| 융합 + HSV | plain | 3.27 / 2.83 / −3.61 | 0.22 / 0.64 / −1.22 |
+| 융합 + HSV | ghost | 0.23 / 0.84 / −0.84 | 0.30 / 0.39 / −0.96 |
+
+ghost 매퍼는 정지(static) 적합에는 영향이 없고 가속 결승선 횡오차는 같거나 조금 낫습니다. 표 모델(`lidar`, §9.2·9.3) + ghost 매퍼도 c 0.28/0.56, r_in 0.36/0.69, r_out 0.69/1.05 cm(p50/p90)로, 검출기 수준과 표 모델 수준이 이제 맞습니다.
+
+### 10.2 실시간 콘 노드 (`perception_node.py`)
+
+```
+pixi run python apps/laplab/perception_node.py --source front \
+    --cam-model data/recordings/perception/cam/m2/cone_cam.onnx \
+    --clf data/recordings/perception/eval/colour_front.json [--topic /ac/perception/cones] [--hz 10]
+```
+
+- 소스 `front`: C_FRONT 깊이(+RGB)에서 os1_64 hoop LiDAR를 흉내 내고(§9.2 `emulate_lidar`) hoop_real 검출기 → 카메라 융합(모델이 있으면) → HSV 대체 색. relay 변경이 필요 없습니다(relay는 구독자가 있을 때만 깊이를 렌더).
+- 소스 `lidar`: relay 점군(`/ac/lidar/<이름>/points`). 기본 rig는 노즈 16링이라 품질이 낮고, `sensor_mount_variant: "hoop"`(32링, sweep `time` 필드)에서 쓰는 것이 목적입니다.
+- 출력: `ac_msgs/ConeArray`(base_link, stamp = 촬영 시각; 옛 relay처럼 한 프레임 늦게 찍힌 stamp는 `/ac/sensors/config`의 `camera_stamp == "capture"`가 아니면 1/60 s 당김), color = 클래스+1(큰 주황 4), 공분산 (0.015 + 0.002 r)². 통계는 `/ac/perception/stats`(String JSON)와 `--stats-out`.
+- 최신 프레임만 처리(5 ms 타이머, `--hz` 상한)하므로 밀리면 쌓이지 않고 프레임을 건너뜁니다.
+
+기본 토픽은 `/ac/perception/cones`입니다. `/ac/sensing/cones`는 프리셋의 `cone_detector.enabled`가 켜져 있으면(`fsk_e_ucm2016`은 켜짐) relay의 가상 검출기가 이미 쓰는 토픽이라 둘이 섞입니다. 이 노드를 `/ac/sensing/cones`(docs/16의 이름)로 옮기려면 §10.5의 배포 단계가 필요합니다.
+
+부하(다른 에이전트의 학습·pytest가 돌던 이 PC)에서 잰 지연(ms, p50/p95):
+
+| 상황 | 처리율 Hz | 처리 | 나이(촬영→발행 시작) | 에뮬 | 검출 | 카메라 | 융합 | 색 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| bag 재생(fskid_fast, 실시간) | 9.76 | 41 / 53 | 83 / 133 | 6.8 / 8.1 | 4.7 / 7.4 | 25 / 35 | 1.5 / 3.2 | 0.7 / 3.1 |
+| 라이브 게임 슬롯(약 10분, 6079 스캔) | 9.84 | 41 / 61 | 33 / 50 | 7.3 / 8.9 | 4.7 / 6.9 | 18 / 35 | 1.1 / 2.9 | 5.7 / 15 |
+
+10 Hz(실제 회전 LiDAR 속도)를 따라갑니다. 처리 예산 100 ms에 p95 61 ms라 여유가 있습니다. bag 재생의 나이가 큰 것은 재생기 지터 때문입니다. 라이브의 "버림"은 30 Hz 카메라에서 10 Hz만 고르는 것입니다.
+
+### 10.3 소비자: 라이브 코스 추정 (`perception_live.py`, `drive.py --perception`)
+
+- `RosConeFeed`: ConeArray(base_link, 촬영 stamp)와 GT odom을 구독하고, `PoseHistory`로 촬영 시각의 자세를 보간해(yaw 감김 처리) 매퍼에 넣습니다. 자세가 아직 없으면 기다리고, 기록보다 오래된 스캔은 버립니다.
+- `drive.py --env ros --perception "ros:<topic>[,protocol=online|static,look_s=2,refit_s=1,mapper=ghost|plain,min_conf=0]"`: 출발점에서 브레이크를 잡고 `look_s` 동안 지도를 만들고(`look`), `CourseEstimator`로 코스를 맞춘 뒤 주 드라이버가 추정 코스를 달립니다. 계시와 콘 접촉 판정은 GT 코스입니다. `online`이면 `OnlineRefit`이 `refit_s`마다 커진 지도로 코스를 다시 맞춰 경로를 바꿉니다.
+- `LeaseKeeper` / `LiveRefit`: 재적합 한 번(추정 25 ms + 경로 25 ms + MPC `set_path` ~220 ms)이 relay의 명령 lease 200 ms를 넘어 첫 재적합에서 `disarmed:TIMEOUT`이 났습니다. 재적합 동안 스레드가 마지막 명령을 50 ms마다 다시 보냅니다. `look` 뒤 드라이버 생성 전에는 disarm합니다(재 arm은 에피소드 reset).
+- 오프라인: `perception_live.py replay --bag <bag> [--run <npz>]`. ROS 수준 재생 시험은 `data/notes/p1/e33_ros_replay.py`(자체 재생기 `bagplay.py`; 이 PC의 `ros2 bag play`는 메시지 없이 종료 코드 1로 끝나고 rosbag2_py의 mcap open이 가끔 access violation으로 죽어서 재시도합니다).
+
+bag을 노드 → 토픽 → `RosConeFeed` → ghost 매퍼로 재생한 결과(cm; accel은 결승선 횡오차):
+
+| bag | 정지 2 s 지도 | 주행 끝 지도 | 스캔 | 지도 콘 / 유령 제외 |
+| --- | --- | --- | --- | --- |
+| fskid_fast | (정지 구간 짧음) | c 0.18, r_in 0.37, r_out −0.62 | 258 | 89 / 1 |
+| fskid_slow | c 0.63, r_in 3.7, r_out −2.8 | c 0.19, r_in 0.46, r_out −0.65 | 363 | 84 / 5 |
+| faccel_mid | 방향 0.014°, 결승 1.1 | 방향 0.001°, 결승 0.11 | 114 | 43 / 0 |
+
+### 10.4 게임 슬롯: 인지를 루프에 넣은 Skidpad·Acceleration
+
+ucm_2016, acl_proving_ground-all, 노드 `--source front`(카메라 m2 + HSV), `--perception ros:/ac/perception/cones,protocol=online,look_s=2,mapper=ghost`, 드라이버는 G1b와 같습니다(skidpad `g1b/skid_mpc.json` clothoid, accel `g1b/endu_mpc.json` tangent fc=on).
+
+| 종목 | 입력 | 비용 | 랩 s | 콘 | 정지 지도 c / r_in (cm) | 끝 지도 c / r_in (cm) | 재적합 | 건너뛴 프레임 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| skidpad | GT | 19.114, 19.110 | 4.755 / 4.721 | 0 | — | — | — | 0 |
+| skidpad | 인지 | 19.627 | 4.765 / 4.723 | 0 | 7.9 / 6.0 | 0.47 / 0.59 | 16 | 109 |
+| skidpad | 인지 | 20.698 | 4.773 / 4.722 | 3 (+0.375) | 6.4 / 4.5 | 0.56 / 0.72 | 14 | 110 |
+| skidpad | 인지 | 19.521 | 4.772 / 4.724 | 0 | 10.0 / 7.2 | 3.9 / 3.5 | 12 | 91 |
+| accel | GT | 7.113 | 7.113 | 0 | — | — | — | 0 |
+| accel | 인지 | 7.109, 7.111 | 7.109, 7.111 | 0 | 방향 0.02° | 결승 횡 0.1~0.4 cm | 7 | 0 |
+
+- Acceleration은 인지 루프에서도 GT와 같습니다(직선, 정지 지도만으로 충분).
+- Skidpad는 랩이 GT보다 10~20 ms 느리고 세 번 중 한 번 첫 바퀴에서 콘 3개를 쳤습니다. 정지 2 s 지도는 앞 카메라로 보이는 38개 콘뿐이라 원 중심이 6~10 cm 틀리고, 주행 중 재적합이 경로를 옮깁니다. 재적합마다 약 0.3 s 동안 명령이 멈춰(lease는 유지) 프레임 90~110개를 건너뜁니다.
+- 다음 할 일: 재적합을 주행 루프 밖(스레드)에서 하고 경로는 다음 스텝에서 바꾸기, 재적합 사이 경로 변화 제한(첫 바퀴), 정지 지도를 더 오래 보거나 360° LiDAR(hoop 변형)로.
+
+GT+노이즈(표 모델) 대조는 `bench.py`(동역학 모델 `ucm_2016_dyn_v2`, 시드 3):
+
+| 조건 | skidpad 비용 | 콘 | 지도 c / r_path 오차 cm | accel 비용 | 결승 횡오차 cm |
+| --- | --- | --- | --- | --- | --- |
+| GT(nominal) | 19.660 | 0 | — | 7.164 | — |
+| 표 `lidar` + plain | 19.677 | 0 | 0.7 / 1.1 | 7.164 | 1.0 |
+| 표 `lidar` + ghost | 19.670 | 0 | 0.8 / 1.2 | 7.164 | 1.6 |
+| 표 `lidar*2` + ghost | 19.683 | 0 | 2.6 / 0.7 | 7.164 | 3.3 |
+
+오프라인(표 모델)에서는 인지 비용이 GT 대비 +0.01~0.02(skidpad), 0(accel)입니다. 게임의 skidpad 차이(+0.4~1.6, 콘 접촉 1회)가 더 큰 이유로 보이는 것: 오프라인 시뮬레이션은 재적합 계산을 기다려 주므로 재적합 중 명령이 약 0.3 s 멈추는 일(게임은 프레임 90~110개 건너뜀)이 없고, 게임의 정지 지도 오차(원 중심 6~10 cm)가 오프라인(1 cm 아래)보다 큽니다. 재적합 지연을 오프라인에도 넣어 재현하는 것도 다음 할 일입니다.
+
+### 10.5 배포: 노드를 `/ac/sensing/cones`로 옮기려면 (relay 재시작 필요)
+
+1. `bridge/presets/fsk_e_ucm2016.json`의 `cone_detector.enabled`를 `false`로(relay의 가상 검출기가 같은 토픽을 쓰지 않게).
+2. (LiDAR 소스를 쓸 때) `bridge/config/bridge.local.json`에 `"sensor_mount_variant": "hoop"`.
+3. relay 재시작 후 `perception_node.py --source front|lidar --topic /ac/sensing/cones ...`, 소비자는 `--perception ros:/ac/sensing/cones,...`.
+
+1번 없이 `front` 소스로 지금처럼 `/ac/perception/cones`를 쓰면 relay 변경이 필요 없습니다.

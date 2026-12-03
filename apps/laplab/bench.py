@@ -456,7 +456,11 @@ def run_job(job: dict) -> dict:
         protocol = cond.get("protocol", "static")
         cones, labels = P.gt_cones(gt)
         det = P.ConeDetector(pcfg, cones, labels, r_det)
-        mapper = P.ConeMapper()
+        if cond.get("mapper") == "ghost":          # perception_map.GhostAwareMapper (cone-on-ray ghosts)
+            from perception_map import GhostAwareMapper
+            mapper = GhostAwareMapper(sensor_x_m=pcfg.sensor_x_m)
+        else:
+            mapper = P.ConeMapper()
         if protocol == "survey":
             poses = P.route_poses(gt_path, cond.get("survey_mps", 5.0), pcfg.hz)
         else:

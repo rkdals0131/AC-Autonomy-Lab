@@ -1,0 +1,219 @@
+"""P1 milestone 3: map-stage ghost handling (perception_map), the live cone consumer (perception_live) and the
+real-time node's pipeline (perception_node), without ROS or game data."""
+from __future__ import annotations
+
+import math
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "apps" / "laplab"))
+
+import bench  # noqa: E402
+import perception as P  # noqa: E402
+import perception_live as LV  # noqa: E402
+import perception_map as M  # noqa: E402
+from courses import make_course  # noqa: E402
+from driver import Command, VehicleInfo, default_params  # noqa: E402
+from envs import KinematicEnv  # noqa: E402
+from episode import EpisodeConfig, run_episode  # noqa: E402
+
+
+class TestShadow(unittest.TestCase):
+    def test_shadow_mask(self):
+        xy = np.array([[10.0, 0.0], [11.0, 0.05], [10.0, 3.0], [16.0, 0.0], [10.2, 0.0]])
+        m = M.shadow_mask(xy, sensor_xy=(0.0, 0.0))
+        # behind the first on its ray (1 m), beyond dr_max (6 m) no, another ray no, closer than dr_min no
+        self.assertEqual(list(m), [False, True, False, False, False])
+        xy2, labs = M.shadow_filter(xy, list("abcde"), sensor_xy=(0.0, 0.0))
+        self.assertEqual(labs, ["a", "c", "d", "e"])
+
+    def test_ghost_mapper_drops_ray_ghosts(self):
+        rng = np.random.default_rng(0)
+        cones = np.array([[x, s * 1.5] for x in np.arange(5.0, 30.0, 5.0) for s in (-1, 1)])
+        plain, ghost = P.ConeMapper(), M.GhostAwareMapper(sensor_x_m=0.0)
+        for k in range(60):
+            pose = (-0.2 * k, 0.1 * math.sin(k), 0.0)            # the car backs off: the ghosts move in the world
+            car = cones - [pose[0], pose[1]]
+            g = []
+            for c in car[rng.random(len(car)) < 0.5]:
+                u = c / np.linalg.norm(c)
+                g.append(c + u * rng.uniform(0.7, 1.5))
+            det = np.vstack([car, np.array(g).reshape(-1, 2)])
+            for mp in (plain, ghost):
+                mp.add(det, ["blue"] * len(det), pose)
+        xy_p, _, _ = plain.cones()
+        xy_g, _, _ = ghost.cones()
+        d = lambda xy: np.linalg.norm(xy[:, None] - cones[None], axis=2).min(axis=1)  # noqa: E731
+        self.assertGreater((d(xy_p) > 0.4).sum(), 0)              # the plain map keeps ghost clusters
+        self.assertEqual(int((d(xy_g) > 0.4).sum()), 0)          # the ghost-aware map keeps none
+        self.assertEqual(len(xy_g), len(cones))                  # and every real cone
+
+
+class TestFeed(unittest.TestCase):
+    def test_pose_history(self):
+        h = LV.PoseHistory()
+        h.add(0.0, 0.0, 0.0, math.pi - 0.1)
+        h.add(1.0, 2.0, 0.0, -math.pi + 0.1)
+        x, y, yaw = h.at(0.5)
+        self.assertAlmostEqual(x, 1.0)
+        self.assertAlmostEqual(abs(yaw), math.pi, places=6)       # through the wrap, not through 0
+        self.assertIsNone(h.at(1.5))
+
+    def test_feed_waits_for_pose_and_drops_old(self):
+        mp = P.ConeMapper(min_hits=1)
+        f = LV.ConeFeed(mp)
+        f.pose(0.0, 0.0, 0.0, 0.0)
+        f.push(0.5, np.array([[5.0, 0.0]]), ["blue"])            # newer than the newest pose: waits
+        self.assertEqual(f.pump(), 0)
+        f.pose(1.0, 1.0, 0.0, 0.0)
+        self.assertEqual(f.pump(), 1)
+        xy, _, _ = mp.cones()
+        self.assertAlmostEqual(float(xy[0, 0]), 5.5, places=6)    # at the interpolated pose x = 0.5
+        f.push(-5.0, np.array([[5.0, 0.0]]), ["blue"])           # older than the history: dropped
+        f.pump()
+        self.assertEqual(f.dropped, 1)
+
+
+class SimSensorEnv:
+    """Kinematic env + a ConeDetector that 'publishes' a scan every 0.1 s into a ConeFeed (as RosConeFeed would),
+    with the pose stream: the consumer path of drive.py --perception without ROS."""
+
+    def __init__(self, env, detector, feed: LV.ConeFeed):
+        self.env, self.det, self.feed = env, detector, feed
+        self.vehicle = env.vehicle
+        self.next_t = None
+
+    def _obs(self, o):
+        self.feed.pose(o.t, o.x, o.y, o.yaw)
+        if self.next_t is None or o.t >= self.next_t - 1e-9:
+            self.next_t = o.t + 0.1
+            xy, lab = self.det.detect(o.x, o.y, o.yaw)
+            self.feed.push(o.t, xy, lab)
+        return o
+
+    def reset(self, x, y, yaw):
+        self.next_t = None
+        return self._obs(self.env.reset(x, y, yaw))
+
+    def step(self, cmd):
+        return self._obs(self.env.step(cmd))
+
+
+class TestConsumerLoop(unittest.TestCase):
+    def test_static_then_online_drive(self):
+        import drive
+        veh = VehicleInfo()
+        gt = make_course("skidpad_std", veh, event="skidpad", scoring="ksae")
+        params = default_params()
+        gt_path = gt.path(params)
+        start = gt.start_pose(gt_path)
+        setup = LV.PerceptionSetup("ros:/ac/perception/cones,protocol=online,look_s=1.0,refit_s=1.0")
+        feed = LV.ConeFeed(LV.make_mapper(setup.mapper_kind, sensor_x_m=1.6))
+        det = P.ConeDetector(P.perc_noise("lidar"), *P.gt_cones(gt), np.random.default_rng(0))
+        env = LV.FeedEnv(SimSensorEnv(KinematicEnv(), det, feed), feed)
+        pose0 = LV.look(env, feed, start, setup.look_s)
+        self.assertGreaterEqual(feed.scans, 5)
+        course, _, wrap, diag, _ = setup.course(gt, env.vehicle, params, feed, pose0)
+        self.assertLess(diag["c_err_m"], 0.2)
+        cand = bench.Candidate(name="p", driver="path", params={})
+        sd, gcourse, gpath = drive.build_drivers(cand, [], "skidpad", "skidpad_std", "ksae", env.vehicle, None,
+                                                 est_course=course, wrap=wrap)
+        res = run_episode(env, sd, gcourse.make_timer(gpath), start, EpisodeConfig(traj_hz=0.0))
+        self.assertEqual(res["status"], "ok", res.get("reason"))
+        rf = LV.find_refit(sd.primary)
+        self.assertIsNotNone(rf)
+        self.assertGreater(rf.refits, 3)
+        self.assertGreater(feed.scans, 100)
+
+    def test_lease_keeper_resends_during_refit(self):
+        import time
+
+        class FakeRos:
+            vehicle = VehicleInfo()
+
+            def __init__(self):
+                self.sent = []
+
+            def _publish(self, c):
+                self.sent.append(c)
+
+            def step(self, cmd):
+                self._publish(cmd)
+
+        class SlowInner:
+            stop_mode = False
+
+            def act(self, o):
+                return Command(throttle=0.3)
+
+            def set_path(self, path):
+                time.sleep(0.3)                  # an MPC set_path
+
+        class Est:
+            def build(self, cones, labs, pose0, refine=False):
+                return type("C", (), {"path": lambda self, p: None})(), {}
+
+        ros = FakeRos()
+        fenv = LV.FeedEnv(ros, LV.ConeFeed(P.ConeMapper(min_hits=1)))
+        fenv.step(Command(throttle=0.5))
+        mp = P.ConeMapper(min_hits=1)
+        mp.add(np.array([[5.0, 0.0]]), ["blue"], (0.0, 0.0, 0.0))
+        rf = LV.LiveRefit(SlowInner(), Est(), mp, {}, (0, 0, 0), 1.0, keeper=LV.LeaseKeeper(fenv))
+        o = type("O", (), {"t": 0.0})()
+        rf.act(o)
+        o.t = 1.5
+        rf.act(o)
+        self.assertEqual(rf.refits, 1)
+        self.assertGreaterEqual(len(ros.sent) - 1, 3)                  # re-sent while set_path ran
+        self.assertTrue(all(c.throttle == 0.5 for c in ros.sent))     # the last command, unchanged
+
+    def test_setup_spec(self):
+        s = LV.PerceptionSetup("ros:/x,protocol=static,mapper=plain,look_s=3")
+        self.assertEqual((s.topic, s.protocol, s.mapper_kind, s.look_s), ("/x", "static", "plain", 3.0))
+        with self.assertRaises(ValueError):
+            LV.PerceptionSetup("bag:/x")
+        with self.assertRaises(ValueError):
+            LV.PerceptionSetup("ros:/x,protocol=survey")
+
+
+class TestNodePipeline(unittest.TestCase):
+    def test_cone_array_and_twist(self):
+        import perception_node as N
+        from types import SimpleNamespace
+
+        class Cone(SimpleNamespace):
+            def __init__(self):
+                super().__init__(id=0, color=0, position=SimpleNamespace(x=0.0, y=0.0, z=0.0), confidence=0.0,
+                                 covariance_xy=None)
+
+        class Arr(SimpleNamespace):
+            def __init__(self):
+                super().__init__(header=None, cones=[])
+        hdr = SimpleNamespace(frame_id="", stamp=None)
+        a = N.cone_array(Arr, Cone, hdr, np.array([[10.0, 1.0], [5.0, -1.0]]), np.array([0, 3]), np.array([0.9, 2.0]))
+        self.assertEqual([c.color for c in a.cones], [1, 4])
+        self.assertEqual(a.header.frame_id, "base_link")
+        self.assertEqual(a.cones[1].confidence, 1.0)
+        self.assertGreater(a.cones[0].covariance_xy[0], a.cones[1].covariance_xy[0])
+        vx, vy, wz = N.sensor_twist((10.0, 0.0, 0.0), (0.0, 0.0, 0.5), (0.5, 0.2, 1.0))
+        self.assertAlmostEqual(vx, 10.0 - 0.5 * 0.2)
+        self.assertAlmostEqual(vy, 0.5 * 0.5)
+
+    def test_pipeline_on_synthetic_depth(self):
+        import perception_node as N
+        import perception_sim as S
+        cam = S.CameraModel(640, 360, 70.0, S.Mount((0.5, 0.0, 1.0), (0.0, 6.0, 0.0)), far_m=80.0)
+        cones = [S.SceneCone(x, y, "blue" if y > 0 else "yellow") for x in (6.0, 10.0, 14.0) for y in (-1.5, 1.5)]
+        depth, rgb, _ = S.render_scene(cam, cones)
+        pipe = N.ConePipeline("front")
+        xy, cls, score, tm = pipe.from_depth(depth, rgb, cam, (0.0, 0.0, 0.0))
+        self.assertGreaterEqual(len(xy), 4)
+        self.assertIn("emulate", tm)
+
+
+if __name__ == "__main__":
+    unittest.main()

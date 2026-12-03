@@ -179,15 +179,20 @@ class ShadowedDriver:
         self._ms_all.append(ms[""])
 
 
-def build_drivers(primary, shadows: list, kind: str, track: str, scoring: str, vehicle, est_model: dict | None):
-    """(ShadowedDriver, gt course, gt path) for the primary candidate and the shadow candidates on one event."""
+def build_drivers(primary, shadows: list, kind: str, track: str, scoring: str, vehicle, est_model: dict | None,
+                  est_course=None, wrap=None):
+    """(ShadowedDriver, gt course, gt path) for the primary candidate and the shadow candidates on one event.
+    est_course (--perception): the primary drives the course estimated from the cone map (wrap: OnlineRefit);
+    the returned course / path stay GT (timer, cone hits) and the shadows keep the GT course."""
     import bench
     from courses import make_course
     c0 = bench.as_candidate(primary)
     p0 = {**default_params(), **c0.params}
     course = make_course(track, vehicle, event=kind, scoring=scoring, **bench.course_options(c0))
     path = course.path(p0)
-    prim, ecfg0 = bench.driver_stack(c0, path, vehicle, p0, course, est_model)
+    dc = est_course if est_course is not None else course
+    prim, ecfg0 = bench.driver_stack(c0, dc.path(p0) if est_course is not None else path, vehicle, p0, dc, est_model,
+                                     wrap=wrap)
     sh, shared = {}, set()
     for s in shadows:
         cs = bench.as_candidate(s)
@@ -386,6 +391,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stale-s", type=float, default=1.0, help="ros: no frame for this long -> stale")
     ap.add_argument("--stale-frames", type=int, default=30, help="ros: sim clock stuck this many frames -> stale")
     ap.add_argument("--agent", default="", help="ros: name in the game lock file")
+    ap.add_argument("--perception", default="", help="ros: drive the course estimated from a live cone topic "
+                    "(perception_live.py): ros:<topic>[,protocol=online|static,look_s=2,refit_s=1,mapper=ghost|plain,"
+                    "min_conf=0]; timer and cone hits stay on the GT course")
     ap.add_argument("--traj-hz", type=float, default=0.0, help="trajectory samples kept in the results (0 = none)")
     args = ap.parse_args(argv)
 
@@ -453,10 +461,19 @@ def _run(args, cands, ros: bool) -> int:
         est_model = (load_params(args.est_model) if args.est_model else
                      (bench._model(envd["model"]) if envd["kind"] == "dyn" else None))
 
+    perc = None
+    if args.perception:
+        if not ros:
+            print("--perception needs --env ros (offline: bench.py perception conditions, perception_live.py replay)",
+                  file=sys.stderr)
+            return 2
+        from perception_live import PerceptionSetup
+        perc = PerceptionSetup(args.perception)
     meta = {"candidate": asdict(cands[0]), "candidate_spec": cands[0].spec(),
             "shadows": [asdict(c) for c in cands[1:]], "env": envd, "event": ev, "condition": args.cond if not ros
             else "game", "condition_def": cond, "seed0": args.seed, "contract": args.contract or None,
-            "car_id": session.info.get("car_id") if session else None}
+            "car_id": session.info.get("car_id") if session else None,
+            "perception": perc.describe() if perc is not None else None}
     if cands[0].act_profile:
         from actuator import profile_meta
         meta["act_profile"] = profile_meta(cands[0].act_profile)
@@ -482,19 +499,53 @@ def _run(args, cands, ros: bool) -> int:
             sd, course, path = build_drivers(cands[0], cands[1:], ev["kind"], ev["track"], ev["scoring"],
                                              env.vehicle, est_model)
             start = robust.shifted(course.start_pose(path), off)
+            holder = {"sd": sd}
 
             def run(e, sd=sd, course=course, path=path, start=start):
+                feed = None
+                if perc is not None:
+                    # --perception: stand at the start and map, fit the course, drive it (refits: OnlineRefit)
+                    from perception_live import FeedEnv, LeaseKeeper, find_refit, look
+                    feed = perc.feed(e.node)
+                    e = FeedEnv(e, feed)
+                    keeper = LeaseKeeper(e)
+                    try:
+                        pose0 = look(e, feed, start, perc.look_s)
+                        e.release()      # building the drivers (MPC) can outlast the command lease: disarm first
+                        est_course, _, wrap, pdiag, _ = perc.course(course, e.vehicle,
+                                                                    {**default_params(), **cands[0].params},
+                                                                    feed, pose0, keeper=keeper)
+                    except ValueError as ex:
+                        summ = feed.summary()
+                        feed.close()
+                        return {"status": "dnf", "reason": f"no_course: {ex}", "cost": 2000.0, "cones_hit": [],
+                                "progress_m": 0.0, "perception": {"feed": summ}}
+                    sd, _, _ = build_drivers(cands[0], cands[1:], ev["kind"], ev["track"], ev["scoring"],
+                                             e.vehicle, est_model, est_course=est_course, wrap=wrap)
+                    holder["sd"] = sd
                 sd.shadow_errors = {n: 0 for n in sd.shadows}
                 fs0 = getattr(e, "frames_skipped", 0)
-                with after_send(e, sd.flush_shadows):     # shadows run once the primary's command is out
-                    res = run_episode(e, sd, course.make_timer(path), start,
-                                      EpisodeConfig(traj_hz=args.traj_hz), recorder=rec)
+                try:
+                    with after_send(e, sd.flush_shadows):     # shadows run once the primary's command is out
+                        res = run_episode(e, sd, course.make_timer(path), start,
+                                          EpisodeConfig(traj_hz=args.traj_hz), recorder=rec)
+                finally:
+                    if feed is not None:
+                        feed.close()
                 if hasattr(e, "frames_skipped"):
                     res["frames_skipped"] = e.frames_skipped - fs0
+                if feed is not None:
+                    rf = find_refit(sd.primary)
+                    res["perception"] = {"map": pdiag, "feed": feed.summary(), "lease_resends": keeper.sent}
+                    if rf is not None:
+                        res["perception"].update(refits=rf.refits, refit_failures=rf.failures)
+                        if rf.course is not None:
+                            res["perception"]["map_final"] = rf.est.errors(rf.course, rf.params)
                 return res
 
             try:
                 res = run_with_retries(session if ros else env, run, retries=args.retries if ros else 0)
+                sd = holder["sd"]
             except Interrupted as e:
                 if e.human:
                     print(f"human takeover ({e.reason}): stopping", flush=True)
@@ -511,6 +562,8 @@ def _run(args, cands, ros: bool) -> int:
                                                                           "frames_skipped")},
                    "cones": len(res.get("cones_hit", [])), "shadow_errors": dict(sd.shadow_errors),
                    "shadow_last_error": dict(sd.shadow_last_error)}
+            if "perception" in res:
+                row["perception"] = res["perception"]
             if sd.shadow_ms_stats() is not None:
                 row["shadow_ms"] = sd.shadow_ms_stats()
             dsum = bench.driver_summary(sd)

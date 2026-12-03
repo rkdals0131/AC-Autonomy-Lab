@@ -48,9 +48,17 @@ def start_window(t: np.ndarray, pose: np.ndarray, speed: np.ndarray, start: tupl
     return static, survey
 
 
-def fit(course, frames, pose0) -> dict:
-    """frames: iterable of (det_xy base (M,2), labels, pose (x, y, yaw))."""
-    mapper = P.ConeMapper()
+def make_mapper(kind: str = "plain"):
+    if kind == "ghost":
+        from perception_map import GhostAwareMapper
+        return GhostAwareMapper()
+    return P.ConeMapper()
+
+
+def fit(course, frames, pose0, mapper=None) -> dict:
+    """frames: iterable of (det_xy base (M,2), labels, pose (x, y, yaw)). mapper: a fresh ConeMapper-like object
+    (default P.ConeMapper(); perception_map.GhostAwareMapper drops cone-on-ray ghosts)."""
+    mapper = P.ConeMapper() if mapper is None else mapper
     for xy, labs, pose in frames:
         mapper.add(np.asarray(xy, float).reshape(-1, 2), list(labs), tuple(pose))
     est = P.CourseEstimator(course, VehicleInfo())
@@ -109,6 +117,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sources", nargs="+", default=["run:hoop_real", "virtual", "model:mid"])
     ap.add_argument("--seeds", type=int, default=3, help="model:* sources: seeds")
     ap.add_argument("--look-s", type=float, default=1.0)
+    ap.add_argument("--mapper", choices=["plain", "ghost"], default="plain",
+                    help="ghost: perception_map.GhostAwareMapper (drops cone-on-ray ghosts)")
     ap.add_argument("--out", default="")
     a = ap.parse_args(argv)
     rows = []
@@ -131,8 +141,8 @@ def main(argv: list[str] | None = None) -> int:
                     break
                 pose0 = tuple(pose[sw[0]])
                 for proto, idx in (("static", sw), ("survey", sv)):
-                    r = fit(course, [fr[i] for i in idx], pose0)
-                    row = {"bag": b.name, "event": ev, "source": src, "seed": seed, "protocol": proto,
+                    r = fit(course, [fr[i] for i in idx], pose0, mapper=make_mapper(a.mapper))
+                    row = {"bag": b.name, "event": ev, "source": src, "seed": seed, "protocol": proto, "mapper": a.mapper,
                            "frames": int(len(idx)), **r}
                     rows.append(row)
                     print(json.dumps(row), flush=True)
