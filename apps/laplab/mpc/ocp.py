@@ -24,8 +24,8 @@ model, course and scenario.
 Solver: SQP_RTI, PARTIAL_CONDENSING_HPIPM, ERK (4 stages) with per-node step counts so that no integration step is
 longer than `h_max`, non-uniform shooting intervals (first ones one frame long).
 
-Build cache: D:/AC-Autonomy-Lab-data/build/acados/<hash> (outside the repo; ACAC_BUILD_ROOT overrides; without
-the data drive ~/.cache/laplab_acados), hash of
+Build cache: <repo>/data/build/acados/<hash> (the gitignored local data root; ACAC_BUILD_ROOT overrides; without
+it ~/.cache/laplab_acados), hash of
 the formulation source + the structural config. The build runs once (file lock; parallel callers wait) with the
 compiler at below-normal priority and 2 jobs; later loads use generate=False, build=False.
 """
@@ -62,10 +62,11 @@ STATUS_HUNG = -4
 STATUS_NAN = 1                      # acados ACADOS_NAN_DETECTED                        # a guarded solve did not return before its deadline (solver now dead)
 H_NAMES = ["corridor", "fric_f", "fric_r", "slip_f", "slip_r", "power"]
 def _build_root() -> Path:
-    """Where generated solvers live: ACAC_BUILD_ROOT, else the data drive, else a per-user cache (never the repo)."""
+    """Where generated solvers live: ACAC_BUILD_ROOT, else the repo's gitignored local data root (data/), else a
+    per-user cache (never a tracked path)."""
     if os.environ.get("ACAC_BUILD_ROOT"):
         return Path(os.environ["ACAC_BUILD_ROOT"])
-    data = Path("D:/AC-Autonomy-Lab-data")
+    data = Path(__file__).resolve().parents[3] / "data"
     return data / "build" / "acados" if data.exists() else Path.home() / ".cache" / "laplab_acados"
 
 

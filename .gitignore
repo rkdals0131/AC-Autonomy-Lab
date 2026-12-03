@@ -15,6 +15,9 @@ tests/build*/
 # Local machine config and recordings
 bridge/config/bridge.local.json
 bridge/recordings/
+# Local data root (recordings, acados build, solver cache, notes); bridge/recordings and third_party/acados are
+# junctions into it. Never committed.
+/data/
 *.mcap
 *.db3
 
