@@ -1166,7 +1166,7 @@ def main(argv=None) -> int:
             params, rinfo = fit_rollout(params, datas, fit_mu=args.rollout_mu)
             info["rollout_fit"] = rinfo
             log(f"rollout fit {rinfo}")
-        params["meta"] = {"model": "v0", "car_id": args.car_id,
+        params["meta"] = {"model": Path(args.output).stem, "car_id": args.car_id,
                           "fit_date": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
                           "data": [Path(p).name for p in paths], "holdout":
                               {"files": [Path(h).name for h in args.holdout], "tail_fraction": args.holdout_tail},
