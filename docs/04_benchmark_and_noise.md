@@ -121,7 +121,7 @@ GT 콘 ─▶ ConeDetector.detect(참 자세) ─▶ 차 좌표계 검출 ─▶
 | --- | --- |
 | `static` (기본) | 출발 자세에 1초 서서 봅니다. 그 맵으로 코스를 한 번 맞추고 끝까지 씁니다. 출발 위치에서 보이는 것이 전부라 가장 엄격합니다. |
 | `survey` | 계측 주행 전에 GT 경로를 5 m/s로 따라가며 맵을 만듭니다(느린 첫 바퀴나 센서를 든 트랙 워크). 자세는 위치추정 노이즈를 거칩니다. |
-| `online` | `static`으로 시작하고, 주행 중에도 계속 맵을 만들며 1초마다 코스를 다시 맞춥니다. 주행기의 경로(경로 + 속도 프로파일)를 그 자리에서 바꿉니다(`OnlineRefit`). |
+| `online` | `static`으로 시작하고, 주행 중에도 계속 맵을 만들며 1초마다 코스를 다시 맞춥니다. 주행기의 경로(경로 + 속도 프로파일)를 그 자리에서 바꿉니다(`OnlineRefit`). `set_path`가 있는 주행기에는 새 지도의 코스도 넘깁니다(`set_path(path, course)`; MPC 코리도가 새 콘 지도를 씀). 인자를 하나만 받는 `set_path`에는 경로만 넘깁니다. |
 
 - 위치추정 바이어스는 맵 만들기와 주행에서 같은 과정이 이어집니다. 출발 직전 맵을 만들 때의 바이어스가 주행 시작의 바이어스입니다. 그래서 바이어스가 일정하면 맵과 자세가 같이 틀려 상대 오차가 상쇄되고, 주행 중 바이어스가 흐른 만큼만 경로가 어긋납니다.
 - 출발 자세는 GT입니다(사람이 차를 세움). 주행기는 추정 맵에서 만든 경로를 따르므로, 출발 순간부터 맵 오차만큼 경로와 어긋나 있을 수 있습니다.
@@ -294,8 +294,8 @@ MPC·학습 정책 작업이 같은 도구로 재고 기록하도록 맞춘 부�
   pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --cand "name=C,driver=trim,params=<C.json>,transitions=clothoid" --shadow "name=mpc,driver=mpc.driver:make,est=st" --est-model <model.json> --agent g1
   ```
   - 오프라인 `--cond`는 인지 조건을 뺀 bench 조건(모델 섭동, 위치추정 노이즈, 바퀴 신호 유무)입니다.
-  - **그림자의 추정기:** 주행기와 같은 `est=`인 그림자는 주행기의 추정기를 함께 씁니다(추정값 하나). 다른 `est=`인 그림자는 자기 추정기를 갖지만, 자기 명령이 아니라 **실행된 명령**을 커밋합니다(`EstimatedDriver(external_commit=True)` + `commit_executed`). 그래서 지연 보상이 실제 차의 움직임을 예측합니다. 기존 `EstimatedDriver` 사용처는 그대로입니다(기본은 자기 명령 커밋).
+  - **그림자의 추정기:** 주행기와 같은 `est=`인 그림자는 주행기의 추정기를 함께 씁니다(추정값 하나). 다른 `est=`인 그림자는 자기 추정기를 갖지만, 자기 명령이 아니라 **실행된 명령**을 커밋합니다(`EstimatedDriver(external_commit=True)` + `commit_executed`). 그래서 지연 보상이 실제 차의 움직임을 예측합니다. 안쪽 주행기에 자기 `commit_executed`가 있으면(자체 추정기를 가진 MPC) 그쪽에도 실행된 명령을 넘깁니다. 기존 `EstimatedDriver` 사용처는 그대로입니다(기본은 자기 명령 커밋).
   - 그림자가 예외를 내면 그 프레임은 NaN으로 남고 주행은 계속됩니다(`shadow_errors`).
   - 게임 경로: relay가 아무것도 보내지 않으면(02:47의 구독자 정지) ROS 노드를 새로 만들어 다시 기다립니다(`--retries`). 주행 중 프레임은 오는데 시뮬 시계가 `--stale-frames` 프레임 넘게 멈추거나, `--stale-s` 동안 프레임이 없으면 에피소드를 끊고 env를 새로 만든 뒤 다시 달립니다. 사람이 개입하면 멈춥니다(종료 코드 2).
-  - 게임에서는 그림자 계산 시간이 제어 지연에 더해집니다. 무거운 그림자(MPC)는 프레임별 계산 시간을 로그로 남겨 확인합니다.
+  - **명령 먼저, 그림자는 나중:** `ShadowedDriver.act`는 주행기 명령만 계산해 바로 돌려줍니다. 그 프레임의 그림자는 명령을 보낸 직후에 돕니다(`AcRosEnv.after_send` 훅, 다음 프레임을 기다리는 동안). 그래서 무거운 그림자(MPC, 프레임당 약 4~5 ms)가 실행 명령의 지연에 더해지지 않습니다. 오프라인 env에는 훅이 없어서, 기록기가 그림자를 읽을 때(이제 `env.step` 뒤) 또는 다음 `act` 때 돕니다. 프레임 기록 내용은 그대로이고, 로그에 `shadow_ms`(그 프레임 그림자 전체)와 `sh_<이름>_wall_ms`가 더해집니다. 결과 행에는 에피소드별 `shadow_ms`(mean / p95 / max)가 들어갑니다.
 - **게임 잠금 (`gamelock.py`):** `bridge/recordings/.game.lock`(PID, 에이전트 이름, 시작 시각, 명령줄, 프로세스 생성 시각). `drive.py --env ros`와 `tune.py --env ros`는 살아 있는 PID가 잠금을 쥐고 있으면 시작하지 않고(종료 코드 3), 끝나면 지웁니다(예외·정상 종료 모두). 강제 종료로 남은 파일은 PID가 죽었으면 다음 실행이 넘겨받습니다. `maneuvers.py --env ros`와 `latency.py`(`--analyse` 제외)도 같은 잠금을 잡습니다(`--agent`로 이름, 2026-12-03). 그 밖에 DriveControl을 무장하는 스크립트는 `with GameLock("이름"):`으로 감쌉니다.

@@ -58,16 +58,42 @@ class ShadowedDriver:
 
     primary: a driver (often estimator.EstimatedDriver); shadows: {name: driver}. shared: names of shadows that
     take the primary's estimate (primary.last_seen) instead of the raw observation. A shadow that is an
-    EstimatedDriver with external_commit gets commit_executed(cmd) with the primary's command every frame."""
+    EstimatedDriver with external_commit gets commit_executed(cmd) with the primary's command every frame.
+
+    act() returns the primary's command at once; the shadows of that frame run in flush_shadows(), which drive.py
+    hooks to the env's after_send (AcRosEnv: right after the command is published, while the next frame is in
+    flight), so a slow shadow (an MPC: ~5 ms) adds nothing to the executed command's latency. Without the hook
+    the shadows run when shadow_cmds / log are read (the recorder, after env.step) or at the next act().
+    log: shadow_ms (all shadows of the frame) and sh_<name>_wall_ms, wall time; shadow_ms_stats() per episode."""
 
     def __init__(self, primary, shadows: dict | None = None, shared: set | None = None):
         self.primary = primary
         self.shadows = dict(shadows or {})
         self.shared = set(shared or ())
-        self.shadow_cmds: dict[str, Command | None] = {}
+        self._shadow_cmds: dict[str, Command | None] = {}
         self.shadow_errors: dict[str, int] = {k: 0 for k in self.shadows}
         self.shadow_last_error: dict[str, str] = {}
         self._stop = False
+        self._pending = None                  # (obs, primary estimate, executed command) of the last act()
+        self._ms: dict[str, float] = {}       # wall ms of the last flushed frame: "" = all, else per shadow
+        self._ms_all: list[float] = []
+
+    @property
+    def shadow_cmds(self) -> dict:
+        self.flush_shadows()
+        return self._shadow_cmds
+
+    @shadow_cmds.setter
+    def shadow_cmds(self, v: dict) -> None:
+        self._shadow_cmds = dict(v)
+
+    def shadow_ms_stats(self) -> dict | None:
+        """Wall time of the shadows per frame since reset(): mean / p95 / max (ms), frames."""
+        if not self._ms_all:
+            return None
+        a = sorted(self._ms_all)
+        return {"mean": round(sum(a) / len(a), 3), "p95": round(a[min(len(a) - 1, int(0.95 * len(a)))], 3),
+                "max": round(a[-1], 3), "frames": len(a)}
 
     @property
     def stop_mode(self):
@@ -75,6 +101,7 @@ class ShadowedDriver:
 
     @stop_mode.setter
     def stop_mode(self, v):
+        self.flush_shadows()                  # the last frame's shadows run in the mode it was driven in
         self._stop = bool(v)
         self.primary.stop_mode = self._stop
         for name, d in self.shadows.items():
@@ -85,6 +112,8 @@ class ShadowedDriver:
 
     def reset(self) -> None:
         self._stop = False
+        self._pending = None
+        self._ms, self._ms_all = {}, []
         self.primary.reset()
         for name, d in self.shadows.items():
             try:
@@ -98,6 +127,7 @@ class ShadowedDriver:
 
     @property
     def log(self) -> dict:
+        self.flush_shadows()
         out = dict(getattr(self.primary, "log", None) or {})
         seen = getattr(self.primary, "last_seen", None)
         if seen is not None:
@@ -106,6 +136,8 @@ class ShadowedDriver:
         for name, d in self.shadows.items():
             for k, v in (getattr(d, "log", None) or {}).items():
                 out[f"sh_{name}_{k}"] = v
+        for name, ms in self._ms.items():
+            out[f"sh_{name}_wall_ms" if name else "shadow_ms"] = ms
         return out
 
     def _fail(self, name: str, e: Exception) -> None:
@@ -113,10 +145,24 @@ class ShadowedDriver:
         self.shadow_last_error[name] = f"{type(e).__name__}: {e}"
 
     def act(self, o):
+        self.flush_shadows()                  # the previous frame's, if nothing asked for them yet
         cmd = self.primary.act(o)
-        seen_p = getattr(self.primary, "last_seen", None)
-        cmds = {}
+        self._pending = (o, getattr(self.primary, "last_seen", None), cmd)
+        return cmd
+
+    def flush_shadows(self) -> None:
+        """Runs the shadows on the last act()'s frame (once)."""
+        if self._pending is None:
+            return
+        o, seen_p, cmd = self._pending
+        self._pending = None
+        if not self.shadows:
+            self._shadow_cmds = {}
+            return
+        w0 = time.perf_counter()
+        cmds, ms = {}, {}
         for name, d in self.shadows.items():
+            w = time.perf_counter()
             try:
                 cmds[name] = d.act(seen_p if (name in self.shared and seen_p is not None) else o)
             except Exception as e:  # noqa: BLE001
@@ -124,8 +170,10 @@ class ShadowedDriver:
                 self._fail(name, e)
             if getattr(d, "external_commit", False):
                 d.commit_executed(cmd)
-        self.shadow_cmds = cmds
-        return cmd
+            ms[name] = round((time.perf_counter() - w) * 1e3, 3)
+        ms[""] = round((time.perf_counter() - w0) * 1e3, 3)
+        self._shadow_cmds, self._ms = cmds, ms
+        self._ms_all.append(ms[""])
 
 
 def build_drivers(primary, shadows: list, kind: str, track: str, scoring: str, vehicle, est_model: dict | None):
@@ -154,6 +202,33 @@ def build_drivers(primary, shadows: list, kind: str, track: str, scoring: str, v
         else:
             sh[cs.name], _ = bench.driver_stack(cs, pth, vehicle, ps, crs, est_model, external_commit=True)
     return ShadowedDriver(prim, sh, shared), course, path
+
+
+class after_send:  # noqa: N801  (a context manager used like a function)
+    """with after_send(env, fn): fn() runs right after each command is sent, where the env supports it (the
+    innermost env with an after_send attribute: AcRosEnv; wrappers like StaleGuard are looked through).
+    Offline envs have none: fn is then not called (ShadowedDriver flushes on its own)."""
+
+    def __init__(self, env, fn):
+        self.target, self.fn = None, fn
+        e = env
+        for _ in range(8):
+            if e is None:
+                break
+            if "after_send" in vars(type(e)):
+                self.target = e
+                break
+            e = getattr(e, "__dict__", {}).get("env")
+
+    def __enter__(self):
+        if self.target is not None:
+            self.target.after_send = self.fn
+        return self.target
+
+    def __exit__(self, *exc):
+        if self.target is not None:
+            self.target.after_send = None
+        return False
 
 
 # ----------------------------------------------------------------------------------------------- game guard
@@ -400,8 +475,9 @@ def _run(args, cands, ros: bool) -> int:
             def run(e, sd=sd, course=course, path=path, start=start):
                 sd.shadow_errors = {n: 0 for n in sd.shadows}
                 fs0 = getattr(e, "frames_skipped", 0)
-                res = run_episode(e, sd, course.make_timer(path), start, EpisodeConfig(traj_hz=args.traj_hz),
-                                  recorder=rec)
+                with after_send(e, sd.flush_shadows):     # shadows run once the primary's command is out
+                    res = run_episode(e, sd, course.make_timer(path), start,
+                                      EpisodeConfig(traj_hz=args.traj_hz), recorder=rec)
                 if hasattr(e, "frames_skipped"):
                     res["frames_skipped"] = e.frames_skipped - fs0
                 return res
@@ -424,6 +500,8 @@ def _run(args, cands, ros: bool) -> int:
                                                                           "frames_skipped")},
                    "cones": len(res.get("cones_hit", [])), "shadow_errors": dict(sd.shadow_errors),
                    "shadow_last_error": dict(sd.shadow_last_error)}
+            if sd.shadow_ms_stats() is not None:
+                row["shadow_ms"] = sd.shadow_ms_stats()
             dsum = bench.driver_summary(sd)
             if dsum is not None:
                 row["driver"] = dsum

@@ -232,10 +232,16 @@ class AcRosEnv:
                 return
         raise Interrupted("arm_not_confirmed")
 
+    # called right after each step() publishes its command, before waiting for the next frame (drive.py: the
+    # shadow drivers run there, so they do not delay the executed command); None = nothing
+    after_send = None
+
     def step(self, cmd: Command) -> Obs:
         self._check()
         self._publish(cmd)
         n0 = self.odom_count
+        if self.after_send is not None:
+            self.after_send()
         start = last_pub = time.monotonic()
         while self.odom_count == n0:
             rclpy.spin_once(self.node, timeout_sec=0.005)

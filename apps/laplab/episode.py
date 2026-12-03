@@ -27,8 +27,10 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
     recorder (optional, e.g. frames.FrameRecorder): every frame where a command is computed,
         recorder.on_frame(t, obs_true, obs_seen, cmd, shadows, driver_log)
     with shadows = driver.shadow_cmds ({name: Command or None}; drive.ShadowedDriver) or {}, driver_log =
-    driver.log (dict or None). Optional hooks: on_episode_start(start_pose), on_phase('stop') when the scored part
-    ends (the stop frames are recorded too), on_episode_end(result), on_episode_abort(reason) on Interrupted."""
+    driver.log (dict or None), recorded after env.step(cmd) has sent the command (also when it raises), so
+    whatever the recorder reads (drive.ShadowedDriver's shadows) does not delay the command. Optional hooks:
+    on_episode_start(start_pose), on_phase('stop') when the scored part ends (the stop frames are recorded too),
+    on_episode_end(result), on_episode_abort(reason) on Interrupted."""
     cfg = cfg or EpisodeConfig()
     if recorder is not None:
         try:
@@ -68,9 +70,12 @@ def _run(env, driver, timer, start_pose, cfg: EpisodeConfig, recorder) -> dict:
             break
         seen = see(obs)
         cmd = driver.act(seen)
-        if recorder is not None:
-            _record(recorder, obs, seen, cmd, driver)
-        obs = env.step(cmd)
+        try:
+            nxt = env.step(cmd)
+        finally:
+            if recorder is not None:
+                _record(recorder, obs, seen, cmd, driver)
+        obs = nxt
 
     out = timer.result()
     out["predicted_s"] = round(driver.predicted_time(), 3)
@@ -92,9 +97,12 @@ def _run(env, driver, timer, start_pose, cfg: EpisodeConfig, recorder) -> dict:
         while obs.speed > 0.3 and obs.t - t_stop < cfg.stop_timeout_s:
             seen = see(obs)
             cmd = driver.act(seen)
-            if recorder is not None:
-                _record(recorder, obs, seen, cmd, driver)
-            obs = env.step(cmd)
+            try:
+                nxt = env.step(cmd)
+            finally:
+                if recorder is not None:
+                    _record(recorder, obs, seen, cmd, driver)
+            obs = nxt
             d_max = max(d_max, abs(timer.lateral(obs)))
         out["stop_m"] = round(math.hypot(obs.x - x0, obs.y - y0), 2)
         out["stop_s"] = round(obs.t - t_stop, 2)
