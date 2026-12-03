@@ -71,18 +71,18 @@ pixi run test
 | ONNX | `onnx`, `onnxscript`(torch 기본 exporter), PyPI `onnxruntime-gpu`(CUDA 13, env의 CUDA DLL 사용) |
 | 최적 제어 | acados (아래) + `acados_template` |
 
-**녹화 데이터는 D:에 있습니다.** `bridge/recordings`는 `D:\AC-Autonomy-Lab-data\recordings`를 가리키는 디렉터리 junction이라 기존 경로를 그대로 씁니다. 새 PC에서는 `cmd /c mklink /J bridge\recordings <데이터 폴더>`로 다시 만들거나, 그냥 일반 폴더로 둬도 됩니다.
+**로컬 데이터는 저장소 안 `data/`(gitignore)에 있습니다.** 녹화(`data/recordings`), acados(`data/acados`), MPC 솔버 빌드 캐시(`data/build/acados`), 작업 메모(`data/notes`)가 여기 있고 절대 커밋하지 않습니다. `bridge/recordings`는 `data\recordings`를 가리키는 디렉터리 junction이라 기존 경로를 그대로 씁니다. 새 PC에서는 `cmd /c mklink /J bridge\recordings <repo>\data\recordings`로 다시 만들거나, 그냥 일반 폴더로 둬도 됩니다.
 
-**acados**는 저장소 밖 `D:\AC-Autonomy-Lab-data\acados`(v0.6.1)에 빌드하고, `third_party\acados` junction(gitignore)으로 연결합니다. `ros2/activate.bat`은 junction이 있을 때만 `ACADOS_SOURCE_DIR`와 `PATH`(`bin`, `lib`)를 설정합니다. 빌드 방법(env 안의 MSVC + Ninja, shared lib):
+**acados**는 `<repo>\data\acados`(v0.6.1, gitignore)에 빌드하고, `third_party\acados` junction(gitignore)으로 연결합니다. `ros2/activate.bat`은 junction이 있을 때만 `ACADOS_SOURCE_DIR`와 `PATH`(`bin`, `lib`)를 설정합니다. 빌드 방법(env 안의 MSVC + Ninja, shared lib):
 
 ```powershell
-git clone --recursive https://github.com/acados/acados.git D:\AC-Autonomy-Lab-data\acados
-cd D:\AC-Autonomy-Lab-data\acados; git checkout v0.6.1; git submodule update --recursive
+git clone --recursive https://github.com/acados/acados.git <repo>\data\acados
+cd <repo>\data\acados; git checkout v0.6.1; git submodule update --recursive
 # MSVC는 크기 0 배열을 못 받으므로 acados/ocp_nlp/ocp_nlp_cost_common.c 294-295행의 [0]을 [1]로 고칩니다
-pixi run --manifest-path <repo>\pixi.toml cmake -G Ninja -S D:/AC-Autonomy-Lab-data/acados -B D:/AC-Autonomy-Lab-data/acados/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DACADOS_INSTALL_DIR=D:/AC-Autonomy-Lab-data/acados -DBLASFEO_TARGET=GENERIC -DHPIPM_TARGET=GENERIC -DACADOS_WITH_QPOASES=ON -DACADOS_WITH_DAQP=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-pixi run --manifest-path <repo>\pixi.toml cmake --build D:/AC-Autonomy-Lab-data/acados/build -j2
-pixi run --manifest-path <repo>\pixi.toml cmake --install D:/AC-Autonomy-Lab-data/acados/build
-cmd /c mklink /J <repo>\third_party\acados D:\AC-Autonomy-Lab-data\acados
+pixi run --manifest-path <repo>\pixi.toml cmake -G Ninja -S <repo>/data/acados -B <repo>/data/acados/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DACADOS_INSTALL_DIR=<repo>/data/acados -DBLASFEO_TARGET=GENERIC -DHPIPM_TARGET=GENERIC -DACADOS_WITH_QPOASES=ON -DACADOS_WITH_DAQP=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+pixi run --manifest-path <repo>\pixi.toml cmake --build <repo>/data/acados/build -j2
+pixi run --manifest-path <repo>\pixi.toml cmake --install <repo>/data/acados/build
+cmd /c mklink /J <repo>\third_party\acados <repo>\data\acados
 ```
 
 경로는 슬래시(`D:/...`)로 써야 합니다(백슬래시는 cmake 설치 스크립트에서 깨집니다). DAQP는 GCC 전용 플래그 때문에 MSVC에서 빌드되지 않습니다. `t_renderer.exe`(템플릿 렌더러)는 처음 쓸 때 `acados/bin`에 자동으로 받아집니다. Python에서 솔버를 만들 때는 `ocp_get_default_cmake_builder()`의 `generator`를 `"Ninja"`로 바꿔 넘깁니다(기본값은 VS 2017 생성기). acados가 없는 PC에서는 `pixi.toml`의 `acados_template` 줄을 주석 처리해야 `pixi install`이 됩니다.

@@ -37,7 +37,7 @@ __pycache__/
 /tracks/*
 !/tracks/README.md
 
-# acados: built outside the repo, third_party/acados is a junction to D:\AC-Autonomy-Lab-data\acados
+# acados: built outside the repo, third_party/acados is a junction to data/acados
 # (README "Python 환경"); solver code that acados_template generates
 /third_party/
 c_generated_code/
