@@ -1,0 +1,182 @@
+# 17. 인지 (P1): 합성 센서 감사, 데이터셋, LiDAR 콘 검출기, 보정된 노이즈 모델
+
+Formula Student의 Acceleration과 Skidpad를 대상으로, relay가 게임에서 만드는 합성 센서(카메라 RGB/깊이, 깊이에서 만든 LiDAR)를 실제 FS 차량 센서와 비교해 감사하고, 그 데이터로 LiDAR 콘 검출기를 만들어 GT와 비교했습니다. 측정한 오차로 `perception.py`의 검출 노이즈 모델(거리·방위별 표)과 relay 가상 콘 검출기 프리셋을 보정하는 도구를 만들었습니다.
+
+게임에서 얻은 값(데이터셋, 적합한 표, 분류기, 보정 프리셋)은 저장소에 넣지 않고 `data/recordings/perception/`에 둡니다. 이 문서에는 지표만 적습니다.
+
+## 1. 코드
+
+| 모듈 | 내용 |
+| --- | --- |
+| `apps/laplab/perception_sim.py` | 장착/카메라 모델(relay 규약), `lidar_from_depth`(relay `depth_lidar.cpp`의 numpy 이식), `emulate_lidar`(현실적 LiDAR: 임의 빔 표, 거리 노이즈, 거리별 손실, 빔 발산·혼합 픽셀, 밝기 기반 intensity, 회전 스윕의 모션 왜곡), 합성 장면 렌더러(평지 + FS 콘 메쉬 치수) |
+| `apps/laplab/perception_lidar.py` | LiDAR 콘 검출기: ROI → RANSAC 지면 평면 → 높이 필터 → 격자 연결 성분 군집 → 콘 형태 검사(반경, 꼭대기 높이, 센서 해상도로 계산한 기대 점 수) → 위치(보이는 반쪽 보정) → 큰/작은 콘 |
+| `apps/laplab/perception_color.py` | 콘을 카메라로 투영해 자른 영상의 색 특징(띠별 색도·밝기, 채도 높은 화소의 색상 히스토그램) + softmax 회귀 |
+| `apps/laplab/perception_data.py` | MCAP bag에서 동기화된 프레임 스트리밍(복사 없음), GT 자세 보간, 자동 라벨(콘별 거리·방위, 영상 박스, 깊이 영상과 비교한 보이는 비율, LiDAR 점 수) |
+| `apps/laplab/perception_eval.py` | 검출-GT 매칭, 거리 구간별 정밀도/재현율/위치 오차, 오차 표 적합(`laplab-perc-table/1`), 표에서 검출을 뽑는 `TableNoise`, relay 프리셋 파라미터 적합 |
+| `apps/laplab/perception_bench.py` | bag 위에서 센서 소스별 검출기 실행, 색 분류기 학습, 시각 오프셋 측정, 가상 검출기 평가, 표 적합, 지연 측정 CLI |
+| `apps/laplab/perception_loop.py` | 오프라인 폐루프: 검출 → `ConeMapper` → `CourseEstimator` → GT 코스 대비 오차, 소스별 비교 |
+| `apps/laplab/perception.py` | `PercNoise.table` / `table_scale`, `perc_noise("table:<file>[*k]")`: 적합한 표를 bench/DynEnv 인지 노이즈로 사용 |
+| `tests/python/test_perception_p1.py` | 합성 점군/영상 테스트 |
+
+## 2. 합성 센서 감사 (실제 FS 하드웨어 대비)
+
+비교 대상: 32/64/128빔 회전형 LiDAR(Ouster OS1/OS2, Hesai XT32, Velodyne VLP-16급), 글로벌 셔터 카메라. 영향은 콘 검출 기준입니다. 순서는 영향이 큰 것부터입니다.
+
+| # | 차이 | 측정/근거 | 콘 검출 영향 | relay 수정 제안 |
+| --- | --- | --- | --- | --- |
+| 1 | **카메라·깊이·LiDAR 타임스탬프가 한 게임 프레임 늦음** | relay가 GPU 텍스처를 읽는 시점의 상태 프레임 stamp를 붙이지만 텍스처는 그 전 프레임에 렌더됨. 후프 LiDAR 검출과 GT를 stamp + dt로 맞춰 보면 dt = −1/60 s에서 위치 오차 중앙값 1.2 cm, dt = 0에서 22 cm(13~27 m/s) | 큼: 속도 × 16.7 ms만큼 전후 오차(27 m/s에서 45 cm). 매핑이 속도에 따라 번짐 | Lua가 슬롯마다 렌더 시각(sim µs)을 기록(`AcCameraStreamSlot`에 `capture_sim_us`), relay가 그 값으로 stamp. 그 전까지 소비자는 −1/60 s 보정(`perception_bench.T_OFFSET`) |
+| 2 | **노즈 카메라/LiDAR가 차체 안쪽** | `C_NOSE_WIDE`/`L_NOSE`가 x = 1.62 m, z = 0.34 m인데 차 앞끝은 약 2.1 m. 녹화 프레임의 LiDAR 점 4056개 중 약 3250개가 4 m 안(자기 차 노즈·윙). 4 m 너머 콘은 대부분 가려짐 | 치명적: 노즈 LiDAR로는 콘을 거의 못 봄(§4) | 장착을 노즈 앞(x ≈ 2.15 m)이나 메인 후프(z ≈ 1.0 m)로 옮기고, GeometryShot에서 자기 차를 빼는 옵션. 실제 LiDAR처럼 self-mask(차체 상자) 필터도 둠 |
+| 3 | **차량 프리셋 자동 전환 시 카메라/LiDAR 장착이 바뀌지 않음** | `auto_match_car_preset`이 `preset_`과 IMU/GNSS/가상 검출기는 바꾸지만 `setup_sensor_publishers()`를 다시 부르지 않음. ucm_2016(프리셋 노즈 1.68 m, 전방 0.50/1.04 m)에서 `/tf_static`과 렌더는 시작 프리셋(1.62 m, 0.48/1.02 m) 그대로 | 중간: tf와 렌더는 서로 일치하므로 검출은 맞지만, 프리셋 파일을 고쳐도 반영 안 됨 | 프리셋 전환 때 카메라/LiDAR 퍼블리셔를 다시 만들고 rig를 push, tf_static 재발행 |
+| 4 | **LiDAR가 완벽한 점** | 거리 노이즈 0, 손실 0, intensity 없음, 다중 반사 없음, 빔 발산·혼합 픽셀 없음, 링 고도가 균일 | 큼: 검출기가 실제보다 낙관적. 지면 제거 임계값, 최소 점 수가 실제에서 다르게 동작 | 거리 노이즈 σ(r), 거리·입사각별 손실, 혼합 픽셀(깊이 경계에서 앞/뒤 사이 값), intensity(알베도/휘도), 모델별 고도 표를 relay 옵션으로. 프로토타입: `perception_sim.emulate_lidar` |
+| 5 | **모션 왜곡 없음** | 한 스캔이 한 순간의 깊이 영상. 실제 10 Hz 회전형은 한 바퀴 100 ms 동안 차가 움직임(27 m/s에서 2.7 m) | 큼(고속 accel): 디스큐 없이는 콘이 스윕 방향으로 밀림 | 열(column)마다 시간 오프셋을 두고 자세를 보간, 점마다 `t` 필드 발행. 프로토타입: `emulate_lidar(twist=...)` |
+| 6 | **시야가 카메라에 묶임** | LiDAR가 카메라 하나의 깊이에서 나와 110°(노즈)까지. 360° 없음 | 중간: skidpad에서 옆 원의 콘을 못 봄, 매핑 커버리지 감소 | 카메라 여러 대(큐브맵 4~6면)를 합쳐 360° 스윕 |
+| 7 | **깊이 샘플링 양자화와 반 픽셀 오프셋** | 가장 가까운 픽셀의 깊이를 읽고 광선은 정확한 각도로 둠, `cx = w/2`. 합성 평지에서 지면이 평균 1.6 cm(640×360), 4 cm(320×180) 올라오고 10~15 m에서 p95 6~10 cm | 중간: 지면 제거 임계값(4~6 cm)과 겹쳐 먼 곳 오검출/누락 | 픽셀 중심 광선(또는 쌍선형 보간)과 `cx = w/2 − 0.5`(ROS camera_info 규약). 실제 카메라 보정값처럼 camera_info도 맞춤 |
+| 8 | **LiDAR 해상도가 깊이 영상보다 고움** | 노즈: LiDAR 열 간격 0.34°, 깊이 픽셀 0.45°/px → 같은 픽셀을 두 번 샘플 | 작음: 점 수가 실제와 다르게 셈 | 깊이 해상도를 LiDAR 각해상도의 2배 이상으로 |
+| 9 | **조명** | 게임 세션 시각을 따름. 녹화 시각이 해질녘이라 영상이 매우 어두움. relay/Lua에 시간·날씨 API 없음 | 큼(카메라 색 분류) | CSP 날씨/시각 제어를 sim 명령으로 추가하거나 세션 시작 시각 고정. 실제 카메라는 자동 노출/HDR |
+| 10 | **카메라 모델이 이상적** | 왜곡·노이즈·블러·롤링 셔터·자동 노출 없음, 글로벌 셔터와 같음. 미리보기 JPEG는 10 Hz 목표에 8.4 Hz | 중간: 영상 검출기 일반화 | 렌즈 왜곡·노이즈·노출 모델을 셰이더나 후처리로. 실제 카메라는 보정해서 camera_info에 |
+| 11 | **가상 콘 검출기(`/ac/sensing/cones`)의 모델 범위** | 거리 바이어스 없음, 오차가 방위와 무관, 오검출이 시야에 균일 | 중간 | 표 기반 모델 옵션(§7의 표를 그대로 읽는 `cone_detector.table`) |
+
+실제 차에서 달라질 것: 차체 self-mask와 장착 캘리브레이션(외부 파라미터 오차), 노면 반사·먼지·비, 콘의 반사 스트라이프로 인한 intensity 패턴, LiDAR 프레임 내부 타임스탬프와 디스큐, 카메라 노출과 색 균형, 시간 동기화(PTP). 이 시뮬레이터에서는 1번(타임스탬프)과 5번(왜곡)을 먼저 고쳐야 숫자가 실제에 가까워집니다.
+
+## 3. 데이터셋
+
+녹화: `data/notes/p1/rec_session.py`(게임 락을 세션 내내 잡고, 실행마다 녹화기 시작 → frozen worktree의 `drive.py` → 녹화기 정지). 모든 bag은 MCAP + `zstd_fast`입니다.
+
+- 주 bag(`rosbag2_py` 녹화기, 표식 파일로 정지): `/ac/lidar/L_NOSE/points`, `/ac/camera/C_NOSE_WIDE/{image_raw, depth/image_raw, camera_info}`, `/ac/camera/C_FRONT/{preview/image/compressed, camera_info}`, `/ac/ground_truth/{cones, ego/odom}`, `/ac/sensing/cones`, `/ac/debug/cone_detection_truth`, `/ac/vehicle/state`, `/ac/imu/data_raw`, `/ac/wheels/odometry`, `/tf_static`, `/ac/sensors/config`, `/ac/drive/state`.
+- `<bag>_front`(솎음 녹화기 `rec_decim.py`): `/ac/camera/C_FRONT/{image_raw, depth/image_raw}`를 헤더 stamp 기준 10 Hz로 솎아 원시 바이트 그대로 기록(30 Hz 원본은 RGB 83 MB/s + 깊이 110 MB/s라 전부 저장할 수 없음). RGB와 깊이는 같은 stamp라 같은 프레임이 함께 남습니다.
+- 녹화기 정지: 이 기계에서는 `ros2 bag record` 자식 프로세스에 Ctrl+C가 전달되지 않아(첫 시도에서 MCAP 요약이 없는 bag 하나가 남음, 파일 순서로는 읽힘) 표식 파일·부모 PID·시간 제한으로 멈추는 녹화기를 씁니다.
+- 게임 FPS: 노즈 RGB+깊이+LiDAR + C_FRONT 미리보기, 여기에 C_FRONT 원본을 더해도 60.0 FPS(측정 `probe_fps.py`).
+
+| 실행 | 코스 (`acl_proving_ground-all`) | 주행 | 길이 | 크기 |
+| --- | --- | --- | --- | --- |
+| skid_fast, fskid_fast | KSAE skidpad | trim set C, 최고 14.4 m/s | 28~30 s | 0.12 + 0.61 GB |
+| skid_slow, fskid_slow | KSAE skidpad | a_lat 8, 최고 9.5 m/s | 35~39 s | 0.15 + 0.80 GB |
+| accel_fast, faccel_fast | accel | path, 최고 27 m/s | 12~20 s | 0.08 + 0.26 GB |
+| faccel_mid | accel | 최고 16 m/s | 13 s | 0.26 GB |
+| accel_slow | accel | 최고 10 m/s (+정지 약 3분) | 235 s | 0.81 GB |
+
+합계 3.3 GB(`data/recordings/perception/bags/`, `f*`가 C_FRONT 포함). 차량 ucm_2016, 게임 시각은 해질녘(시각·날씨를 바꾸는 API가 없어 조명 변화는 없음). FSK 트랙은 게임에서 트랙을 바꿔야 해서 이번에는 녹화하지 않았습니다.
+
+자동 라벨(`perception_data.label_frame`): GT 콘(`/ac/ground_truth/cones`)을 GT 자세(odom 보간, stamp − 1/60 s)로 base_link에 옮겨, 카메라 박스(콘을 감싸는 원기둥의 투영), 보이는 비율(콘의 카메라 쪽 반면 35개 표본점을 깊이 영상과 비교: 다른 콘이나 자기 차에 가린 콘이 표시됨), LiDAR 점 수를 붙입니다. 장착과 내부 파라미터는 bag의 `/tf_static`과 `camera_info`에서 읽습니다(실제 파이프라인과 같은 경로).
+
+## 4. LiDAR 콘 검출기와 지표
+
+검출기(`LidarConeDetector`): ROI(x 0.5~45 m, |y| < 25 m, 자기 차 상자 제외) → RANSAC 지면 평면(가설을 한 번에 풀고 1500점 표본으로 채점, 인라이어로 최소제곱 재적합) → 지면 위 4~80 cm → 0.25 m 격자 8-연결 성분 → 형태 검사(반경 ≤ 0.28 m, 꼭대기 0.10~0.70 m, 점 수 ≥ 센서 각해상도로 계산한 기대 점 수의 25 %) → 위치 = 점 평균 + 보이는 반쪽 보정(π/4·ρ, 센서 반대쪽) → 꼭대기 0.42 m 이상이면 큰 콘. 회전형 LiDAR는 점마다 `t`가 있으면 오도메트리 twist로 디스큐합니다(`detect(pts, twist=...)`).
+
+센서 소스(같은 bag, 같은 GT):
+
+- `nose`: 녹화된 relay `L_NOSE` 점군(16링, 차체 안쪽 장착, §2-2).
+- `hoop`: 후프 위치(base_link x 0.5 m, z 1.04 m)의 `C_FRONT` 깊이에서 relay 알고리즘(`lidar_from_depth`)으로 만든 32링 LiDAR. relay를 고쳤을 때의 상한.
+- `hoop_real`: 같은 깊이에서 OS1-64급 모델(`emulate_lidar`: 64빔, 0.18°, 거리 σ 1.5 cm, 거리별 손실 2→35 %, 빔 발산·혼합 픽셀, 10 Hz 스윕 왜곡 + 오도메트리 디스큐(속도 2 %, 요레이트 0.01 rad/s 오차)). 실제 차에 가장 가까운 소스이고 보정 표의 기준입니다.
+
+GT 매칭: 0.5 m 게이트, 시야 안 40 m까지, 카메라 stamp − 1/60 s(§2-1). 재현율은 모든 GT 기준, `recall_vis`는 깊이 영상으로 판정한 보이는 콘 기준.
+
+| 소스 | bag | 재현율 (보이는 콘) | 정밀도 | 위치 오차 p50 / p95 |
+| --- | --- | --- | --- | --- |
+| nose | skid ×2, accel ×1 | 0.31 (0.64) | 0.997 | 2.6 / 10.0 cm |
+| hoop | fskid ×2, faccel ×2 | 0.84 (0.84) | 0.998 | 1.2 / 4.2 cm |
+| hoop_real | fskid ×2, faccel ×2 | 0.68 (0.69) | 0.972 | 1.6 / 5.6 cm |
+| 가상 검출기 `/ac/sensing/cones` (ucm 프리셋) | 같은 4개 | 0.51 | 0.94 | 10.2 / 37.2 cm |
+
+거리별(hoop_real, 804 프레임, GT 16609개):
+
+| 거리 m | 0~4 | 4~8 | 8~12 | 12~16 | 16~20 | 20~25 | 25~30 | 30~40 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 재현율 | 0.82 | 0.98 | 0.99 | 0.92 | 0.72 | 0.45 | 0.30 | 0.20 |
+| 정밀도 | 1.00 | 1.00 | 0.98 | 0.96 | 0.97 | 0.95 | 0.92 | 0.94 |
+| 거리 바이어스 cm | +0.2 | 0.0 | −0.2 | −0.4 | −0.7 | −0.6 | −1.0 | −0.7 |
+| 거리 σ cm | 0.4 | 0.8 | 1.2 | 1.7 | 2.2 | 2.2 | 2.3 | 2.1 |
+| 방위 σ ° | 0.05 | 0.05 | 0.05 | 0.07 | 0.08 | 0.08 | 0.07 | 0.06 |
+| 위치 p95 cm | 1.3 | 1.9 | 3.4 | 4.6 | 5.9 | 7.0 | 7.9 | 8.2 |
+| 색 정확도 | 0.98 | 0.99 | 0.98 | 0.94 | 0.91 | 0.85 | 0.83 | 0.82 |
+
+- 0~4 m 재현율이 낮은 것은 수직 시야(−22.5°) 아래로 콘 꼭대기만 걸리기 때문입니다. 4~16 m가 FS 속도에서 쓰는 구간이고 여기서 재현율 0.92~0.99입니다. 16 m 너머에서는 64빔에서도 작은 콘(0.325 m)에 빔이 2~3개만 걸려 점 수 검사에서 떨어집니다.
+- 디스큐 효과(hoop_real, fskid_fast): 디스큐 없이 위치 p50 15.9 cm, p95 42.9 cm, 재현율 0.63 → 디스큐 후 1.6 / 5.2 cm, 0.70. 회전 스윕의 왜곡은 디스큐가 없으면 가장 큰 오차원입니다.
+- 오검출: 자기 차 상자가 x 2.2 m까지일 때 0~4 m 오검출이 프레임당 0.9개(전부 자기 차 프런트 윙 끝판) → 상자를 x 2.5 m, |y| 0.8 m로 넓혀 0. 실제 차에서도 차체 self-mask는 장착 캘리브레이션과 함께 정해야 합니다.
+- nose는 노즈 장착 때문에 4 m 너머 대부분이 가려집니다(재현율 0.31, 보이는 콘 기준 0.64). 보이는 콘만 보면 검출기 자체는 동작합니다.
+- 지연(검출기 + 색 분류, 스캔을 메모리에 올린 뒤 스캔마다 3회 중 최소, 다른 에이전트 작업과 CPU를 나눈 상태): hoop_real(평균 10572점) p50 25 ms, p95 41 ms, 이 중 검출기만 약 8 ms(ROI 2, 지면 3.4, 군집 0.3, 형태 검사 2.7 ms). nose(4051점) p50 11 ms, p95 17 ms. `run` 출력의 지연은 CPU 경합으로 부풀려져 있어 `latency` 명령 값을 씁니다.
+
+## 5. 색 분류
+
+카메라 `C_FRONT`(1280×720 RGB, 해질녘)에 LiDAR 검출을 투영해 박스를 자르고, 띠 6개의 색도·밝기와 채도 높은 화소의 색상 히스토그램 12칸을 특징으로 softmax 회귀(파랑/노랑/주황). 학습: fskid_fast + faccel_fast의 GT 매칭 검출 3213개(학습 정확도 0.9997). 보류 bag(학습에 안 쓴 fskid_slow, faccel_mid)의 hoop_real 검출 기준 정확도:
+
+| 거리 m | 0~4 | 4~8 | 8~12 | 12~16 | 16~20 | 20~25 | 25~30 | 30~40 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| fskid_slow | 0.98 | 1.00 | 0.99 | 0.98 | 0.96 | 0.88 | 0.86 | 0.84 |
+| faccel_mid | 1.00 | 1.00 | 0.98 | 0.95 | 0.88 | 0.85 | 0.82 | 0.76 |
+
+확률 0.6 미만은 `unknown`(먼 거리 4~9 %). 먼 거리 오류는 콘이 수 픽셀이고 어두워서입니다. 같은 트랙·같은 조명에서 학습·평가했으므로 실제 차 정확도로 읽으면 안 됩니다(§8).
+
+## 6. 오프라인 폐루프: 코스 적합 비교
+
+`perception_loop.py`: 각 소스의 검출을 GT 자세로 `ConeMapper`에 넣고 `CourseEstimator`로 KSAE 코스를 적합해 GT 코스와 비교합니다. 자세가 GT라서 인지만의 영향입니다. static = 출발점에 서 있는 처음 1 s, survey = 출발부터 주행 끝까지. 값은 bag(과 시드 3개)의 |오차| 평균입니다. model 소스는 같은 자세 궤적에서 `ConeDetector`로 GT 콘을 뽑습니다.
+
+Skidpad(fskid ×2, 원 중심 오차 / 안쪽 반경 / 바깥 반경, cm):
+
+| 소스 | static | survey |
+| --- | --- | --- |
+| hoop_real (검출기) | 1.3 / 1.0 / 4.2 | 1.8 / 1.7 / 2.4 |
+| hoop (검출기) | 1.9 / 1.7 / 1.7 | 0.7 / 0.4 / 0.4 |
+| nose (검출기, skid ×2) | 2.5 / 템플릿 / 템플릿 | 1.0 / 1.6 / 1.3 |
+| 가상 검출기 (ucm 프리셋) | 20.5 / 12.5 / 21.3 | 5.8 / 33.3 / 42.0 |
+| model:mid | 3.2 / 9.6 / 9.5 | 0.9 / 8.0 / 9.1 |
+| model:high | 1208(원을 잘못 고름) / 9.9 / 39.2 | 4.5 / 31.4 / 35.5 |
+| model:table (보정 표, §7) | 1.2 / 1.9 / 1.9 | 0.3 / 0.4 / 0.7 |
+| model:table×2 | 213(시드 1개가 원을 잘못 고름) / 5.7 / 11.7 | 0.2 / 0.7 / 1.2 |
+
+Accel(faccel ×2, 방향 ° / 결승선 횡오차 cm / 반폭 cm):
+
+| 소스 | static | survey |
+| --- | --- | --- |
+| hoop_real | 0.028 / 3.4 / 0.4 | 0.001 / 0.1 / 0.1 |
+| hoop | 0.042 / 5.7 / 0.4 | 0.007 / 1.9 / 0.0 |
+| 가상 검출기 | 0.056 / 7.6 / 0.3 | 0.013 / 0.6 / 0.3 |
+| model:mid | 0.093 / 9.9 / 3.8 | 0.014 / 1.2 / 1.4 |
+| model:high | 0.433 / 52.1 / 7.1 | 0.026 / 2.6 / 3.1 |
+| model:table | 0.022 / 2.6 / 0.1 | 0.002 / 0.1 / 0.2 |
+
+- 현재 가상 검출기와 `mid`/`high` 노이즈는 현실적인 64빔 LiDAR 파이프라인보다 위치 오차가 5~8배 크고(가상 p95 37 cm vs 5.6 cm), skidpad 반경 오차가 10~40 cm로 커집니다. 그 노이즈로 학습·튜닝한 정책은 실제보다 나쁜 인지를 가정합니다.
+- 보정 표 모델은 static에서 검출기와 비슷하지만(skidpad 1.2 vs 1.3 cm 중심 오차) survey에서는 검출기보다 낙관적입니다(0.3 vs 1.8 cm). 표는 프레임마다 독립 노이즈를 뽑는데 실제 검출 오차는 시간 상관(같은 콘을 같은 방향에서 볼 때 같은 바이어스)이 있어서 평균으로 줄지 않습니다. 강건성 시험에는 `table:<file>*2` 정도를 권합니다(재현율·오검출도 함께 커짐).
+- 콘이 적은 static skidpad에서 노이즈가 크면(`high`, `table×2` 시드 하나) 추정기가 엉뚱한 원을 고릅니다(중심 오차 12 m). 이것은 인지 노이즈가 아니라 `CourseEstimator`의 실패 모드이고, 출발 전 몇 초 더 보거나 출발 후 survey로 다시 맞추면 사라집니다.
+
+## 7. 보정된 노이즈 모델
+
+`perception_bench.py table`이 검출기 실행 결과(`run_*.npz`)에서 거리 8구간 × 방위 3구간(0~20°, 20~40°, 40~70°)의 표를 적합합니다(`laplab-perc-table/1`): 검출 확률(전체/보이는 콘), 거리 바이어스·σ, 방위 바이어스·σ, 색 오류율, 구간별 오검출 수. 표본이 적은 칸은 이웃 칸으로 채우고 σ에 하한(거리 1 cm, 방위 0.05°)을 둡니다.
+
+사용:
+
+```python
+from perception import perc_noise, ConeDetector
+cfg = perc_noise("table:data/recordings/perception/eval/table_hoop_real/perc_table.json")    # *2 로 키움
+det = ConeDetector(cfg, cones, labels, rng)    # bench/DynEnv에서 기존 'mid' 자리에
+```
+
+relay 가상 검출기용으로는 같은 표에서 `cone_detector` 프리셋 키(`range_noise_pct`, `bearing_noise_deg`, `range_50pct_m`, `falloff_width_m`, `color_accuracy_at_max_range`, `false_positives_per_scan`, …)를 적합해 `cone_detector_fit.json`으로 씁니다. hoop_real 기준 적합 결과의 성격: 거리 노이즈는 거리의 약 0.2 %(하한 1 cm), 방위 노이즈 약 0.07°, 검출 50 % 거리 약 23 m(폭 5 m), 오검출 스캔당 약 0.4개, 최대 거리 색 정확도 약 0.76. relay 모델은 거리 바이어스(−0.4 ~ −1 cm)와 방위별 차이를 표현하지 못합니다. 적합한 표·프리셋·분류기는 게임에서 얻은 값이라 저장소에 넣지 않습니다(`data/recordings/perception/eval/table_hoop_real/`에 보정 프리셋 `fsk_e_ucm2016_p1cal.json`이 있음).
+
+재현:
+
+```
+cd apps/laplab
+python perception_bench.py run --source hoop_real --clf <eval>/colour_front.json --bags <bags> --out <eval>
+python perception_bench.py table --runs <eval>/run_*_hoop_real.npz --out <eval>/table_hoop_real
+python perception_loop.py --bags <bags> --runs-dir <eval> --sources run:hoop_real virtual model:mid model:table:<table> --out <eval>/loop.json
+python perception_bench.py latency --source hoop_real --clf <eval>/colour_front.json --bags <bag>
+```
+
+## 8. 실제 차와 다를 것, 다음 단계(phase 2)
+
+실제 차에서 숫자가 달라질 곳:
+
+- LiDAR 모델(§4의 hoop_real)은 문헌 사양으로 만든 것이라 실제 센서의 손실·노이즈·intensity·다중 반사와 다릅니다. 실제 센서로 같은 표를 다시 적합해야 합니다(표 형식과 도구는 그대로 씀).
+- 색 분류기는 한 트랙, 한 조명(해질녘), 한 콘 텍스처로 학습했습니다. 실제 카메라에서는 다시 학습해야 하고, 반사 스트라이프의 intensity(실제 LiDAR에서만 나옴)를 색 단서로 함께 쓰는 것이 좋습니다.
+- 자세가 GT입니다. 실제 차의 위치 추정 오차와 외부 파라미터 오차(장착 yaw 0.5°면 20 m에서 17 cm)가 더해집니다.
+- 시간 동기화: 시뮬레이터의 1프레임 지연(§2-1)처럼 실제 차에서도 센서-자세 시각 오프셋을 측정해야 합니다(`perception_bench.py offset`와 같은 방식).
+
+다음 단계:
+
+1. relay 수정(§2의 1~7번): 렌더 시각 stamp, 장착을 후프/노즈 앞으로 + 자기 차 제외, 프리셋 전환 시 rig 재구성, LiDAR 노이즈·손실·intensity·스윕 시간 필드, 픽셀 중심 광선. 1·2·5번이 가장 큼.
+2. 360° 커버리지(큐브맵) 또는 측면 LiDAR: skidpad 옆 원의 콘.
+3. 카메라 YOLO 검출기(자동 라벨 박스로 학습, ONNX 내보내기) + LiDAR-카메라 늦은 융합. 이번에는 시간이 부족해 하지 않았습니다.
+4. 조명·트랙 다양화: 낮 시간 세션, FSK 트랙, 다른 콘 텍스처로 색 분류기와 표의 일반화 확인.
+5. 시간 상관 노이즈를 표 모델에 추가(콘별 고정 바이어스 + 프레임 노이즈)해서 survey 결과도 검출기와 맞추기.
+6. 실시간 노드: 검출기(약 8 ms) + 색(약 17 ms)을 ROS 2 노드로 감싸 `/ac/sensing/cones`와 같은 메시지로 발행.

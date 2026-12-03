@@ -55,10 +55,12 @@ class PercNoise:
     p_color: float = 0.0             # colour label confusion
     sensor_x_m: float = 1.6          # sensor ahead of base_link (rear axle)
     hz: float = 10.0
+    table: str = ""                  # fitted range/bearing error table (perception_eval.py); replaces the scalars
+    table_scale: float = 1.0         # its noise / miss / false-positive multiplier
 
     def scaled(self, k: float) -> "PercNoise":
         keys = ("sigma_r0_m", "sigma_r_per_m", "sigma_bearing_deg", "p_miss_near", "p_miss_far", "fp_rate",
-                "p_color")
+                "p_color", "table_scale")
         return replace(self, **{n: min(getattr(self, n) * k, 0.95) if n.startswith("p_")
                                 else getattr(self, n) * k for n in keys})
 
@@ -86,6 +88,12 @@ def perc_noise(spec) -> PercNoise | None:
         return None
     if isinstance(spec, PercNoise):
         return spec
+    if isinstance(spec, str) and spec.startswith("table:"):   # table:<file>[*k] (perception_eval.fit_table)
+        from perception_eval import load_table
+        path, _, k = spec[6:].partition("*")
+        t = load_table(path)
+        return PercNoise(range_m=float(t["range_m"]), fov_deg=float(t["fov_deg"]), sensor_x_m=float(t["sensor_x_m"]),
+                         hz=float(t.get("hz", 10.0)), table=path, table_scale=float(k) if k else 1.0)
     if isinstance(spec, dict):
         d = dict(spec)
         base = perc_noise(d.pop("base", "perfect"))
@@ -109,6 +117,10 @@ class ConeDetector:
         self.labels = list(labels) if labels else [""] * len(self.cones)
         self.label_set = sorted({x for x in self.labels if x})
         self.ghosts = np.zeros((0, 2))
+        self.table = None
+        if cfg.table:
+            from perception_eval import TableNoise, load_table
+            self.table = TableNoise(load_table(cfg.table), cfg.table_scale)
         if cfg.ghosts > 0 and len(self.cones):
             lo, hi = self.cones.min(axis=0) - 3.0, self.cones.max(axis=0) + 3.0
             self.ghosts = lo + (hi - lo) * rng.random((cfg.ghosts, 2))
@@ -124,6 +136,10 @@ class ConeDetector:
         r = np.hypot(fx, fy)
         b = np.arctan2(fy, fx)
         vis = (r <= c.range_m) & (np.abs(b) <= math.radians(0.5 * c.fov_deg)) & (r > 0.3)
+        if self.table is not None:
+            idx = np.nonzero(vis)[0]
+            rr, bb, out_l = self.table.draw(r[idx], b[idx], [labs[i] for i in idx], self.label_set, rng)
+            return np.stack([c.sensor_x_m + rr * np.cos(bb), rr * np.sin(bb)], axis=1).reshape(-1, 2), out_l
         if c.p_miss_near > 0 or c.p_miss_far > 0:
             pm = c.p_miss_near + (c.p_miss_far - c.p_miss_near) * np.clip(r / c.range_m, 0, 1) ** 2
             vis &= rng.random(len(r)) >= pm
