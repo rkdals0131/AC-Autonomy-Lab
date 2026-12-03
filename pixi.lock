@@ -529,7 +529,7 @@ environments:
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-visualization-msgs-5.3.8-np2py314hf807026_31.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-yaml-cpp-vendor-9.0.1-np2py314hf807026_31.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-zstd-vendor-0.26.11-np2py314h327c029_31.conda
-      - pypi: D:/AC-Autonomy-Lab-data/acados/interfaces/acados_template
+      - pypi: ./data/acados/interfaces/acados_template
       - pypi: https://files.pythonhosted.org/packages/b9/58/d5c8662e1ca5a5ce06ae202dc9c92959f2cd1f4491c2c1fd80297edd7cf3/onnxruntime_gpu-1.32.0-cp314-cp314-win_amd64.whl
       - pypi: https://files.pythonhosted.org/packages/e8/2d/d2a548598be01649e2d46231d151a6c56d10b964d94043a335ae56ea2d92/flatbuffers-25.12.19-py2.py3-none-any.whl
 packages:
@@ -9763,7 +9763,7 @@ packages:
   run_exports: {}
   size: 22279
   timestamp: 1795172727270
-- pypi: D:/AC-Autonomy-Lab-data/acados/interfaces/acados_template
+- pypi: ./data/acados/interfaces/acados_template
   name: acados-template
   requires_dist:
   - numpy
