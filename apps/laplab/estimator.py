@@ -609,10 +609,20 @@ class StateEstimator:
 
 
 class EstimatedDriver:
-    """Driver wrapper: the inner driver sees the estimator's output instead of the raw observation."""
+    """Driver wrapper: the inner driver sees the estimator's output instead of the raw observation.
 
-    def __init__(self, inner, estimator: StateEstimator):
+    By default act() commits the inner driver's own command to the estimator (it is the command that gets
+    executed). A shadow driver's command is NOT executed: with external_commit=True act() leaves the commit to
+    the caller, which calls commit_executed(cmd) with the command that was actually sent (drive.py does this),
+    so the estimator's command history matches what the car did. last_seen: the estimate of the last act()."""
+
+    def __init__(self, inner, estimator: StateEstimator, external_commit: bool = False):
         self.inner, self.est = inner, estimator
+        self.external_commit = external_commit
+        self.last_seen: Obs | None = None
+
+    def commit_executed(self, cmd: Command) -> None:
+        self.est.commit(cmd)
 
     @property
     def stop_mode(self):
@@ -630,11 +640,15 @@ class EstimatedDriver:
         return self.inner.predicted_time()
 
     def act(self, o: Obs) -> Command:
-        cmd = self.inner.act(self.est.update(o))
-        self.est.commit(cmd)
+        self.last_seen = self.est.update(o)
+        cmd = self.inner.act(self.last_seen)
+        if not self.external_commit:
+            self.est.commit(cmd)
         return cmd
 
     def __getattr__(self, name):      # trace, log, refits, ... of the wrapped driver
+        if name in ("inner", "est"):  # not set yet (copy / unpickling): no recursion through __getattr__
+            raise AttributeError(name)
         return getattr(self.inner, name)
 
 

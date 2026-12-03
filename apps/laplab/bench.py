@@ -10,10 +10,15 @@ A run = candidate x event x environment x condition x seed. Each run is one epis
 timer and the cone-hit penalties always use the GT course and the true state, the driver gets what the condition
 gives it (noise.NoisyEnv) and drives a path built from the GT or the ESTIMATED cone map (perception.py).
 
-Candidates (`Candidate`): a driver factory + parameters (+ course options of its own planner: `transitions`).
+Candidates (`Candidate`): a driver factory + parameters (+ course options of its own planner: `transitions`,
+  `friction_circle` (circuits: auto | on | off)).
   driver: 'path' (PathDriver), 'trim' (TrimDriver), 'launch' (accel.LaunchDriver), 'course' (the course's own
   choice), or 'module:attr' - any importable callable (apps/laplab is on sys.path)
-      factory(path, vehicle, params, course=course) -> driver     (course is passed only if accepted)
+      factory(path, vehicle, params, course=None) -> driver     (course is passed only if accepted)
+  driver_stack() builds the same driver (+ estimator) for bench.py, robust.py (--cand) and drive.py.
+  model=<path>: passed to a 'module:attr' factory that takes a `model` keyword (a policy's ONNX file, ...).
+  A driver that declares `obs_source` ('estimator:<spec>', policy contract docs/09) must get exactly that
+  observation: driver_stack refuses a candidate whose est= differs (est none <-> 'estimator:none').
   A driver needs reset() and act(obs) -> Command; optional stop_mode (bool attribute; without it the harness
   brakes after the scored part) and predicted_time(). An MPC, an imitation or RL policy, or an e2e net plugs in
   as such a factory; with `privileged: false` conditions it gets no per-wheel signals, so it must not need them.
@@ -140,6 +145,8 @@ class Candidate:
     events: list | None = None           # event kinds it runs (None: by driver)
     source: str = ""
     estimator: str | dict | None = None  # estimator.estimator_config spec (None: the driver sees the raw obs)
+    friction_circle: str = "auto"        # circuit speed profile (courses.CircuitCourse): auto | on | off
+    model: str = ""                      # passed as model= to factories that accept it (e.g. an ONNX policy)
 
     def runs(self, kind: str) -> bool:
         if self.events is not None:
@@ -168,14 +175,92 @@ class Candidate:
         est = d.get("estimator", d.get("est"))
         if est is not None:
             estimator_config(est)              # fail early on a bad spec
+        fc = d.get("friction_circle", d.get("fc", "auto"))
+        if isinstance(fc, bool):
+            fc = "on" if fc else "off"
+        if fc not in ("auto", "on", "off"):
+            raise ValueError(f"friction_circle must be auto, on or off: '{fc}'")
         return Candidate(name=d.get("name") or Path(src).parent.name or d.get("driver", "path"),
                          driver=d.get("driver", "path"), params={k: float(v) for k, v in params.items()},
                          transitions=d.get("transitions", "tangent"), events=ev, source=src,
-                         estimator=None if est in (None, "", "none") else est)
+                         estimator=None if est in (None, "", "none") else est, friction_circle=fc,
+                         model=str(d.get("model", "") or ""))
+
+    def spec(self) -> str:
+        """Compact one-line description (meta files, logs)."""
+        s = f"name={self.name},driver={self.driver}"
+        if self.source:
+            s += f",params={self.source}"
+        if self.estimator:
+            s += f",est={self.estimator}"
+        if self.transitions != "tangent":
+            s += f",transitions={self.transitions}"
+        if self.friction_circle != "auto":
+            s += f",fc={self.friction_circle}"
+        if self.model:
+            s += f",model={self.model}"
+        return s
 
 
-def make_factory(name: str):
-    """Driver factory by name: factory(path, vehicle, params, course) -> driver."""
+def as_candidate(c) -> Candidate:
+    """A Candidate from a Candidate, its asdict() form, a dict spec or a 'name=..,driver=..' string."""
+    if isinstance(c, Candidate):
+        return c
+    if isinstance(c, dict) and "params" in c and isinstance(c.get("params"), dict) and "source" in c:
+        return Candidate(**{k: v for k, v in c.items() if k in Candidate.__dataclass_fields__})
+    return Candidate.from_spec(c)
+
+
+def course_options(cand) -> dict:
+    """make_course keyword options that belong to the candidate (its own planner)."""
+    c = as_candidate(cand)
+    return {"driver": "trim" if c.driver == "trim" else "path", "transitions": c.transitions,
+            "friction_circle": c.friction_circle}
+
+
+def driver_stack(cand, path, vehicle, params: dict, course, est_model: dict | None, wrap=None,
+                 external_commit: bool = False, own_estimator: bool = True):
+    """The candidate's driver as every harness runs it: factory -> PolicyAdapter (if needed) -> wrap(drv)
+    (e.g. perception.OnlineRefit) -> EstimatedDriver (if the candidate has an estimator; est_model: the NOMINAL
+    model JSON dict or None for synthetic defaults). own_estimator=False: no EstimatedDriver (the caller feeds
+    the driver a shared estimate of the same spec; drive.py). Returns (driver, EstimatorConfig or None)."""
+    c = as_candidate(cand)
+    raw = make_factory(c.driver, model=c.model or None)(path, vehicle, params, course=course)
+    check_obs_source(raw, c.estimator)
+    drv = _adapt(raw)
+    if wrap is not None:
+        drv = wrap(drv)
+    ecfg = estimator_config(c.estimator)
+    if ecfg is not None and own_estimator:
+        drv = EstimatedDriver(drv, StateEstimator(vehicle, est_model, ecfg), external_commit=external_commit)
+    return drv, ecfg
+
+
+class ObsSourceMismatch(ValueError):
+    pass
+
+
+def check_obs_source(driver, estimator_spec) -> None:
+    """A driver with an `obs_source` attribute ('estimator:<spec>') must run behind that estimator: the
+    candidate's est= must parse to the same estimator configuration ('estimator:none' = no estimator)."""
+    src = getattr(driver, "obs_source", None)
+    if not src:
+        return
+    src = str(src)
+    if not src.startswith("estimator:"):
+        raise ObsSourceMismatch(f"driver obs_source '{src}' is not 'estimator:<spec>'")
+    want = src[len("estimator:"):]
+    if estimator_config(want) != estimator_config(estimator_spec):
+        raise ObsSourceMismatch(f"candidate est='{estimator_spec or 'none'}' but the driver expects "
+                                f"obs_source '{src}'")
+
+
+def make_factory(name: str, model: str | None = None):
+    """Driver factory by name: factory(path, vehicle, params, course=None) -> driver. A 'module:attr' callable
+    may take (path, vehicle, params) or (path, vehicle, params, course=...); model (the candidate's model=) is
+    passed as model= to a callable that takes it, and is an error for one that does not."""
+    if model and ":" not in name:
+        raise ValueError(f"driver '{name}' takes no model= (candidate model={model})")
     if name == "path":
         return lambda path, veh, params, course=None: PathDriver(path, veh, params)
     if name == "trim":
@@ -190,12 +275,17 @@ def make_factory(name: str):
         mod, attr = name.split(":", 1)
         obj = getattr(importlib.import_module(mod), attr)
         try:
-            takes_course = "course" in inspect.signature(obj).parameters
+            sig = inspect.signature(obj).parameters
         except (TypeError, ValueError):
-            takes_course = False
-        if takes_course:
-            return lambda path, veh, params, course=None: obj(path, veh, params, course=course)
-        return lambda path, veh, params, course=None: obj(path, veh, params)
+            sig = {}
+        kw = {}
+        if model:
+            if "model" not in sig:
+                raise ValueError(f"driver '{name}' takes no model= (candidate model={model})")
+            kw["model"] = model
+        if "course" in sig:
+            return lambda path, veh, params, course=None: obj(path, veh, params, course=course, **kw)
+        return lambda path, veh, params, course=None: obj(path, veh, params, **kw)
     raise ValueError(f"unknown driver '{name}' (path, trim, launch, course or module:attr)")
 
 
@@ -221,6 +311,10 @@ class PolicyAdapter:
 
     def predicted_time(self) -> float:
         return float("nan")
+
+    @property
+    def log(self):
+        return getattr(self.d, "log", None)
 
     def act(self, o):
         c = self.d.act(o)
@@ -298,9 +392,7 @@ def run_job(job: dict) -> dict:
         return {**row, "status": "n/a"}
     veh = env.vehicle
     params = {**default_params(), **cand["params"]}
-    course_driver = "trim" if cand["driver"] == "trim" else "path"
-    gt = make_course(ev["track"], veh, event=ev["kind"], driver=course_driver, scoring=ev["scoring"],
-                     transitions=cand.get("transitions", "tangent"))
+    gt = make_course(ev["track"], veh, event=ev["kind"], scoring=ev["scoring"], **course_options(cand))
     gt_path = gt.path(params)
     start = robust.shifted(gt.start_pose(gt_path), off)
     r_loc, r_det, r_env = _seeds(seed, cname, ev["name"])
@@ -331,14 +423,13 @@ def run_job(job: dict) -> dict:
         if protocol == "online":
             mapping = P.OnlineMapping(det, mapper)
             refit = (est, mapper, pose0, cond.get("refit_s", 1.0))
-    drv = _adapt(make_factory(cand["driver"])(path, veh, params, course=course))
+    wrap = None
     if refit is not None:
         est, mapper, pose0, refit_s = refit
-        drv = P.OnlineRefit(drv, est, mapper, params, pose0, refit_s)
-    ecfg = estimator_config(cand.get("estimator"))
-    if ecfg is not None:
-        # the estimator knows the nominal model (not the perturbation); kinematic env: synthetic DynEnv defaults
-        drv = EstimatedDriver(drv, StateEstimator(veh, _model(envd["model"]) if envd["kind"] == "dyn" else None, ecfg))
+        wrap = lambda d: P.OnlineRefit(d, est, mapper, params, pose0, refit_s)  # noqa: E731
+    # the estimator knows the nominal model (not the perturbation); kinematic env: synthetic DynEnv defaults
+    drv, ecfg = driver_stack(cand, path, veh, params, course, _model(envd["model"]) if envd["kind"] == "dyn" else None,
+                             wrap=wrap)
     noisy = ((not lcfg.is_zero) or (not cond.get("privileged", True)) or mapping is not None
              or not cond.get("vy", True))
     if noisy:

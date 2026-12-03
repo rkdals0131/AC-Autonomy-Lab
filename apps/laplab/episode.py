@@ -17,17 +17,41 @@ class EpisodeConfig:
 
 
 def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, float],
-                cfg: EpisodeConfig | None = None) -> dict:
+                cfg: EpisodeConfig | None = None, recorder=None) -> dict:
     """Runs one episode and returns a JSON-able result. Raises Interrupted (nothing to score).
 
     timer: update(obs) each frame, .done, .result() -> dict (with 'cost'), .lateral(obs) -> offset for logs.
     The timer always gets the true frame from env.step; when the env has observe(obs) (noise.NoisyEnv), the
-    driver gets that estimate instead."""
+    driver gets that estimate instead.
+
+    recorder (optional, e.g. frames.FrameRecorder): every frame where a command is computed,
+        recorder.on_frame(t, obs_true, obs_seen, cmd, shadows, driver_log)
+    with shadows = driver.shadow_cmds ({name: Command or None}; drive.ShadowedDriver) or {}, driver_log =
+    driver.log (dict or None). Optional hooks: on_episode_start(start_pose), on_phase('stop') when the scored part
+    ends (the stop frames are recorded too), on_episode_end(result), on_episode_abort(reason) on Interrupted."""
     cfg = cfg or EpisodeConfig()
+    if recorder is not None:
+        try:
+            return _run(env, driver, timer, start_pose, cfg, recorder)
+        except Interrupted as e:
+            if hasattr(recorder, "on_episode_abort"):
+                recorder.on_episode_abort(e.reason)
+            raise
+    return _run(env, driver, timer, start_pose, cfg, None)
+
+
+def _record(recorder, obs, seen, cmd, driver) -> None:
+    recorder.on_frame(obs.t, obs, seen, cmd, getattr(driver, "shadow_cmds", None) or {},
+                      getattr(driver, "log", None))
+
+
+def _run(env, driver, timer, start_pose, cfg: EpisodeConfig, recorder) -> dict:
     see = getattr(env, "observe", None) or (lambda o: o)
     wall0 = time.time()
     obs = env.reset(*start_pose)
     driver.reset()
+    if recorder is not None and hasattr(recorder, "on_episode_start"):
+        recorder.on_episode_start(start_pose)
     traj: list[list[float]] = []
     next_sample = -1.0
     t_start = obs.t
@@ -42,7 +66,10 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
                          round(obs.yaw_rate, 3), round(obs.vy, 3), *_wheel_cols(obs)])
         if timer.done:
             break
-        cmd = driver.act(see(obs))
+        seen = see(obs)
+        cmd = driver.act(seen)
+        if recorder is not None:
+            _record(recorder, obs, seen, cmd, driver)
         obs = env.step(cmd)
 
     out = timer.result()
@@ -58,10 +85,16 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
     # zone after the finish line); stop_d_max: largest lateral offset from the path while braking.
     try:
         driver.stop_mode = True
+        if recorder is not None and hasattr(recorder, "on_phase"):
+            recorder.on_phase("stop")
         t_stop, x0, y0 = obs.t, obs.x, obs.y
         d_max = abs(timer.lateral(obs))
         while obs.speed > 0.3 and obs.t - t_stop < cfg.stop_timeout_s:
-            obs = env.step(driver.act(see(obs)))
+            seen = see(obs)
+            cmd = driver.act(seen)
+            if recorder is not None:
+                _record(recorder, obs, seen, cmd, driver)
+            obs = env.step(cmd)
             d_max = max(d_max, abs(timer.lateral(obs)))
         out["stop_m"] = round(math.hypot(obs.x - x0, obs.y - y0), 2)
         out["stop_s"] = round(obs.t - t_stop, 2)
@@ -75,6 +108,8 @@ def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, 
         out["post_human"] = e.human
     env.release()
     out["wall_s"] = round(time.time() - wall0, 2)
+    if recorder is not None and hasattr(recorder, "on_episode_end"):
+        recorder.on_episode_end(out)
     return out
 
 

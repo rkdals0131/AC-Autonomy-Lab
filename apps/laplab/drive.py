@@ -1,0 +1,459 @@
+"""Drive any driver candidate for N episodes in DynEnv or the game, with shadow drivers and a per-frame log.
+
+  # DynEnv: trim drives, the path follower rides along in shadow (its commands are logged, not executed)
+  pixi run python apps/laplab/drive.py --env dyn:bridge/recordings/models/ucm_2016_dyn_v1.json \
+      --event circuit:acl_proving_ground-all --episodes 3 \
+      --cand "name=trim,driver=trim,params=<best.json>,fc=on" \
+      --shadow "name=path,driver=path,params=<best.json>" --record endu_trim_vs_path
+  # the game (relay running, Practice on the track); takes the game lock (gamelock.py)
+  pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --episodes 3 \
+      --cand "name=C,driver=trim,params=<C.json>,transitions=clothoid" \
+      --shadow "name=mpc,driver=mpc.driver:make,est=st,params=<mpc.json>" --est-model <model.json> --agent g1
+
+Candidates: bench.py specs (name=..,driver=path|trim|launch|course|module:attr,params=<json>,est=<estimator>,
+transitions=..,fc=auto|on|off). The primary's commands are executed; every shadow gets the same observation each
+frame (and the same stopping phase) but its command is only logged.
+
+Estimators: a shadow with the SAME estimator spec as the primary shares the primary's estimator (one state estimate,
+committed with the executed command). A shadow with another spec has its own estimator, which is also committed
+with the EXECUTED command (estimator.EstimatedDriver external_commit), not with the shadow's own, so its latency
+compensation predicts what the car will really do. A shadow that raises is logged as missing (NaN) for that frame
+and never stops the run.
+
+Environments: dyn:<model.json> (DynEnv; --cond: a bench.py condition without perception: model perturbation,
+localization noise, privileged on/off, ...), kinematic, ros (the game; conditions do not apply).
+The game path: the relay is waited for and, if it delivers nothing (the 02:47 subscriber stall: the relay stops
+sending to new subscribers), the ROS node is recreated and the wait retried (--retries). During an episode a sim
+clock that stops advancing while frames keep arriving (or no frame for --stale-s) aborts the episode
+(Interrupted 'stale...'), the env is recreated and the episode retried. A human takeover stops everything (exit 2).
+
+Recording (--record NAME, frames.py): bridge/recordings/frames/NAME/ (meta.json + ep*.npz, 60 Hz).
+Results: one line per episode on stdout and in meta.json (with the shadow agreement: steer/pedal RMSE).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from driver import Command, default_params  # noqa: E402
+from envs import Interrupted  # noqa: E402
+from episode import EpisodeConfig, result_line, run_episode  # noqa: E402
+
+EXIT_HUMAN = 2
+EXIT_NOT_READY = 3
+EST_LOG_FIELDS = ("x", "y", "yaw", "vx", "vy", "yaw_rate")
+
+
+# ----------------------------------------------------------------------------------------------- shadows
+class ShadowedDriver:
+    """The primary drives; shadows see the same observation and their commands land in shadow_cmds.
+
+    primary: a driver (often estimator.EstimatedDriver); shadows: {name: driver}. shared: names of shadows that
+    take the primary's estimate (primary.last_seen) instead of the raw observation. A shadow that is an
+    EstimatedDriver with external_commit gets commit_executed(cmd) with the primary's command every frame."""
+
+    def __init__(self, primary, shadows: dict | None = None, shared: set | None = None):
+        self.primary = primary
+        self.shadows = dict(shadows or {})
+        self.shared = set(shared or ())
+        self.shadow_cmds: dict[str, Command | None] = {}
+        self.shadow_errors: dict[str, int] = {k: 0 for k in self.shadows}
+        self.shadow_last_error: dict[str, str] = {}
+        self._stop = False
+
+    @property
+    def stop_mode(self):
+        return self._stop
+
+    @stop_mode.setter
+    def stop_mode(self, v):
+        self._stop = bool(v)
+        self.primary.stop_mode = self._stop
+        for name, d in self.shadows.items():
+            try:
+                d.stop_mode = self._stop
+            except Exception as e:  # noqa: BLE001
+                self._fail(name, e)
+
+    def reset(self) -> None:
+        self._stop = False
+        self.primary.reset()
+        for name, d in self.shadows.items():
+            try:
+                d.reset()
+            except Exception as e:  # noqa: BLE001
+                self._fail(name, e)
+        self.shadow_cmds = {}
+
+    def predicted_time(self) -> float:
+        return self.primary.predicted_time()
+
+    @property
+    def log(self) -> dict:
+        out = dict(getattr(self.primary, "log", None) or {})
+        seen = getattr(self.primary, "last_seen", None)
+        if seen is not None:
+            for k in EST_LOG_FIELDS:
+                out[f"est_{k}"] = getattr(seen, k)
+        for name, d in self.shadows.items():
+            for k, v in (getattr(d, "log", None) or {}).items():
+                out[f"sh_{name}_{k}"] = v
+        return out
+
+    def _fail(self, name: str, e: Exception) -> None:
+        self.shadow_errors[name] = self.shadow_errors.get(name, 0) + 1
+        self.shadow_last_error[name] = f"{type(e).__name__}: {e}"
+
+    def act(self, o):
+        cmd = self.primary.act(o)
+        seen_p = getattr(self.primary, "last_seen", None)
+        cmds = {}
+        for name, d in self.shadows.items():
+            try:
+                cmds[name] = d.act(seen_p if (name in self.shared and seen_p is not None) else o)
+            except Exception as e:  # noqa: BLE001
+                cmds[name] = None
+                self._fail(name, e)
+            if getattr(d, "external_commit", False):
+                d.commit_executed(cmd)
+        self.shadow_cmds = cmds
+        return cmd
+
+
+def build_drivers(primary, shadows: list, kind: str, track: str, scoring: str, vehicle, est_model: dict | None):
+    """(ShadowedDriver, gt course, gt path) for the primary candidate and the shadow candidates on one event."""
+    import bench
+    from courses import make_course
+    c0 = bench.as_candidate(primary)
+    p0 = {**default_params(), **c0.params}
+    course = make_course(track, vehicle, event=kind, scoring=scoring, **bench.course_options(c0))
+    path = course.path(p0)
+    prim, ecfg0 = bench.driver_stack(c0, path, vehicle, p0, course, est_model)
+    sh, shared = {}, set()
+    for s in shadows:
+        cs = bench.as_candidate(s)
+        if cs.name in sh or cs.name == c0.name:
+            raise ValueError(f"duplicate driver name '{cs.name}' (give shadows a name=...)")
+        ps = {**default_params(), **cs.params}
+        opts = bench.course_options(cs)
+        crs = course if opts == bench.course_options(c0) else make_course(track, vehicle, event=kind,
+                                                                          scoring=scoring, **opts)
+        pth = crs.path(ps)
+        ecfg = bench.estimator_config(cs.estimator)
+        if ecfg is not None and ecfg0 is not None and ecfg == ecfg0:
+            sh[cs.name], _ = bench.driver_stack(cs, pth, vehicle, ps, crs, est_model, own_estimator=False)
+            shared.add(cs.name)
+        else:
+            sh[cs.name], _ = bench.driver_stack(cs, pth, vehicle, ps, crs, est_model, external_commit=True)
+    return ShadowedDriver(prim, sh, shared), course, path
+
+
+# ----------------------------------------------------------------------------------------------- game guard
+class StaleGuard:
+    """Env wrapper: Interrupted('stale_sim_clock') when the frames keep coming but the sim clock does not advance
+    for more than max_frames while not paused (a stalled relay or a frozen game). The env's own timeout covers
+    'no frames at all' (AcRosEnv stale_s)."""
+
+    def __init__(self, env, max_frames: int = 30):
+        self.env, self.max_frames = env, max_frames
+        self.vehicle = env.vehicle
+        self.last_t: float | None = None
+        self.same = 0
+
+    def __getattr__(self, name):
+        if name == "env":
+            raise AttributeError(name)
+        return getattr(self.env, name)
+
+    def _seen(self, o):
+        if self.last_t is not None and o.t <= self.last_t:
+            self.same += 1
+            if self.same > self.max_frames:
+                raise Interrupted(f"stale_sim_clock: t stuck at {o.t:.3f} for {self.same} frames")
+        else:
+            self.same = 0
+            self.last_t = o.t
+        return o
+
+    def reset(self, x, y, yaw):
+        self.last_t, self.same = None, 0
+        return self._seen(self.env.reset(x, y, yaw))
+
+    def step(self, cmd):
+        return self._seen(self.env.step(cmd))
+
+    def release(self):
+        self.env.release()
+
+    def close(self):
+        getattr(self.env, "close", lambda: None)()
+
+
+def is_stale(reason: str) -> bool:
+    return reason.startswith("stale") or "relay_stall" in reason
+
+
+class RosSession:
+    """The game env, recreated when the relay stops delivering. make_env: () -> AcRosEnv-like."""
+
+    def __init__(self, make_env, retries: int = 3, ready_timeout: float = 20.0, stale_frames: int = 30,
+                 backoff_s: float = 3.0):
+        self.make_env, self.retries, self.ready_timeout = make_env, retries, ready_timeout
+        self.stale_frames, self.backoff_s = stale_frames, backoff_s
+        self.env = None
+        self.info: dict = {}
+        self.restarts = 0
+
+    def open(self):
+        last = ""
+        for k in range(self.retries + 1):
+            env = self.make_env()
+            try:
+                self.info = env.wait_ready(self.ready_timeout)
+                self.env = StaleGuard(env, self.stale_frames)
+                return self.env
+            except TimeoutError as e:
+                last = str(e)
+                print(f"relay not delivering ({e}); recreating the ROS node ({k + 1}/{self.retries + 1})",
+                      flush=True)
+                try:
+                    env.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(self.backoff_s)
+        raise TimeoutError(f"relay_stall: {last} (restart the relay)")
+
+    def reopen(self):
+        self.restarts += 1
+        self.close()
+        return self.open()
+
+    def close(self):
+        if self.env is not None:
+            try:
+                self.env.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.env = None
+
+
+def run_with_retries(session_or_env, run, retries: int = 3) -> dict:
+    """run(env) -> result; retries non-human interruptions (stale data: the env is recreated first)."""
+    last = ""
+    for attempt in range(retries + 1):
+        env = session_or_env.env if isinstance(session_or_env, RosSession) else session_or_env
+        try:
+            res = run(env)
+            res["attempts"] = attempt + 1
+            return res
+        except Interrupted as e:
+            if e.human:
+                raise
+            last = e.reason
+            print(f"    interrupted ({e.reason}), retrying", flush=True)
+            if isinstance(session_or_env, RosSession) and is_stale(e.reason):
+                session_or_env.reopen()
+                continue
+            try:
+                env.release()
+            except Exception:  # noqa: BLE001
+                pass
+            if hasattr(env, "spin_for"):
+                env.spin_for(2.0)
+    raise Interrupted(f"gave_up: {last}")
+
+
+# ----------------------------------------------------------------------------------------------- envs
+def make_offline_env(envd: dict, kind: str, cond: dict, seed: int):
+    """(env, start offset) for DynEnv / kinematic with a bench.py condition (no perception)."""
+    import bench
+    from noise import NoisyEnv, loc_noise
+    import numpy as np
+    if cond.get("perc"):
+        raise ValueError("drive.py: perception conditions are bench.py only")
+    env, off = bench.make_env(envd, kind, cond.get("model", "nominal"))
+    if env is None:
+        raise ValueError(f"condition model '{cond.get('model')}' does not apply to env {envd['name']}")
+    lcfg = loc_noise(cond.get("loc"))
+    if (not lcfg.is_zero) or (not cond.get("privileged", True)) or not cond.get("vy", True):
+        env = NoisyEnv(env, lcfg, privileged=cond.get("privileged", True), slip_est=cond.get("slip_est", False),
+                       seed=np.random.default_rng(seed), vy=cond.get("vy", True))
+    return env, off
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--env", default="dyn", help="dyn:<model.json>, kinematic or ros (the game)")
+    ap.add_argument("--event", default="", help="skidpad:<track>:<scoring>, accel:<track>, circuit:<track> "
+                    "(ros: default the game's track as a circuit/skidpad/accel by its id)")
+    ap.add_argument("--cand", required=True, help="the driving candidate (bench.py spec)")
+    ap.add_argument("--shadow", action="append", default=[], help="shadow candidate (bench.py spec; repeat)")
+    ap.add_argument("--episodes", type=int, default=1)
+    ap.add_argument("--cond", default="nominal", help="offline: bench.py condition (no perception)")
+    ap.add_argument("--seed", type=int, default=0, help="offline: seed of the first episode (+1 per episode)")
+    ap.add_argument("--est-model", default="", help="estimator model JSON (default: the dyn env's model; ros: "
+                    "synthetic defaults)")
+    ap.add_argument("--record", default="", help="frame log name (bridge/recordings/frames/<name>/)")
+    ap.add_argument("--overwrite", action="store_true", help="--record: replace an existing log of that name")
+    ap.add_argument("--contract", default="", help="policy contract version written into the frame log meta")
+    ap.add_argument("--retries", type=int, default=3, help="ros: relay waits / episode retries")
+    ap.add_argument("--stale-s", type=float, default=1.0, help="ros: no frame for this long -> stale")
+    ap.add_argument("--stale-frames", type=int, default=30, help="ros: sim clock stuck this many frames -> stale")
+    ap.add_argument("--agent", default="", help="ros: name in the game lock file")
+    ap.add_argument("--traj-hz", type=float, default=0.0, help="trajectory samples kept in the results (0 = none)")
+    args = ap.parse_args(argv)
+
+    import bench
+    cands = [bench.Candidate.from_spec(args.cand)] + [bench.Candidate.from_spec(s) for s in args.shadow]
+    ros = args.env == "ros"
+    lock = None
+    if ros:
+        from gamelock import GameLock, GameLockHeld
+        lock = GameLock(args.agent or f"drive.py {cands[0].name}")
+        try:
+            lock.acquire()
+        except GameLockHeld as e:
+            print(f"{e}; not starting", file=sys.stderr)
+            return EXIT_NOT_READY
+    else:
+        from lowprio import below_normal
+        below_normal()
+    try:
+        return _run(args, cands, ros)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _run(args, cands, ros: bool) -> int:
+    import bench
+    from dynenv import load_params
+    rec = None
+    session = None
+    if ros:
+        from ros_env import AcRosEnv
+        from tune import find_track_file
+        from track import TRACKS_DIR
+        session = RosSession(lambda: AcRosEnv(owner="drive", stale_s=args.stale_s), retries=args.retries,
+                             stale_frames=args.stale_frames)
+        try:
+            env = session.open()
+        except TimeoutError as e:
+            print(f"relay not ready: {e}", file=sys.stderr)
+            return EXIT_NOT_READY
+        game_track = find_track_file(session.info.get("track_id", ""), TRACKS_DIR) or ""
+        ev = bench.parse_event(args.event) if args.event else None
+        if ev is None:
+            if not game_track:
+                print(f"game track '{session.info.get('track_id')}' has no tracks/<id>.json", file=sys.stderr)
+                return EXIT_NOT_READY
+            tid = game_track.lower()
+            kind = "accel" if "accel" in tid else "skidpad" if "skidpad" in tid else "circuit"
+            ev = bench.parse_event(f"{kind}:{game_track}")
+        if game_track and ev["track"].lower() != game_track.lower():
+            print(f"--event track {ev['track']} but the game is on {session.info.get('track_id')}", file=sys.stderr)
+            session.close()
+            return EXIT_NOT_READY
+        envd = {"name": "ros", "kind": "ros", "model": None}
+        est_model = load_params(args.est_model) if args.est_model else None
+        cond = {"group": "game"}
+    else:
+        envd = bench.parse_env(args.env)
+        ev = bench.parse_event(args.event or "circuit:oval")
+        cond = bench.CONDITIONS.get(args.cond)
+        if cond is None:
+            print(f"unknown condition '{args.cond}'", file=sys.stderr)
+            return 2
+        est_model = (load_params(args.est_model) if args.est_model else
+                     (bench._model(envd["model"]) if envd["kind"] == "dyn" else None))
+
+    meta = {"candidate": asdict(cands[0]), "candidate_spec": cands[0].spec(),
+            "shadows": [asdict(c) for c in cands[1:]], "env": envd, "event": ev, "condition": args.cond if not ros
+            else "game", "condition_def": cond, "seed0": args.seed, "contract": args.contract or None,
+            "car_id": session.info.get("car_id") if session else None}
+    if args.record:
+        from frames import FrameRecorder
+        rec = FrameRecorder(args.record, meta=meta, overwrite=args.overwrite)
+        print(f"recording to {rec.dir}", flush=True)
+    rows = []
+    code = 0
+    try:
+        for k in range(args.episodes):
+            seed = args.seed + k
+            if ros:
+                env, off = session.env, (0.0, 0.0, 0.0)
+            else:
+                env, off = make_offline_env(envd, ev["kind"], cond, seed)
+            import robust
+            sd, course, path = build_drivers(cands[0], cands[1:], ev["kind"], ev["track"], ev["scoring"],
+                                             env.vehicle, est_model)
+            start = robust.shifted(course.start_pose(path), off)
+
+            def run(e, sd=sd, course=course, path=path, start=start):
+                sd.shadow_errors = {n: 0 for n in sd.shadows}
+                fs0 = getattr(e, "frames_skipped", 0)
+                res = run_episode(e, sd, course.make_timer(path), start, EpisodeConfig(traj_hz=args.traj_hz),
+                                  recorder=rec)
+                if hasattr(e, "frames_skipped"):
+                    res["frames_skipped"] = e.frames_skipped - fs0
+                return res
+
+            try:
+                res = run_with_retries(session if ros else env, run, retries=args.retries if ros else 0)
+            except Interrupted as e:
+                if e.human:
+                    print(f"human takeover ({e.reason}): stopping", flush=True)
+                    code = EXIT_HUMAN
+                    break
+                print(f"episode {k}: {e.reason}", flush=True)
+                rows.append({"episode": k, "status": "aborted", "reason": e.reason})
+                code = 1
+                continue
+            res.pop("traj", None)
+            res.pop("traj_fields", None)
+            row = {"episode": k, "seed": seed, **{x: res.get(x) for x in ("status", "reason", "cost", "lap_times",
+                                                                          "progress_m", "attempts",
+                                                                          "frames_skipped")},
+                   "cones": len(res.get("cones_hit", [])), "shadow_errors": dict(sd.shadow_errors),
+                   "shadow_last_error": dict(sd.shadow_last_error)}
+            if hasattr(env, "summary") and not ros:
+                row["loc"] = env.summary()
+            if rec is not None and rec.meta["episodes"]:
+                ent = rec.meta["episodes"][-1]
+                ent.update({"seed": seed, "condition": meta["condition"], "attempts": res.get("attempts"),
+                            "shadow_errors": dict(sd.shadow_errors)})
+                row["shadows"] = ent.get("shadows")
+                rec.set_meta()
+            rows.append(row)
+            agree = " ".join(f"{n}: steer rmse {a.get('steer_rmse')}" for n, a in (row.get("shadows") or {}).items())
+            print(f"  ep {k}: {result_line(res)}" + (f" | {agree}" if agree else "")
+                  + (f" | shadow errors {row['shadow_errors']}" if any(row["shadow_errors"].values()) else ""),
+                  flush=True)
+    except KeyboardInterrupt:
+        print("interrupted by Ctrl+C", flush=True)
+        code = 130
+    finally:
+        if rec is not None:
+            rec.set_meta(results=rows, finished=dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                         restarts=session.restarts if session else 0)
+            rec.close()
+        if session is not None:
+            session.close()
+    ok = [r for r in rows if r.get("status") == "ok"]
+    if rows:
+        costs = [r["cost"] for r in rows if r.get("cost") is not None]
+        print(f"{len(ok)}/{len(rows)} finished" + (f", mean cost {sum(costs) / len(costs):.3f}" if costs else ""),
+              flush=True)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

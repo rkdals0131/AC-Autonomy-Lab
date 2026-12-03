@@ -11,6 +11,10 @@ same car on another day) does not share. Each scenario changes one thing:
 - start: base_link 0.10 m to either side, yaw +-1 deg.
 Prints one line per scenario and a summary (DNFs, cones, worst and mean cost); --out writes the results as JSON.
 tune.py --env dyn --robust uses the TUNE_SET scenarios and their mean cost as the cost of a candidate.
+
+Any bench.py candidate instead of the course's own driver (a 'module:attr' factory, an estimator, ...):
+  pixi run python apps/laplab/robust.py --cand "name=mpc,driver=mpc.driver:make,est=st,params=<best.json>" --dyn-model <model.json> --track acl_proving_ground-all --event circuit
+The candidate's driver is built by bench.driver_stack, so the nominal run equals bench.py's nominal run.
 """
 from __future__ import annotations
 
@@ -83,14 +87,24 @@ def shifted(pose: tuple[float, float, float], off: tuple[float, float, float]) -
 
 
 def run_scenario(job: tuple) -> dict:
-    """One episode (top-level so worker processes can run it). job = (name, params, model, course_kw, traj_hz)."""
-    name, params, model, course_kw, traj_hz = job
+    """One episode (top-level so worker processes can run it).
+    job = (name, params, model, course_kw, traj_hz[, cand]); cand: a bench Candidate (or its dict / spec string):
+    its driver stack (factory, estimator with the NOMINAL model) and course options replace course.make_driver."""
+    name, params, model, course_kw, traj_hz = job[:5]
+    cand = job[5] if len(job) > 5 else None
     m, off = perturbed(model, name)
     env = DynEnv(m)
+    if cand is not None:
+        import bench
+        course_kw = {**course_kw, **bench.course_options(cand)}
     course = make_course(vehicle=env.vehicle, **course_kw)
     path = course.path(params)
-    res = run_episode(env, course.make_driver(path, env.vehicle, params), course.make_timer(path),
-                      shifted(course.start_pose(path), off), EpisodeConfig(traj_hz=traj_hz))
+    if cand is not None:
+        drv, _ = bench.driver_stack(cand, path, env.vehicle, params, course, model)
+    else:
+        drv = course.make_driver(path, env.vehicle, params)
+    res = run_episode(env, drv, course.make_timer(path), shifted(course.start_pose(path), off),
+                      EpisodeConfig(traj_hz=traj_hz))
     return {"scenario": name, **res}
 
 
@@ -103,11 +117,21 @@ def summarize(rows: list[dict]) -> dict:
             "mean_cost": round(sum(r["cost"] for r in rows) / len(rows), 4) if rows else None}
 
 
-def check(params: dict, model: dict, course_kw: dict, names: list[str] | None = None, workers: int = 1,
-          pool: ProcessPoolExecutor | None = None, traj_hz: float = 0.0, verbose: bool = True) -> dict:
+def check(params: dict | None, model: dict, course_kw: dict, names: list[str] | None = None, workers: int = 1,
+          pool: ProcessPoolExecutor | None = None, traj_hz: float = 0.0, verbose: bool = True, cand=None) -> dict:
     """Runs the scenarios (names, default CHECK_SET; the first should be 'nominal'). mean_cost counts DNFs at
-    their (large) DNF cost."""
-    jobs = [(n, params, model, course_kw, traj_hz if n == "nominal" else 0.0) for n in (names or CHECK_SET)]
+    their (large) DNF cost. cand: a bench Candidate (or dict / spec string) driving instead of the course's own
+    driver; params None: the candidate's parameters over the defaults."""
+    if cand is not None:
+        import bench
+        from dataclasses import asdict
+        cand = asdict(bench.as_candidate(cand))          # picklable for worker processes
+        if params is None:
+            params = {**default_params(), **cand["params"]}
+    if params is None:
+        raise ValueError("robust.check: params or cand needed")
+    tail = (cand,) if cand is not None else ()
+    jobs = [(n, params, model, course_kw, traj_hz if n == "nominal" else 0.0, *tail) for n in (names or CHECK_SET)]
     if pool is not None:
         rows = list(pool.map(run_scenario, jobs))
     elif workers > 1:
@@ -123,7 +147,9 @@ def check(params: dict, model: dict, course_kw: dict, names: list[str] | None = 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--params", required=True, nargs="+", help="JSON(s) with 'params' (e.g. best.json)")
+    ap.add_argument("--params", nargs="+", default=[], help="JSON(s) with 'params' (e.g. best.json)")
+    ap.add_argument("--cand", action="append", default=[], help="bench.py candidate spec instead of --params "
+                    "(name=..,driver=path|trim|module:attr,params=<json>,est=st,fc=on; repeat)")
     ap.add_argument("--set", default="", help="overrides for all, e.g. 'ramp0=1,dip0=1'")
     ap.add_argument("--dyn-model", required=True, help="model JSON written by dynfit.py")
     ap.add_argument("--track", default="FSK-2026-Skidpad")
@@ -131,6 +157,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--driver", choices=["path", "trim"], default="path")
     ap.add_argument("--scoring", choices=["fs", "ksae", "ksae_gates"], default="fs")
     ap.add_argument("--transitions", choices=["tangent", "clothoid"], default="tangent")
+    ap.add_argument("--friction-circle", choices=["auto", "on", "off"], default="auto",
+                    help="circuits: friction-circle speed profile (auto: on for trim)")
     ap.add_argument("--scenarios", choices=["check", "tune"], default="check",
                     help="'check': all 12; 'tune': the 8 that tune.py --robust uses")
     ap.add_argument("--workers", type=int, default=4)
@@ -139,7 +167,9 @@ def main(argv: list[str] | None = None) -> int:
 
     model = load_params(args.dyn_model)
     course_kw = {"track_id": args.track, "event": args.event, "driver": args.driver, "scoring": args.scoring,
-                 "transitions": args.transitions}
+                 "transitions": args.transitions, "friction_circle": args.friction_circle}
+    if not args.params and not args.cand:
+        ap.error("--params or --cand needed")
     over = {}
     for kv in filter(None, (x.strip() for x in args.set.split(","))):
         k, v = kv.split("=")
@@ -156,6 +186,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  => DNF {s['dnf']}/{s['scenarios']}, cones {s['cones']}, nominal {s['nominal_cost']}, "
                   f"worst {s['worst_cost']}, mean {s['mean_cost']}", flush=True)
             out[f] = r
+        for spec in args.cand:
+            import bench
+            cand = bench.Candidate.from_spec(spec)
+            cand.params = {**cand.params, **over}
+            print(f"{cand.spec()}{' ' + args.set if args.set else ''}", flush=True)
+            r = check(None, model, course_kw, names, pool=pool, cand=cand)
+            s = r["summary"]
+            print(f"  => DNF {s['dnf']}/{s['scenarios']}, cones {s['cones']}, nominal {s['nominal_cost']}, "
+                  f"worst {s['worst_cost']}, mean {s['mean_cost']}", flush=True)
+            out[cand.name] = r
     if args.out:
         Path(args.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
     return 0

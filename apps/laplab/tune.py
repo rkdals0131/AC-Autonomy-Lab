@@ -14,6 +14,10 @@ Noise-robust tuning in the fitted model (--env dyn --robust --robust-set mix): t
 so that every candidate sees the same noise; --estimator st puts estimator.py between the observation and the
 driver (in every mode).
 
+Circuits: --driver trim drives trim.TrimDriver (default: path); --friction-circle sets the speed profile (auto: on
+for trim). In the game (--env ros) the tuner takes the game lock (gamelock.py) and refuses to start while another
+live process holds it.
+
 Output: bridge/recordings/laptune/<session>/ with trials.jsonl (every evaluation), traj/<trial>.json,
 cma_state.json (resume), best.json and REPORT.md. Rerunning with the same --session resumes.
 A human takeover stops the tuner (exit code 2); run the same command again to continue.
@@ -168,6 +172,23 @@ def write_report(sess: Session, meta: dict, names: list[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """--env ros (the default) holds the game lock for the whole run."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env", default="ros")
+    pre.add_argument("--agent", default="")
+    known, _ = pre.parse_known_args(argv)
+    if known.env != "ros" or any(a in ("-h", "--help") for a in (argv if argv is not None else sys.argv[1:])):
+        return _main(argv)
+    from gamelock import GameLock, GameLockHeld
+    try:
+        with GameLock(known.agent or "tune.py"):
+            return _main(argv)
+    except GameLockHeld as e:
+        print(f"{e}; not starting", file=sys.stderr)
+        return EXIT_NOT_READY
+
+
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--env", choices=["ros", "kinematic", "dyn"], default="ros",
                     help="dyn: the fitted dynamics model (dynenv.py, needs --dyn-model); like kinematic, no game")
@@ -188,7 +209,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="auto: from the track id; launch: short sprint on a skidpad map's entry axis")
     ap.add_argument("--accel-length", type=float, default=0.0, help="accel/launch: timed length (m)")
     ap.add_argument("--driver", choices=["path", "trim"], default="path",
-                    help="skidpad: 'path' (pure pursuit + speed profile) or 'trim' (limit cornering, trim.py)")
+                    help="skidpad and circuits: 'path' (pure pursuit + speed profile) or 'trim' (limit cornering, "
+                         "trim.py)")
+    ap.add_argument("--friction-circle", choices=["auto", "on", "off"], default="auto",
+                    help="circuits: friction-circle speed profile (auto: on with --driver trim)")
+    ap.add_argument("--agent", default="", help="--env ros: name written into the game lock file")
     ap.add_argument("--scoring", choices=["fs", "ksae", "ksae_gates"], default="fs",
                     help="skidpad: 'fs' (mean of the 2nd laps) or the KSAE whole-run time (skidpad.py)")
     ap.add_argument("--transitions", choices=["tangent", "clothoid"], default="tangent",
@@ -259,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
     course = make_course(track_id, vehicle, laps=args.laps, objective=args.objective,
                          start_offset_m=args.start_offset, slalom=args.slalom, reverse=reverse, event=args.event,
                          accel_length_m=args.accel_length or None, driver=args.driver, scoring=args.scoring,
-                         transitions=args.transitions)
+                         transitions=args.transitions, friction_circle=args.friction_circle)
     if args.params == "auto":
         names = list(getattr(course, "param_names", PARAM_BY_NAME))
     elif args.params == "all":
@@ -277,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     course_kw = {"track_id": track_id, "laps": args.laps, "objective": args.objective,
                  "start_offset_m": args.start_offset, "slalom": args.slalom, "reverse": reverse, "event": args.event,
                  "accel_length_m": args.accel_length or None, "driver": args.driver, "scoring": args.scoring,
-                 "transitions": args.transitions}
+                 "transitions": args.transitions, "friction_circle": args.friction_circle}
     pool = None
     if args.robust:
         from lowprio import low_priority_pool
@@ -341,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
         """bench mode: the runs of one candidate, submitted to the pool (futures)."""
         bm, ev, envd, names_c = bench_set
         cand = bm.Candidate(name="tune", driver=args.driver, params=dict(params), transitions=args.transitions,
-                            estimator=args.estimator or None)
+                            estimator=args.estimator or None, friction_circle=args.friction_circle)
         return [pool.submit(bm.run_job, j) for j in bm.scenario_jobs(cand, ev, envd, names_c, args.robust_seeds)]
 
     def run_trial(kind: str, params: dict, gen: int | None = None, idx: int | None = None, futures=None,

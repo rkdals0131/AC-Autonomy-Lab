@@ -20,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
+from corridor import Corridor
 from driver import Command, Obs, PathDriver, VehicleInfo
 from route import Route, RouteBuilder
 from track import TRACKS_DIR, wrap_pi
@@ -127,6 +128,12 @@ class AccelCourse:
 
     def make_timer(self, path: Route) -> "AccelTimer":
         return AccelTimer(self)
+
+    def corridor(self, path: Route) -> Corridor:
+        """The lane (half_width_m either side of the start/finish axis) relative to the path, which runs on it."""
+        d = (np.asarray(path.xy, dtype=float) - self.start_line) @ self.normal
+        return Corridor(s=np.asarray(path.s, dtype=float).copy(), left=self.half_width_m - d,
+                        right=-self.half_width_m - d, closed=False, length=float(path.length))
 
     def meta(self) -> dict:
         return {"event": self.event, "timed_length_m": self.length_m, "lane_half_width_m": self.half_width_m,

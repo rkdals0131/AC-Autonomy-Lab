@@ -35,6 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
+from corridor import Corridor
 from driver import Obs, VehicleInfo
 from route import Route, RouteBuilder, clothoid_end
 from track import TRACKS_DIR, wrap_pi
@@ -373,6 +374,41 @@ class SkidpadCourse:
                 "finish_line_m": self.finish_line, "cone_penalty_s": self.cone_penalty, "c_right": g.c_right.round(3).tolist(), "c_left": g.c_left.round(3).tolist(),
                 "r_inner": round(g.r_inner, 3), "r_outer": round(g.r_outer, 3), "half_d": round(g.half_d, 3),
                 "r_path_range": [round(self.r_min, 3), round(self.r_max, 3)]}
+
+    def inside_lanes_vec(self, p: np.ndarray, slack: float = 0.0) -> np.ndarray:
+        """inside_lanes for an (N, 2) array of points."""
+        g = self.geo
+        p = np.asarray(p, dtype=float).reshape(-1, 2)
+        ok = np.zeros(len(p), dtype=bool)
+        for c in (g.c_right, g.c_left):
+            rho = np.hypot(p[:, 0] - c[0], p[:, 1] - c[1])
+            ok |= (rho >= g.r_inner - slack) & (rho <= g.r_outer + slack)
+        X, fwd, u = g.crossing, g.forward, g.u_gate
+        for a, b_ in ((self.start_pt, X), (X, g.finish + self.run_out_m * fwd)):
+            ab = b_ - a
+            t = np.clip((p - a) @ ab / float(ab @ ab), 0.0, 1.0)
+            q = a + t[:, None] * ab
+            ok |= np.hypot(p[:, 0] - q[:, 0], p[:, 1] - q[:, 1]) <= g.entry_half_width + slack
+        sigma, tau = (p - X) @ fwd, (p - X) @ u
+        ok |= (np.abs(tau) < g.entry_half_width + slack) & (sigma > -3.0) & (sigma < 3.0)
+        return ok
+
+    def corridor(self, path: Route, max_m: float = 6.0, step_m: float = 0.02) -> Corridor:
+        """Distance from each path point along its left / right normal to the first lane edge (the lane cones:
+        r_inner / r_outer of the circle it is on, the entry and exit lanes, the union near the crossing), the
+        same lanes that inside_lanes() scores."""
+        xy = np.asarray(path.xy, dtype=float)
+        nrm = np.stack([-path.seg_dir[:, 1], path.seg_dir[:, 0]], axis=1)
+        offs = np.arange(0.0, max_m + 1e-9, step_m)
+        out = []
+        for sign in (1.0, -1.0):
+            pts = xy[:, None, :] + sign * offs[None, :, None] * nrm[:, None, :]
+            ins = self.inside_lanes_vec(pts.reshape(-1, 2)).reshape(len(xy), len(offs))
+            first_out = np.where(ins.all(axis=1), len(offs), np.argmin(ins, axis=1))
+            edge = np.where(first_out > 0, (first_out - 0.5) * step_m, 0.0)
+            out.append(sign * np.minimum(edge, max_m))
+        return Corridor(s=np.asarray(path.s, dtype=float).copy(), left=out[0], right=out[1], closed=False,
+                        length=float(path.length))
 
     def inside_lanes(self, x: float, y: float, slack: float) -> bool:
         """True while base_link is within `slack` of a lane (annulus around either centre, entry or exit lane)."""
