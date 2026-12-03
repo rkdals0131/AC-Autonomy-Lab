@@ -1,13 +1,15 @@
 """The driving policy's inputs and outputs in one place: contract `ac-drive-policy`, docs/09_policy_contract.md.
 Change that document first, then this file, and bump CONTRACT_VERSION on ANY change of the observation, the
 action, the timing or the ONNX interface (a model with another version is rejected, never adapted).
-Loadable versions: SUPPORTED_VERSIONS (v1: the same observation, no steering slew limit; v2: the policy-side
-steering slew limit act_steer_rate from the vehicle profile, docs/09 section 11). A deployment that states the
-version or the slew limit it runs (expect_version / expect_steer_rate) refuses a model that differs.
+Loadable versions: SUPPORTED_VERSIONS (v1: 74 inputs, no steering slew limit; v2: v1 + the policy-side steering
+slew limit act_steer_rate from the vehicle profile, docs/09 section 11; v3: v2 + the measured (applied) steering and
+its rate as inputs 74-75, docs/09 section 12). A v1/v2 model gets the first 74 inputs (obs_size(version)). A
+deployment that states the version or the slew limit it runs (expect_version / expect_steer_rate) refuses a model
+that differs.
 
     hist = ObsHistory(event="skidpad")
     seen = est.update(obs)                          # ALWAYS the estimator output (train = deploy)
-    x = build_obs(seen, path, corridor, hist)       # float32[OBS_SIZE], once per frame
+    x = build_obs(seen, path, corridor, hist)       # float32[OBS_SIZE] (v3), once per frame; version=2: [74]
     cmd = action_to_command(policy(x), seen.gear, vehicle)
     hist.push(command_to_action(executed_cmd))      # the EXECUTED command (shadow mode: the other driver's)
     est.commit(executed_cmd)
@@ -18,7 +20,10 @@ Observation (raw physical units; the model normalizes inside its graph with the 
   11-.. path preview at PREVIEW_M (m ahead of the car's projection on the path), per point:
         e_y (m, path point in the car frame, + = left of the car), e_psi (rad, path heading - car yaw),
         kappa (1/m, + = left), w_left, w_right (m, path to the left / right corridor edge, positive inside)
-  last  event one-hot (EVENTS)
+  71-73 event one-hot (EVENTS)
+  74    v3: steer_meas, the applied steering in command units (Obs.steer_meas: the steering encoder; missing: the
+        last executed steer, counted in hist.meas_missing)
+  75    v3: steer_meas_rate (1/s), its frame difference (no low-pass)
 The car's reference point is the Obs pose (base_link: rear-axle ground point).
 """
 from __future__ import annotations
@@ -31,8 +36,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 CONTRACT = "ac-drive-policy"
-CONTRACT_VERSION = 2
-SUPPORTED_VERSIONS = (1, 2)           # metadata / datasets of these versions load; exports write CONTRACT_VERSION
+CONTRACT_VERSION = 3
+SUPPORTED_VERSIONS = (1, 2, 3)           # metadata / datasets of these versions load; exports write CONTRACT_VERSION
 DT = 1.0 / 60.0                       # one decision per sim frame
 
 # ---------------------------------------------------------------------------------------------- observation
@@ -48,15 +53,19 @@ OBS_EGO_AT = 0
 OBS_HIST_AT = OBS_EGO_AT + len(EGO_NAMES)
 OBS_PREVIEW_AT = OBS_HIST_AT + len(HIST_NAMES)
 OBS_EVENT_AT = OBS_PREVIEW_AT + len(PREVIEW_M) * len(PREVIEW_FEATURES)
-OBS_SIZE = OBS_EVENT_AT + len(EVENTS)
-OBS_NAMES = (EGO_NAMES + HIST_NAMES
-             + tuple(f"{f}@{d:g}" for d in PREVIEW_M for f in PREVIEW_FEATURES)
-             + tuple(f"event_{e}" for e in EVENTS))
-assert len(OBS_NAMES) == OBS_SIZE == 74
+OBS_MEAS_AT = OBS_EVENT_AT + len(EVENTS)          # v3 inputs start here (= the v1/v2 size)
+MEAS_NAMES = ("steer_meas", "steer_meas_rate")
+OBS_SIZE = OBS_MEAS_AT + len(MEAS_NAMES)
+OBS_NAMES_V2 = (EGO_NAMES + HIST_NAMES
+                + tuple(f"{f}@{d:g}" for d in PREVIEW_M for f in PREVIEW_FEATURES)
+                + tuple(f"event_{e}" for e in EVENTS))
+OBS_NAMES = OBS_NAMES_V2 + MEAS_NAMES
+assert len(OBS_NAMES_V2) == OBS_MEAS_AT == 74 and len(OBS_NAMES) == OBS_SIZE == 76
 
 # clipping of the raw values (non-finite inputs become 0 first)
 CLIP = {"vx": (-10.0, 60.0), "vy": (-20.0, 20.0), "r": (-5.0, 5.0), "ax": (-40.0, 40.0), "ay": (-40.0, 40.0),
         "e_y": (-25.0, 25.0), "kappa": (-0.5, 0.5), "w": (-10.0, 10.0)}
+CLIP_V3 = {"steer_meas": (-1.0, 1.0), "steer_meas_rate": (-20.0, 20.0)}      # in the v3 layout hash only
 ACC_TAU_S = 0.05                      # low-pass of the velocity derivatives behind ax / ay
 FRAME_GAP_MAX = 12                    # a longer gap between frames (s > 0.2) restarts the derivative filter
 
@@ -75,12 +84,23 @@ ONNX_OPSET = 17
 OBS_SOURCE_PREFIX = "estimator:"
 
 
-def obs_layout_hash() -> str:
-    """Fingerprint of the layout (names, preview spacing, events, dt): catches a layout change made without a
-    version bump."""
-    s = "|".join([",".join(OBS_NAMES), ",".join(ACT_NAMES), f"{DT:.9f}", f"{ACC_TAU_S:g}",
-                  json.dumps(CLIP, sort_keys=True)])
-    return hashlib.sha1(s.encode()).hexdigest()[:12]
+def obs_size(version: int = CONTRACT_VERSION) -> int:
+    """Number of observation inputs of a contract version (v1/v2: 74, v3: 76)."""
+    return OBS_SIZE if int(version) >= 3 else OBS_MEAS_AT
+
+
+def obs_names(version: int = CONTRACT_VERSION) -> tuple:
+    return OBS_NAMES if int(version) >= 3 else OBS_NAMES_V2
+
+
+def obs_layout_hash(version: int = CONTRACT_VERSION) -> str:
+    """Fingerprint of a version's layout (names, preview spacing, events, dt): catches a layout change made without
+    a version bump. v1/v2 keep their old value."""
+    parts = [",".join(obs_names(version)), ",".join(ACT_NAMES), f"{DT:.9f}", f"{ACC_TAU_S:g}",
+             json.dumps(CLIP, sort_keys=True)]
+    if int(version) >= 3:
+        parts.append(json.dumps(CLIP_V3, sort_keys=True))
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:12]
 
 
 # ---------------------------------------------------------------------------------------------- history
@@ -95,10 +115,14 @@ class ObsHistory:
     dv: tuple[float, float] = (0.0, 0.0)
     actions: list = field(default_factory=lambda: [(0.0, 0.0)] * N_HIST)
     s: float = 0.0                    # last projection (arc length on the path), for logs
+    prev_meas: float | None = None    # v3: last steer_meas and its rate
+    meas_rate: float = 0.0
+    meas_missing: int = 0             # frames without Obs.steer_meas (the last executed steer was used)
 
     def reset(self) -> None:
         self.hint, self.prev_t, self.prev_v, self.dv, self.s = None, None, None, (0.0, 0.0), 0.0
         self.actions = [(0.0, 0.0)] * N_HIST
+        self.prev_meas, self.meas_rate, self.meas_missing = None, 0.0, 0
 
     def push(self, act) -> None:
         """Record the action that was EXECUTED this frame ([steer, long] or a Command)."""
@@ -177,10 +201,11 @@ def corridor_widths(corridor, path, s: np.ndarray) -> tuple[np.ndarray, np.ndarr
 _PREVIEW = np.array(PREVIEW_M)
 
 
-def build_obs(seen, path, corridor, hist: ObsHistory) -> np.ndarray:
-    """The observation of this frame (float32[OBS_SIZE]). seen: the estimator's Obs (only t, x, y, yaw, vx, vy,
-    yaw_rate are read: no wheel signals, gear, rpm or stamp, so DynEnv and the game give the same vector).
-    Updates hist (projection hint, derivative filter): call exactly once per frame."""
+def build_obs(seen, path, corridor, hist: ObsHistory, version: int = CONTRACT_VERSION) -> np.ndarray:
+    """The observation of this frame (float32[obs_size(version)]). seen: the estimator's Obs (only t, x, y, yaw, vx,
+    vy, yaw_rate and steer_meas are read: no wheel signals, gear, rpm or stamp, so DynEnv and the game give the same
+    vector). Updates hist (projection hint, derivative filter, steering measurement): call exactly once per frame.
+    A v1/v2 vector is the first 74 values of the v3 one."""
     x, y, yaw = _fin(float(seen.x)), _fin(float(seen.y)), _fin(float(seen.yaw))
     vx, vy, r = _fin(float(seen.vx)), _fin(float(seen.vy)), _fin(float(seen.yaw_rate))
     t = _fin(float(seen.t))
@@ -197,6 +222,19 @@ def build_obs(seen, path, corridor, hist: ObsHistory) -> np.ndarray:
         hist.dv = (hist.dv[0] + a * (dvx - hist.dv[0]), hist.dv[1] + a * (dvy - hist.dv[1]))
     elif frames != 0 or hist.prev_v is None:
         hist.dv = (0.0, 0.0)
+    # v3: measured steering (the last executed steer when not measured) and its frame difference
+    sm = getattr(seen, "steer_meas", None)
+    sm = None if sm is None else float(sm)
+    if sm is None or not math.isfinite(sm):
+        sm = float(hist.actions[0][0])
+        hist.meas_missing += 1
+    sm = _clip(sm, *CLIP_V3["steer_meas"])
+    if hist.prev_meas is not None and 1 <= frames <= FRAME_GAP_MAX:
+        hist.meas_rate = (sm - hist.prev_meas) / (frames * DT)
+    elif frames != 0 or hist.prev_meas is None:
+        hist.meas_rate = 0.0
+    if frames != 0 or hist.prev_meas is None:
+        hist.prev_meas = sm
     if frames != 0 or hist.prev_v is None:      # a repeated frame (same t) keeps the filter state
         hist.prev_t, hist.prev_v = t, (vx, vy)
     ax = hist.dv[0] - r * vy
@@ -218,8 +256,9 @@ def build_obs(seen, path, corridor, hist: ObsHistory) -> np.ndarray:
     pv = np.stack([e_y, e_psi, np.clip(pk, *CLIP["kappa"]), wl, wr], axis=1)
     out[OBS_PREVIEW_AT:OBS_EVENT_AT] = pv.reshape(-1)
     out[OBS_EVENT_AT + event_index(hist.event)] = 1.0
+    out[OBS_MEAS_AT:] = [sm, _clip(hist.meas_rate, *CLIP_V3["steer_meas_rate"])]
     out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
-    return out.astype(np.float32)
+    return out[:obs_size(version)].astype(np.float32)
 
 
 # ---------------------------------------------------------------------------------------------- action <-> Command
@@ -289,16 +328,17 @@ def onnx_metadata(source: str, mean, std, extra: dict | None = None, act_steer_r
     v1 model (no slew limit; kept for tests and comparisons)."""
     if version not in SUPPORTED_VERSIONS:
         raise ValueError(f"contract version {version} not in {SUPPORTED_VERSIONS}")
+    n_obs = obs_size(version)
     mean = np.asarray(mean, dtype=np.float64).reshape(-1)
     std = np.asarray(std, dtype=np.float64).reshape(-1)
-    if mean.shape != (OBS_SIZE,) or std.shape != (OBS_SIZE,):
-        raise ValueError(f"mean/std must have {OBS_SIZE} values")
+    if mean.shape != (n_obs,) or std.shape != (n_obs,):
+        raise ValueError(f"mean/std must have {n_obs} values (v{version})")
     if not source.startswith(OBS_SOURCE_PREFIX):
         raise ValueError(f"obs_source must start with '{OBS_SOURCE_PREFIX}' (the observation is the estimator's)")
-    m = {"contract": CONTRACT, "contract_version": str(version), "obs_size": str(OBS_SIZE),
+    m = {"contract": CONTRACT, "contract_version": str(version), "obs_size": str(n_obs),
          "act_size": str(ACT_SIZE), "act_names": ",".join(ACT_NAMES), "dt": f"{DT:.9f}",
          "preview_m": ",".join(f"{d:g}" for d in PREVIEW_M), "events": ",".join(EVENTS),
-         "obs_layout": obs_layout_hash(), "obs_source": source, "obs_norm": "in_graph",
+         "obs_layout": obs_layout_hash(version), "obs_source": source, "obs_norm": "in_graph",
          "obs_mean": json.dumps([float(f"{v:.7g}") for v in mean]),
          "obs_std": json.dumps([float(f"{v:.7g}") for v in std])}
     if version >= 2:
@@ -366,7 +406,9 @@ def metadata_problems(meta: dict, expect_version: int | None = None,
         want = 0.0 if not math.isfinite(want) or want <= 0.0 else want
         if abs(rate - want) > 1e-3 * max(1.0, want):
             p.append(f"steering slew limit {rate:g} /s (v{ver}) != the car's {want:g} /s")
-    for k, want in (("obs_size", OBS_SIZE), ("act_size", ACT_SIZE)):
+    vl = ver if ver in SUPPORTED_VERSIONS else CONTRACT_VERSION       # the layout this model claims
+    n_obs = obs_size(vl)
+    for k, want in (("obs_size", n_obs), ("act_size", ACT_SIZE)):
         if k in meta and meta[k] != str(want):
             p.append(f"{k} {meta[k]} != {want}")
     if "dt" in meta:
@@ -384,8 +426,8 @@ def metadata_problems(meta: dict, expect_version: int | None = None,
             p.append(f"preview_m '{meta['preview_m']}' != {','.join(f'{d:g}' for d in PREVIEW_M)}")
     if "events" in meta and meta["events"] != ",".join(EVENTS):
         p.append(f"events '{meta['events']}' != '{','.join(EVENTS)}'")
-    if "obs_layout" in meta and meta["obs_layout"] != obs_layout_hash():
-        p.append(f"obs_layout {meta['obs_layout']} != {obs_layout_hash()}")
+    if "obs_layout" in meta and meta["obs_layout"] != obs_layout_hash(vl):
+        p.append(f"obs_layout {meta['obs_layout']} != {obs_layout_hash(vl)} (v{vl})")
     if "obs_source" in meta and not meta["obs_source"].startswith(OBS_SOURCE_PREFIX):
         p.append(f"obs_source '{meta['obs_source']}' is not '{OBS_SOURCE_PREFIX}<spec>'")
     if "obs_norm" in meta and meta["obs_norm"] != "in_graph":
@@ -394,8 +436,8 @@ def metadata_problems(meta: dict, expect_version: int | None = None,
         if k in meta:
             try:
                 v = json.loads(meta[k])
-                if len(v) != OBS_SIZE:
-                    p.append(f"{k} has {len(v)} values, not {OBS_SIZE}")
+                if len(v) != n_obs:
+                    p.append(f"{k} has {len(v)} values, not {n_obs}")
             except (ValueError, TypeError):
                 p.append(f"{k} is not a JSON list")
     return p

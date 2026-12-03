@@ -1,4 +1,4 @@
-# 주행 정책 계약 `ac-drive-policy` v2 (`apps/laplab/policy/`)
+# 주행 정책 계약 `ac-drive-policy` v3 (`apps/laplab/policy/`)
 
 2026-12-03에 정한 규격입니다. 학습 쪽(데이터 수집, BC·DAgger, 내보내기)과 쓰는 쪽(벤치, 섀도, 게임 주행)이 따로 일할 수 있도록 먼저 고정합니다. 자매 프로젝트 ETS2의 계약 C2(`docs/38_policy_contract.md`, `apps/learn/contract.py`)에서 문서를 먼저 쓰는 방식, 한 곳에서 정의하는 `contract.py`, 버전 올림과 불일치 거절, 섀도 기록과 일치 수를 가져왔습니다. 따로 쓰는 `.venv`, 이산·마스크 행동, ONNX를 저장소에 넣는 것은 가져오지 않았습니다.
 
@@ -6,6 +6,7 @@
 - 관측, 행동, 시간 간격, ONNX 이름·모양, 정규화 방식 중 **무엇이든** 바뀌면 버전을 올립니다. 숫자 하나(예: 미리보기 거리 하나)도 마찬가지입니다.
 - 버전이 다른 모델과 데이터셋은 **거절합니다.** 변환하거나 맞춰 쓰지 않습니다.
 - **v2 (2026-12-03, 11절).** 관측은 v1과 같고, 행동에 정책 쪽 조향 변화율 제한(`act_steer_rate`)이 붙었습니다. 읽을 수 있는 버전은 `SUPPORTED_VERSIONS` = (1, 2)입니다. v1 모델은 제한 없이 그대로 돌고, v1 데이터셋은 v2 학습에 그대로 씁니다. 배포 쪽이 버전이나 차의 제한값을 밝히면(4절, 7절) 다른 모델은 `obs_source`처럼 거절합니다.
+- **v3 (2026-12-04, 12절).** v2에 **측정한(실제로 적용된) 조향각과 그 변화율** 두 칸을 관측 끝(74, 75)에 더했습니다(`float32` 76칸). 실차에서는 조향 엔코더입니다([16_sim2real.md](16_sim2real.md) 센서 목록). 읽을 수 있는 버전은 (1, 2, 3)입니다. v1/v2 모델은 74칸으로 그대로 돌고, 데이터셋은 같은 버전의 모델만 만듭니다(v2 데이터셋 → v2 모델). 섞지 않습니다.
 
 ## 1. 정책이 하는 일
 
@@ -36,10 +37,10 @@ hist.push(executed)                            # 실제로 보낸 명령 (섀도
 est.commit(executed)
 ```
 
-- `build_obs`는 `Obs`에서 `t, x, y, yaw, vx, vy, yaw_rate`만 읽습니다. 바퀴 신호, 기어, rpm, stamp는 읽지 않습니다. 그래서 DynEnv의 `Obs`와 게임(relay)의 `Obs`가 같은 상태라면 같은 벡터가 나옵니다(시계 원점이 달라도 같음, `tests/python/test_policy.py`).
+- `build_obs`는 `Obs`에서 `t, x, y, yaw, vx, vy, yaw_rate`와 (v3) `steer_meas`만 읽습니다. 바퀴 신호, 기어, rpm, stamp는 읽지 않습니다. 그래서 DynEnv의 `Obs`와 게임(relay)의 `Obs`가 같은 상태라면 같은 벡터가 나옵니다(시계 원점이 달라도 같음, `tests/python/test_policy.py`).
 - 차의 기준점은 `Obs`의 자세, 즉 base_link(뒤 차축 지면점)입니다.
 
-## 3. 관측 (`float32` 74칸, 물리 단위 그대로)
+## 3. 관측 (`float32` 76칸, v1/v2는 앞 74칸; 물리 단위 그대로)
 
 유한하지 않은 값(NaN, Inf)은 0으로 봅니다. 각 값은 아래 범위로 자릅니다.
 
@@ -53,8 +54,18 @@ est.commit(executed)
 | 5–10 | `steer_1, long_1, steer_2, long_2, steer_3, long_3` | 실행된 마지막 행동 3개, 최신이 먼저. 에피소드 시작에서는 0 | ±1 |
 | 11–70 | 미리보기 | 12개 거리 × 5칸 (아래) | |
 | 71–73 | `event_circuit, event_skidpad, event_accel` | 종목 one-hot. `launch`는 `accel`로 봄 | 0/1 |
+| 74 | `steer_meas` | v3: 측정한 조향(정규화 명령 단위, + 왼쪽). 아래 | ±1 |
+| 75 | `steer_meas_rate` | v3: `steer_meas`의 프레임 차분 (/s). 아래 | ±20 |
 
 **가속도 필터.** 시간 간격은 측정 시각 차를 프레임 수로 반올림한 값(`round((t − t_prev)/DT)·DT`)입니다. 1/60 s 고정이라 게임 시계의 흔들림이 들어오지 않습니다. 속도 차분을 시정수 0.05 s(`ACC_TAU_S`)의 1차 저역 통과로 거릅니다. 첫 프레임과 12프레임(0.2 s)이 넘는 공백 뒤에는 0에서 다시 시작합니다. 같은 시각의 프레임이 다시 오면 필터 상태를 유지합니다.
+
+**측정 조향 (v3).** `Obs.steer_meas`(정규화 조향, + 왼쪽, `None`이면 측정 없음)입니다. 정책이 낸 명령이 아니라 액추에이터를 지나 실제로 걸린 조향입니다.
+
+- DynEnv: 그 프레임에 플랜트가 쓴 조향(액추에이터 블록과 전달 지연 뒤, 바퀴 컴플라이언스 앞 = 랙/컬럼 위치).
+- 게임: `/ac/vehicle/state`의 `steering_deg_applied`(AC `car.steer`, + 오른쪽)를 `/ac/sensors/config`의 `vehicle.steer_lock_deg`로 나누고 부호를 바꾼 값(`ros_env.AcRosEnv.obs`). 가상 액추에이터(`actuator.ActuatedDriver`)를 쓰면 그 출력이 게임에 걸리므로 측정값에 그대로 보입니다.
+- 실차: 같은 토픽의 조향 엔코더(16절 센서 목록).
+- 측정이 없으면(`None`, 유한하지 않음) 행동 기록의 `steer_1`(마지막 실행 조향)을 쓰고 `hist.meas_missing`을 셉니다. `PolicyDriver.summary()`에 남습니다. 이런 환경은 v3 모델의 평가에 쓰지 않습니다.
+- 변화율: (지금 − 직전 측정)/h, h는 가속도 필터와 같은 프레임 수 간격입니다. 첫 프레임과 12프레임이 넘는 공백 뒤는 0입니다. 같은 시각의 프레임이 다시 오면 값을 유지합니다. 저역 통과는 하지 않습니다(엔코더는 깨끗하고, 지연을 더하지 않으려고).
 
 **경로 미리보기.** 차의 위치를 경로에 투영한 호 길이 s₀에서 앞으로 `PREVIEW_M` = 0, 1, 2, 3, 5, 7, 10, 14, 19, 25, 32, 40 m 떨어진 12개 점마다 5칸입니다(점 순서대로, 점 안에서는 아래 순서).
 
@@ -90,7 +101,7 @@ est.commit(executed)
 
 | 이름 | 방향 | 자료형·모양 | 내용 |
 |---|---|---|---|
-| `obs` | 입력 | float32 [N, 74] | 원시 관측 |
+| `obs` | 입력 | float32 [N, 76] (v1/v2: 74) | 원시 관측 |
 | `act` | 출력 | float32 [N, 2] | `[steer, long]` |
 
 - opset 17. TorchScript 내보내기(`dynamo=False`, `verbose=False`; cp949 콘솔에서 dynamo 쪽 진행 출력이 실패함).
@@ -99,17 +110,17 @@ est.commit(executed)
 | 키 | 값 |
 |---|---|
 | `contract` | `ac-drive-policy` |
-| `contract_version` | `2` (v1 모델은 `1`) |
-| `obs_size`, `act_size` | `74`, `2` |
+| `contract_version` | `3` (v1/v2 모델은 `1`/`2`) |
+| `obs_size`, `act_size` | `76`(v1/v2: `74`), `2` |
 | `act_names` | `steer,long` |
 | `dt` | `0.016666667` |
 | `preview_m` | `0,1,2,3,5,7,10,14,19,25,32,40` |
 | `events` | `circuit,skidpad,accel` |
-| `obs_layout` | 칸 이름, 행동 이름, dt, 필터 시정수, 자름 범위의 SHA-1 앞 12자리. 버전을 올리지 않고 배치를 바꾼 실수를 잡습니다 |
+| `obs_layout` | 칸 이름, 행동 이름, dt, 필터 시정수, 자름 범위의 SHA-1 앞 12자리(그 버전의 배치로 계산; v1/v2 값은 그대로). 버전을 올리지 않고 배치를 바꾼 실수를 잡습니다 |
 | `obs_source` | `estimator:<spec>` |
 | `obs_norm` | `in_graph` |
-| `obs_mean`, `obs_std` | JSON 목록 74개 |
-| `act_steer_rate` | v2만, 필수: 조향 변화율 제한 (정규화 조향/s, `0` = 제한 없음) |
+| `obs_mean`, `obs_std` | JSON 목록, `obs_size`개 |
+| `act_steer_rate` | v2 이상 필수: 조향 변화율 제한 (정규화 조향/s, `0` = 제한 없음) |
 
 - 그 밖의 키(학습 실행 이름, 교사, 데이터셋)는 자유롭게 더할 수 있습니다. 계약 키와 이름이 겹치면 안 됩니다.
 - **거절 규칙.** `PolicyDriver`는 읽을 때 위 키를 모두 확인합니다. 키가 없거나 하나라도 다르면(`dt`는 1e-6, 미리보기 거리는 1e-9 안) `ContractError`로 거절하고 이유를 모두 적습니다. 입력·출력 이름과 모양도 확인합니다.
@@ -127,7 +138,7 @@ bridge/recordings/datasets/<name>/
 
 | shard 배열 | 자료형·모양 | 내용 |
 |---|---|---|
-| `obs` | float32 [F, 74] | 추정기 출력으로 만든 관측 |
+| `obs` | float32 [F, 76] (v1/v2: 74) | 추정기 출력으로 만든 관측 |
 | `act_teacher` | float32 [F, 2] | 교사가 낼 행동 (라벨) |
 | `act_exec` | float32 [F, 2] | 실제로 실행된 행동. BC에서는 교사와 같고, DAgger에서는 학생이나 섞은 명령 |
 | `ep` | int32 [F] | 에피소드 번호 (데이터셋 안에서 고유) |
@@ -139,7 +150,7 @@ bridge/recordings/datasets/<name>/
 
 - `dataset.json`: `format` = `laplab-dataset/1`, `contract`, `contract_version`, `obs_size`, `act_size`, `obs_layout`, `obs_source`, `teacher`(교사 spec, 예: `trim:<params.json>` 또는 `mpc.driver:make`), `conds`, `frames`, `episodes`, `shards`(파일, 프레임, 에피소드 수), `created`.
 - 에피소드는 shard 하나 안에 있습니다(에피소드가 끝날 때만 shard를 씁니다). 작업 프로세스마다 다른 prefix로 자기 shard를 쓰고, 모두 끝나면 부모가 `index_dataset()`으로 `dataset.json`을 만듭니다. shard끼리 계약·버전·배치·`obs_source`가 다르면 색인을 거절합니다.
-- `load_dataset()`은 `format`, 계약, 크기, 배치가 다르거나 버전이 `SUPPORTED_VERSIONS` 밖이면 거절합니다. v1과 v2 데이터셋은 관측과 라벨이 같아 함께 씁니다.
+- `load_dataset()`은 `format`, 계약, 크기, 배치(그 버전의 것)가 다르거나 버전이 `SUPPORTED_VERSIONS` 밖이면 거절합니다. v1과 v2 데이터셋은 관측과 라벨이 같아 함께 씁니다. v3 데이터셋은 76칸이라 v1/v2와 섞으면 거절합니다. 학습은 데이터셋의 버전으로 내보냅니다(v1/v2 데이터 → v2 모델, v3 데이터 → v3 모델). 새 기록은 언제나 `CONTRACT_VERSION`(3)입니다.
 - **기록기.** `DatasetRecorder`는 `run_episode(..., recorder=)`의 `on_frame(t, obs_true, obs_seen, cmd, shadows, driver_log)`를 구현합니다. **자기 추정기**(데이터셋의 `obs_source`와 같은 spec, 공칭 모델)를 `obs_seen`으로 돌리고 실행된 명령을 commit하므로, 주행기가 안에서 무엇을 하든 관측은 배포 때의 추정기 출력과 같습니다(테스트로 확인). `teacher="exec"`이면 실행된 명령이 라벨이고, 섀도 이름을 주면 그 섀도 주행기의 명령이 라벨입니다(DAgger). `driver_log["stop_mode"]`가 참인 프레임은 기본으로 기록하지 않습니다.
 
 ## 7. 벤치와 Python에서 쓰기
@@ -147,7 +158,7 @@ bridge/recordings/datasets/<name>/
 ```powershell
 $env:LAPLAB_POLICY_ONNX = "bridge/recordings/models/policy/<name>.onnx"
 $env:LAPLAB_POLICY_EST = "st"            # 선택: 모델의 obs_source와 다르면 거절
-$env:LAPLAB_POLICY_CONTRACT = "2"        # 선택: 모델 버전이 다르면 거절
+$env:LAPLAB_POLICY_CONTRACT = "3"        # 선택: 모델 버전이 다르면 거절
 $env:LAPLAB_POLICY_PROFILE = "docs/profiles/fs_eps_example.json"   # 선택: 차의 조향 제한과 다르면 거절
 pixi run python apps/laplab/bench.py --suite smoke --cand "name=pol,driver=policy.driver:make,est=st,events=skidpad" ...
 ```

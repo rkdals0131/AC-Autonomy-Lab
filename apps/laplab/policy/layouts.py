@@ -5,6 +5,7 @@ never written to tracks/: an event spec names them by family and seed,
 
     skidpad:gen-skid-<seed>:ksae      FS skidpad, rulebook geometry with randomized dimensions and cone noise
     circuit:gen-endu-<seed>           trackgen endurance / autocross-like closed lap (one lap), cone noise
+    accel:gen-accel-<seed>            FS acceleration lane (75 m), randomized width and cone noise
 
 Randomization per layout seed (LAYOUT_SEED stream, independent of the episode seeds):
   skidpad: centre distance 18.25 + U(-0.25, 0.25) m, inner diameter 15.25 + U(-0.2, 0.2) m, outer = inner + 6.0 +
@@ -12,8 +13,11 @@ Randomization per layout seed (LAYOUT_SEED stream, independent of the episode se
            to the noisy cones, as from a real map);
   circuit: trackgen endurance.generate(seed) (lap 330-480 m, radii 9-25 m, slalom, hairpin), cone position noise as
            above (the centreline and widths are the generator's).
-Split: TRAIN seeds are 0 <= seed < HELDOUT_SEED0; HELD-OUT seeds are >= HELDOUT_SEED0 (evaluation only). Accel is
-not part of the distribution (a launch-staging problem, not a control one; plan section 1).
+  accel:   rulebook lane (75 m long, cones every 5 m) with width 3.0 + U(-0.15, 0.15) m and the cone noise above; the
+           course is the lane axis (AccelCourse: standing start, timed 75 m, braking run-out).
+Split: TRAIN seeds are 0 <= seed < HELDOUT_SEED0; HELD-OUT seeds are >= HELDOUT_SEED0 (evaluation only). The targets
+are Acceleration and Skidpad; circuits only check that the policy generalizes (weight the families accordingly,
+e.g. skid=40,accel=24,endu=16).
 
 Teachers differ per event kind (path parameters are event specific): a teacher argument may be a spec string (all
 events) or a dict {kind: spec}; TEACHERS has the trim and MPC sets.
@@ -31,14 +35,17 @@ REPO = HERE.parents[2]
 TRACKGEN = REPO / "tools" / "trackgen"
 LAYOUT_SEED = 20261203
 HELDOUT_SEED0 = 100000
-FAMILIES = {"skid": "skidpad", "endu": "circuit"}
+FAMILIES = {"skid": "skidpad", "endu": "circuit", "accel": "accel"}
+FAMILY_STREAM = {"skid": 1, "endu": 2, "accel": 3}
 
 TEACHERS = {
     "trim": {"skidpad": "name=C,driver=trim,params=bridge/recordings/imitation/teacher_C_dynrob.json,transitions=clothoid",
-             "circuit": "name=trim_fc,driver=trim,params=bridge/recordings/mpc/a2/endu_mpc.json,fc=on"},
+             "circuit": "name=trim_fc,driver=trim,params=bridge/recordings/mpc/a2/endu_mpc.json,fc=on",
+             "accel": "name=launch,params=bridge/recordings/imitation/teacher_C_dynrob.json"},
     "mpc": {"skidpad": "name=mpc,driver=mpc.driver:make,est=st,params=bridge/recordings/mpc/a2/skid_mpc.json,"
                        "transitions=clothoid",
-            "circuit": "name=mpc,driver=mpc.driver:make,est=st,params=bridge/recordings/mpc/a2/endu_mpc.json,fc=on"},
+            "circuit": "name=mpc,driver=mpc.driver:make,est=st,params=bridge/recordings/mpc/a2/endu_mpc.json,fc=on",
+            "accel": "name=mpc,driver=mpc.driver:make,est=st,params=bridge/recordings/mpc/a2/skid_mpc.json"},
 }
 
 
@@ -55,7 +62,10 @@ def parse(track: str) -> tuple[str, int]:
 
 
 def event_of(fam: str, seed: int) -> str:
-    return f"skidpad:gen-skid-{seed}:ksae" if fam == "skid" else f"circuit:gen-endu-{seed}"
+    if fam not in FAMILIES:
+        raise ValueError(f"unknown layout family '{fam}' ({', '.join(FAMILIES)})")
+    return {"skid": f"skidpad:gen-skid-{seed}:ksae", "endu": f"circuit:gen-endu-{seed}",
+            "accel": f"accel:gen-accel-{seed}"}[fam]
 
 
 def split_of(track: str) -> str:
@@ -88,8 +98,13 @@ def lab_json(track: str) -> dict:
     """The lab JSON (as tracks/<id>.json) of a generated layout; deterministic in the id."""
     fam, seed = parse(track)
     tl, lj = _trackgen()
-    rng = np.random.default_rng([LAYOUT_SEED, 1 if fam == "skid" else 2, seed])
-    if fam == "skid":
+    rng = np.random.default_rng([LAYOUT_SEED, FAMILY_STREAM[fam], seed])
+    if fam == "accel":
+        ev = tl.accel_event(width=tl.ACCEL_WIDTH + float(rng.uniform(-0.15, 0.15)))
+        s = _noise_cones(ev, rng)
+        lj.number_cones([ev])
+        j = lj.build("accel", {"accel": ev}, seed)
+    elif fam == "skid":
         inner = tl.SKID_INNER_D + float(rng.uniform(-0.2, 0.2))
         ev = tl.skidpad_event(centre_dist=tl.SKID_CENTRE_DIST + float(rng.uniform(-0.25, 0.25)), inner_d=inner,
                               outer_d=inner + 6.0 + float(rng.uniform(-0.2, 0.2)))
@@ -113,6 +128,9 @@ def make_course(track: str, vehicle, event: str = "auto", scoring: str = "fs", d
     from track import Track
     fam, _ = parse(track)
     j = lab_json(track)
+    if fam == "accel":
+        from accel import AccelCourse
+        return AccelCourse.from_json(j, vehicle, track_id=track)
     if fam == "skid":
         return SkidpadCourse(SkidpadGeometry.from_json(j, track_id=track), vehicle, driver=driver, scoring=scoring,
                              transitions=transitions)
@@ -136,6 +154,22 @@ def teacher_for(teacher, event: str) -> str:
             raise KeyError(f"no teacher for event kind '{kind}' (have {sorted(teacher)})")
         return teacher[kind]
     return teacher
+
+
+# MPC teachers are smooth: BC from them copies its own action history (docs/11 section 10.1), so their data is
+# collected with DART noise on the executed command and trained with action-history noise unless told otherwise.
+# Steering only and small: the MPC's skidpad line has ~0.23 m of room, so the teacher itself fails under noise
+# (8 episodes skid/accel layouts + ACL, half with the EPS actuator: DART 0/0 -> 0 DNF, 0.02/0.02 -> 0-1 DNF and
+# 6 cones, steer 0.05 -> 1-2 DNF, long 0.05 -> 4 DNF and 27 cones)
+MPC_DART = (0.02, 0.0)
+MPC_HIST_NOISE = 0.05
+
+
+def is_mpc_teacher(teacher) -> bool:
+    """True when every event kind's teacher is the MPC driver ('mpc', a TEACHERS['mpc']-like dict or a spec)."""
+    t = resolve_teacher(teacher)
+    specs = list(t.values()) if isinstance(t, dict) else [str(t)]
+    return bool(specs) and all("mpc.driver" in str(s) for s in specs)
 
 
 def resolve_teacher(arg):

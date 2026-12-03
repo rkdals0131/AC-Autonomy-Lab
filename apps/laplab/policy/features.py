@@ -153,7 +153,11 @@ def export_x(net, path, mean, std, obs_source: str, groups, extra: dict | None =
     import torch
     from policy.export import Normalized, _cpu
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    n_in = C.OBS_SIZE + group_width(groups)
+    n_in = len(np.asarray(mean).reshape(-1))
+    base = n_in - group_width(groups)                 # the dataset's observation: 74 (v1/v2) or 76 (v3)
+    if base not in (C.obs_size(2), C.obs_size(3)):
+        raise ValueError(f"{n_in} inputs - {group_width(groups)} extras is not a contract observation")
+    bv = 3 if base == C.obs_size(3) else 2
     wrapper = Normalized(_cpu(net), mean, std).eval()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -163,8 +167,8 @@ def export_x(net, path, mean, std, obs_source: str, groups, extra: dict | None =
     model = onnx.load(str(path))
     del model.metadata_props[:]
     extra = dict(extra or {})
-    meta = {"contract": X_CONTRACT, "base_contract": C.CONTRACT, "base_contract_version": str(C.CONTRACT_VERSION),
-            "obs_layout": C.obs_layout_hash(), "obs_size": str(n_in), "x_groups": ",".join(groups),
+    meta = {"contract": X_CONTRACT, "base_contract": C.CONTRACT, "base_contract_version": str(bv),
+            "obs_layout": C.obs_layout_hash(bv), "obs_size": str(n_in), "x_groups": ",".join(groups),
             "obs_source": obs_source, "obs_mean": json.dumps([float(v) for v in mean]),
             "obs_std": json.dumps([float(v) for v in std]), **{k: str(v) for k, v in (extra or {}).items()}}
     for k, v in meta.items():
@@ -196,8 +200,13 @@ class XPolicyDriver:
         from policy.driver import make_session
         self.sess = make_session(model_path)
         meta = dict(self.sess.get_modelmeta().custom_metadata_map)
-        if meta.get("contract") != X_CONTRACT or meta.get("obs_layout") != C.obs_layout_hash():
-            raise C.ContractError([f"not an {X_CONTRACT} model of this v1 layout"])
+        try:
+            self.base_version = 3 if int(meta.get("base_contract_version", "0")) >= 3 else 2
+        except ValueError:
+            self.base_version = 0
+        if (meta.get("contract") != X_CONTRACT or not self.base_version
+                or meta.get("obs_layout") != C.obs_layout_hash(self.base_version)):
+            raise C.ContractError([f"not an {X_CONTRACT} model of a known contract layout"])
         self.meta = meta
         self.groups = [g for g in meta.get("x_groups", "").split(",") if g]
         self.obs_source = meta["obs_source"]
@@ -224,7 +233,7 @@ class XPolicyDriver:
         return float("nan")
 
     def act(self, seen):
-        x = C.build_obs(seen, self.path, self.corridor, self.hist)
+        x = C.build_obs(seen, self.path, self.corridor, self.hist, self.base_version)
         z = np.concatenate([x, self.fb.vector(seen, x, self.groups)]).astype(np.float32)[None, :]
         (a,) = self.sess.run([C.ONNX_ACT], {C.ONNX_OBS: z})
         a = a[0]

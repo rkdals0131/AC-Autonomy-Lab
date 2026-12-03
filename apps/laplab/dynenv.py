@@ -638,6 +638,7 @@ class DynEnv:
         self._q_steer: deque = deque()
         self._q_pedal: deque = deque()
         self._applied = Command(steer=0.0, throttle=0.0, brake=1.0, gear=0)
+        self._steer_meas = 0.0               # steering the plant applied last frame (Obs.steer_meas)
         self.actuator = None              # plant actuator block (docs/14); None: commands go straight to the queues
         if params.get("actuator"):
             from actuator import Actuator
@@ -657,6 +658,7 @@ class DynEnv:
         self._q_pedal = deque([hold] * self.pedal_delay)
         if self.actuator is not None:
             self.actuator.reset()
+        self._steer_meas = 0.0
         return self._obs()
 
     def step(self, cmd: Command) -> Obs:
@@ -678,6 +680,7 @@ class DynEnv:
             self.s = State(1)
             self.model.set_rear_axle_pose(self.s, np.nan_to_num(x), np.nan_to_num(y), np.nan_to_num(yaw))
         self._applied = cp
+        self._steer_meas = max(-1.0, min(1.0, float(cs.steer)))
         self.t += self.model.dt
         self.frames += 1
         return self._obs()
@@ -696,4 +699,4 @@ class DynEnv:
                    vy=float(m.obs_vy(s)[0]), yaw_rate=float(s.r[0]), gear=self.gear, rpm=rpm,
                    slip_ratio=tuple(float(k) for k in s.kappa_obs[0]),
                    slip_angle_deg=tuple(float(math.degrees(a)) for a in s.alpha[0]),
-                   wheel_load_n=tuple(float(f) for f in s.fz[0]))
+                   wheel_load_n=tuple(float(f) for f in s.fz[0]), steer_meas=self._steer_meas)

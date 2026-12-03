@@ -29,7 +29,7 @@ from policy import contract as C
 
 ENV_MODEL = "LAPLAB_POLICY_ONNX"
 ENV_EST = "LAPLAB_POLICY_EST"
-ENV_CONTRACT = "LAPLAB_POLICY_CONTRACT"          # the contract version the deployment runs (1 or 2)
+ENV_CONTRACT = "LAPLAB_POLICY_CONTRACT"          # the contract version the deployment runs (1, 2 or 3)
 ENV_STEER_RATE = "LAPLAB_POLICY_STEER_RATE"      # the car's steering slew limit, normalized steer / s (0: none)
 ENV_PROFILE = "LAPLAB_POLICY_PROFILE"            # or the car's vehicle profile (laplab-vehicle-profile/1 JSON)
 
@@ -77,9 +77,11 @@ class PolicyDriver:
                                      expect_version=expect_version, expect_steer_rate=expect_steer_rate)
         self.contract_version = C.version_of(self.meta)
         self.steer_rate = C.act_steer_rate_of(self.meta)      # 0: no slew limit (v1, or a v2 car without one)
+        self.obs_size = C.obs_size(self.contract_version)      # v1/v2: 74 inputs, v3: 76 (+ measured steering)
         ins, outs = self.sess.get_inputs(), self.sess.get_outputs()
         names = ([i.name for i in ins], [o.name for o in outs])
-        if names != ([C.ONNX_OBS], [C.ONNX_ACT]) or ins[0].shape[-1] != C.OBS_SIZE or outs[0].shape[-1] != C.ACT_SIZE:
+        if (names != ([C.ONNX_OBS], [C.ONNX_ACT]) or ins[0].shape[-1] != self.obs_size
+                or outs[0].shape[-1] != C.ACT_SIZE):
             raise C.ContractError([f"graph interface {names} {[i.shape for i in ins]} -> {[o.shape for o in outs]}"])
         self.obs_source = self.meta["obs_source"]
         self.estimator_spec = C.estimator_spec_of(self.meta)
@@ -94,7 +96,7 @@ class PolicyDriver:
         self.est = estimator          # optional StateEstimator updated / committed here (else: already applied)
         self.stop_brake = float(stop_brake)
         self.hist = C.ObsHistory(event=event)
-        self._x = np.zeros((1, C.OBS_SIZE), dtype=np.float32)
+        self._x = np.zeros((1, self.obs_size), dtype=np.float32)
         self.stop_mode = False
         self.log: dict = {}
 
@@ -109,7 +111,7 @@ class PolicyDriver:
         return float("nan")
 
     def infer(self, x: np.ndarray) -> np.ndarray:
-        """Raw network output for one observation (float32[OBS_SIZE]) -> float32[ACT_SIZE]."""
+        """Raw network output for one observation (float32[obs_size]) -> float32[ACT_SIZE]."""
         self._x[0] = x
         (y,) = self.sess.run([C.ONNX_ACT], {C.ONNX_OBS: self._x})
         return y[0]
@@ -117,7 +119,7 @@ class PolicyDriver:
     def propose(self, seen):
         """(Command, action, obs) for the estimator output seen; updates only the per-frame observation state
         (projection hint, derivative filter), not the action history."""
-        x = C.build_obs(seen, self.path, self.corridor, self.hist)
+        x = C.build_obs(seen, self.path, self.corridor, self.hist, self.contract_version)
         a = self.infer(x)
         if not np.all(np.isfinite(a)):
             a = np.array([0.0, -1.0], dtype=np.float32)      # a broken output brakes in a straight line
@@ -150,6 +152,14 @@ class PolicyDriver:
         self.log = {"act_steer": float(a[0]), "act_long": float(a[1]), "s": round(self.hist.s, 3),
                     "stop_mode": self.stop_mode}
         return cmd
+
+    def summary(self) -> dict:
+        """Per-episode facts for the bench result (driver_summary): contract version and, for v3, the frames
+        without a steering measurement (the last executed steer was used instead)."""
+        out = {"contract_version": self.contract_version}
+        if self.contract_version >= 3:
+            out["steer_meas_missing"] = int(self.hist.meas_missing)
+        return out
 
 
 def factory(model_path, **kw):

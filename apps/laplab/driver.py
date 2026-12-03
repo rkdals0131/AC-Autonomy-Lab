@@ -133,6 +133,9 @@ class Obs:
     # time the state was measured (None: now, t). noise.NoisyEnv sets it for delayed / held estimates; the
     # estimator (estimator.py) uses it to know how old the state is, as a ROS stack would use the header stamp
     stamp: float | None = None
+    # applied (measured) steering in command units [-1, 1], + left: the steering encoder on the real car, the game's
+    # applied steering angle / steer lock, DynEnv's plant input after its actuator and delay (None: not measured)
+    steer_meas: float | None = None
 
     @property
     def speed(self) -> float:

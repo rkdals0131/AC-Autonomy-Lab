@@ -619,7 +619,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--act-profile", default="", help="vehicle profile (laplab-vehicle-profile/1): actuator "
                     "dynamics in the plant, one draw of its dr ranges per episode (docs/14)")
     ap.add_argument("--act-frac", type=float, default=1.0, help="share of the episodes with the actuator DR")
-    ap.add_argument("--dart", default="0,0", help="AR(1) noise std on the teacher's executed steer,long")
+    ap.add_argument("--dart", default="auto", help="AR(1) noise std on the teacher's executed steer,long; auto: "
+                    "layouts.MPC_DART for an MPC teacher driving alone (beta 1), else 0,0")
     ap.add_argument("--est", default="st", help="estimator spec of the observations (obs_source)")
     ap.add_argument("--models", default="v0,v1")
     ap.add_argument("--event", action="append", default=[], help=f"bench event spec (repeat; default {DEFAULT_EVENT})")
@@ -637,8 +638,11 @@ def main(argv: list[str] | None = None) -> int:
         for kv in args.conds.split(","):
             k, _, v = kv.partition(":")
             conds[k.strip()] = float(v or 1.0)
-    from policy.layouts import parse_layouts, resolve_teacher, with_fixed
+    from policy.layouts import MPC_DART, is_mpc_teacher, parse_layouts, resolve_teacher, with_fixed
     args.teacher = resolve_teacher(args.teacher)
+    if args.dart == "auto":
+        args.dart = ",".join(map(str, MPC_DART if is_mpc_teacher(args.teacher) and args.beta >= 1.0 else (0.0, 0.0)))
+        print(f"dart {args.dart}", flush=True)
     events = with_fixed(parse_layouts(args.layouts), args.event) if args.layouts else (args.event or [DEFAULT_EVENT])
     specs = sample_specs(args.episodes, args.seed, models=tuple(args.models.split(",")), conds=conds,
                          events=tuple(events), grip=tuple(float(x) for x in args.grip.split(",")))

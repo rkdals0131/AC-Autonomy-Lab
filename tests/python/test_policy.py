@@ -40,7 +40,7 @@ def game_format(o: Obs, t_offset: float = 1234.5) -> Obs:
     the vehicle state, plain floats from the message."""
     return Obs(t=o.t + t_offset, x=float(np.float64(o.x)), y=float(o.y), yaw=float(o.yaw), vx=float(o.vx),
                vy=float(o.vy), yaw_rate=float(o.yaw_rate), gear=3, rpm=7000.0, slip_ratio=None, slip_angle_deg=None,
-               wheel_load_n=None, stamp=None)
+               wheel_load_n=None, stamp=None, steer_meas=o.steer_meas)
 
 
 def drive_dyn(frames: int = 240):
@@ -62,8 +62,13 @@ def drive_dyn(frames: int = 240):
 
 class ContractTests(unittest.TestCase):
     def test_layout(self):
-        self.assertEqual(C.OBS_SIZE, 74)
+        self.assertEqual(C.OBS_SIZE, 76)
+        self.assertEqual((C.obs_size(1), C.obs_size(2), C.obs_size(3)), (74, 74, 76))
         self.assertEqual(len(C.OBS_NAMES), C.OBS_SIZE)
+        self.assertEqual(C.OBS_NAMES[C.OBS_MEAS_AT:], ("steer_meas", "steer_meas_rate"))
+        self.assertEqual(C.obs_layout_hash(2), "b4f1433a9e7c")      # the v1/v2 layout as exported before v3
+        self.assertEqual(C.obs_layout_hash(1), C.obs_layout_hash(2))
+        self.assertNotEqual(C.obs_layout_hash(3), C.obs_layout_hash(2))
         self.assertEqual(C.OBS_NAMES[C.OBS_PREVIEW_AT], "e_y@0")
         self.assertEqual(C.OBS_NAMES[C.OBS_EVENT_AT], "event_circuit")
         self.assertEqual(len(C.obs_layout_hash()), 12)
@@ -143,7 +148,7 @@ class ContractTests(unittest.TestCase):
         m = C.onnx_metadata(C.obs_source("st"), np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE))
         self.assertEqual(C.metadata_problems(m), [])
         self.assertEqual(C.estimator_spec_of(m), "st")
-        for k, v in (("contract_version", "3"), ("obs_size", "75"), ("preview_m", "0,5,10"), ("dt", "0.01"),
+        for k, v in (("contract_version", "4"), ("obs_size", "75"), ("preview_m", "0,5,10"), ("dt", "0.01"),
                      ("obs_layout", "deadbeef0000"), ("obs_source", "gt"), ("contract", "x")):
             with self.assertRaises(C.ContractError):
                 C.check_metadata({**m, k: v})
@@ -152,9 +157,61 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             C.obs_source("st+bogus")
 
-    def test_v2_slew_metadata(self):
+    def test_v3_measured_steering(self):
+        """v3: inputs 74-75 are the applied steering and its frame difference; v1/v2 get the first 74 values; no
+        measurement: the last executed steer, counted."""
+        trk = oval_track()
+        x0, y0 = trk.point_at(5.0)
+        h = C.ObsHistory(event="skidpad")
+        meas = [0.0, 0.02, 0.05, 0.05, 0.03]
+        for k, sm in enumerate(meas):
+            o = Obs(t=10.0 + k * C.DT, x=x0, y=y0, yaw=0.1, vx=8.0, steer_meas=sm)
+            v3 = C.build_obs(o, trk, None, h)
+            self.assertEqual(v3.shape, (76,))
+            self.assertAlmostEqual(float(v3[C.OBS_MEAS_AT]), sm, places=6)
+            want = 0.0 if k == 0 else (sm - meas[k - 1]) / C.DT
+            self.assertAlmostEqual(float(v3[C.OBS_MEAS_AT + 1]), want, places=3)
+            h.push((0.5, 0.1))
+        self.assertEqual(h.meas_missing, 0)
+        # v2 vector = the first 74 values of v3 (fresh histories fed the same frames)
+        ha, hb = C.ObsHistory(event="circuit"), C.ObsHistory(event="circuit")
+        o = Obs(t=1.0, x=x0, y=y0, yaw=0.2, vx=5.0, steer_meas=0.3)
+        a3, a2 = C.build_obs(o, trk, None, ha), C.build_obs(o, trk, None, hb, version=2)
+        self.assertEqual(a2.shape, (74,))
+        self.assertTrue(np.array_equal(a3[:74], a2))
+        # missing measurement (None / NaN): the last executed steer
+        hn = C.ObsHistory(event="circuit")
+        hn.push((-0.4, 0.0))
+        for sm in (None, float("nan")):
+            v = C.build_obs(Obs(t=2.0, x=x0, y=y0, yaw=0.0, vx=5.0, steer_meas=sm), trk, None, hn)
+            self.assertAlmostEqual(float(v[C.OBS_MEAS_AT]), -0.4, places=6)
+        self.assertEqual(hn.meas_missing, 2)
+        hn.reset()
+        self.assertEqual((hn.meas_missing, hn.prev_meas), (0, None))
+        # DynEnv reports the steering it applied (after the transport delay, before compliance)
+        env = DynEnv()
+        o = env.reset(x0, y0, 0.0)
+        self.assertEqual(o.steer_meas, 0.0)
+        seen = [env.step(Command(steer=0.4, throttle=0.2, brake=0.0, gear=1)).steer_meas for _ in range(4)]
+        self.assertEqual(seen[0], 0.0 if env.steer_delay >= 1 else 0.4)
+        self.assertAlmostEqual(seen[-1], 0.4)
+
+    def test_v3_metadata(self):
         z, o = np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE)
-        v2 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.2)
+        m3 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9)
+        self.assertEqual((C.version_of(m3), m3["obs_size"], m3["obs_layout"]), (3, "76", C.obs_layout_hash(3)))
+        self.assertEqual(C.metadata_problems(m3, expect_version=3, expect_steer_rate=1.9), [])
+        with self.assertRaises(ValueError):           # a v2 model has 74 inputs
+            C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9, version=2)
+        for k, v in (("obs_size", "74"), ("obs_layout", C.obs_layout_hash(2)), ("contract_version", "2")):
+            with self.assertRaises(C.ContractError):
+                C.check_metadata({**m3, k: v})
+        with self.assertRaises(C.ContractError):
+            C.check_metadata(m3, expect_version=2)
+
+    def test_v2_slew_metadata(self):
+        z, o = np.zeros(C.obs_size(2)), np.ones(C.obs_size(2))
+        v2 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.2, version=2)
         v1 = C.onnx_metadata(C.obs_source("st"), z, o, version=1)
         self.assertEqual((C.version_of(v2), C.act_steer_rate_of(v2)), (2, 1.2))
         self.assertEqual((C.version_of(v1), C.act_steer_rate_of(v1)), (1, 0.0))
@@ -220,11 +277,12 @@ class OnnxTests(unittest.TestCase):
 
     def test_v2_slew_and_v1_compat(self):
         trk = oval_track()
-        p2 = X.export(self.net, Path(self.tmp.name) / "v2.onnx", self.mean, self.std, C.obs_source("none"),
-                      act_steer_rate=1.2)
-        m1 = C.onnx_metadata(C.obs_source("none"), self.mean, self.std, version=1)
+        net2 = X.PolicyMLP(obs_size=74, hidden=(64, 64)).eval()
+        p2 = X.export(net2, Path(self.tmp.name) / "v2.onnx", self.mean[:74], self.std[:74], C.obs_source("none"),
+                      act_steer_rate=1.2, version=2)
+        m1 = C.onnx_metadata(C.obs_source("none"), self.mean[:74], self.std[:74], version=1)
         import onnx
-        m = onnx.load(str(self.path))
+        m = onnx.load(str(p2))
         del m.metadata_props[:]
         for k, v in m1.items():
             e = m.metadata_props.add()
@@ -232,7 +290,15 @@ class OnnxTests(unittest.TestCase):
         p1 = Path(self.tmp.name) / "v1.onnx"
         onnx.save(m, str(p1))
         d1 = PolicyDriver(p1, trk, VehicleInfo())
-        self.assertEqual((d1.contract_version, d1.steer_rate), (1, 0.0))
+        self.assertEqual((d1.contract_version, d1.steer_rate, d1.obs_size), (1, 0.0, 74))
+        self.assertTrue(X.parity(net2, p2, self.mean[:74], self.std[:74], verbose=False)["ok"])
+        d1.act(Obs(t=0.0, x=0.0, y=0.0, yaw=0.0, vx=5.0))          # runs on 74 inputs
+        d3 = PolicyDriver(self.path, trk, VehicleInfo())
+        self.assertEqual((d3.contract_version, d3.obs_size), (3, 76))
+        d3.act(Obs(t=0.0, x=0.0, y=0.0, yaw=0.0, vx=5.0))
+        self.assertEqual(d3.summary(), {"contract_version": 3, "steer_meas_missing": 1})
+        with self.assertRaises(C.ContractError):
+            PolicyDriver(self.path, trk, VehicleInfo(), expect_version=2)
         with self.assertRaises(C.ContractError):
             PolicyDriver(p1, trk, VehicleInfo(), expect_version=2)
         with self.assertRaises(C.ContractError):
@@ -265,7 +331,7 @@ class OnnxTests(unittest.TestCase):
         env = DynEnv()
         pol = PolicyDriver(self.path, trk, env.vehicle)
         ref = PathDriver(trk, env.vehicle, default_params())
-        g = GatedDriver(pol, ref, dyn_defaults(), GateConfig(hold=5, ret=3))
+        g = GatedDriver(pol, ref, dyn_defaults(), GateConfig(hold=5, ret=3, blend=0))
         x0, y0 = trk.point_at(0.0)
         o = env.reset(x0, y0, float(trk.seg_heading[0]))
         g.reset()
@@ -288,6 +354,25 @@ class OnnxTests(unittest.TestCase):
         self.assertEqual((ok, reason), (False, "steer_dev"))
         ok, reason, info = g2.check(o, Command(steer=0.0, throttle=0.2), Command(steer=0.0, throttle=0.2))
         self.assertIn("margin_min_m", info)
+        # margin relative to the course: the path's own clearance minus margin_dev, within [floor, margin_m]
+        self.assertAlmostEqual(g2.required_margin(0.93, 2.0), 0.03)          # skidpad racing line: 0.23 m of room
+        self.assertAlmostEqual(g2.required_margin(2.0, 2.0), 0.10)
+        self.assertAlmostEqual(g2.required_margin(0.75, 2.0), 0.0)
+        # blended hand-back: after hold + ret the policy weight rises over `blend` frames
+        g3 = GatedDriver(PolicyDriver(self.path, trk, env.vehicle), PathDriver(trk, env.vehicle, default_params()),
+                         dyn_defaults(), GateConfig(hold=2, ret=2, blend=4))
+        o = env.reset(x0, y0, float(trk.seg_heading[0]))
+        g3.reset()
+        verdict = iter([False] + [True] * 12)
+        g3.check = lambda seen, cp, cr: (next(verdict), "test", {})
+        ws = []
+        for _ in range(9):
+            c = g3.act(o)
+            ws.append(g3.log["gate_policy"])
+            self.assertAlmostEqual(g3.policy.hist.actions[0][0], c.steer, places=6)
+            o = env.step(c)
+        np.testing.assert_allclose(ws, [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0])
+        self.assertEqual(g3.summary()["gate"]["trips"], 1)                    # the first frame trips (policy had it)
 
     def test_inference_timing(self):
         trk = oval_track()

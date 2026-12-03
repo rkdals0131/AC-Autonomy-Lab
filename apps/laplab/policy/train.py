@@ -80,6 +80,9 @@ def load_many(names) -> Dataset:
     srcs = {d.meta["obs_source"] for d in parts}
     if len(srcs) > 1:
         raise C.ContractError([f"datasets disagree on obs_source: {sorted(srcs)}"], "dataset")
+    vers = {d.version for d in parts}
+    if len(vers) > 1:              # v1/v2 (74 inputs) and v3 (76) never mix
+        raise C.ContractError([f"datasets disagree on the observation layout: v{sorted(vers)}"], "dataset")
     conds: list[str] = []
     for d in parts:
         conds += [c for c in d.conds if c not in conds]
@@ -192,8 +195,9 @@ def train_full(ds: Dataset, cfg: TrainConfig, verbose: bool = True):
     mean, std = sub.stats()
     X = inputs_of(ds, cfg.extra)
     Y = action_labels(ds, cfg)
-    if X.shape[1] > C.OBS_SIZE:
-        xe = X[tr, C.OBS_SIZE:].astype(np.float64)
+    n_obs = ds.obs.shape[1]
+    if X.shape[1] > n_obs:
+        xe = X[tr, n_obs:].astype(np.float64)
         mean = np.concatenate([mean, xe.mean(0)])
         std = np.concatenate([std, np.maximum(xe.std(0), 1e-3)])
     wts = np.ones(len(ds), np.float32)
@@ -316,7 +320,10 @@ def export_policy(net, mean, std, name: str, ds: Dataset, rep: dict, out_dir: Pa
         if verbose:
             print(f"parity (x): max {par['max_abs']:.2e}: {'PASS' if par['ok'] else 'FAIL'}", flush=True)
         return path, par
-    export(net, path, mean, std, obs_source=meta["obs_source"], extra=ex, act_steer_rate=rate)   # contract v2
+    ver = ds.version if ds.obs.shape[1] == C.obs_size(ds.version) else C.CONTRACT_VERSION
+    if ds.obs.shape[1] != C.obs_size(ver):
+        raise C.ContractError([f"dataset has {ds.obs.shape[1]} inputs, v{ver} has {C.obs_size(ver)}"], "dataset")
+    export(net, path, mean, std, obs_source=meta["obs_source"], extra=ex, act_steer_rate=rate, version=ver)
     par = parity(net, path, mean, std, extra_obs=ds.obs[idx], verbose=verbose)
     return path, par
 

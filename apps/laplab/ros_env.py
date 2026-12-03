@@ -141,7 +141,15 @@ class AcRosEnv:
                    gear=int(vs.gear) if vs else 1, rpm=float(vs.rpm) if vs else 0.0,
                    slip_ratio=tuple(float(v) for v in w.slip_ratio) if w else None,
                    slip_angle_deg=tuple(float(v) for v in w.slip_angle_deg) if w else None,
-                   wheel_load_n=tuple(float(v) for v in w.load_n) if w else None)
+                   wheel_load_n=tuple(float(v) for v in w.load_n) if w else None,
+                   steer_meas=self._steer_meas(vs))
+
+    def _steer_meas(self, vs) -> float | None:
+        """Applied steering in command units (+ left): AC's steering angle (+ right, degrees) over the steer lock."""
+        lock = float((self.config or {}).get("vehicle", {}).get("steer_lock_deg", 0.0) or 0.0)
+        if vs is None or lock <= 0.0 or not math.isfinite(vs.steering_deg_applied):
+            return None
+        return max(-1.0, min(1.0, -float(vs.steering_deg_applied) / lock))
 
     def _publish(self, c: Command) -> None:
         msg = DriveCommand()

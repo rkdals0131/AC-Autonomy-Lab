@@ -127,7 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hidden", default="256,256")
     ap.add_argument("--epochs", type=int, default=TrainConfig.epochs)
     ap.add_argument("--steer-w", type=float, default=TrainConfig.steer_w)
-    ap.add_argument("--hist-noise", type=float, default=0.0)
+    ap.add_argument("--hist-noise", type=float, default=-1.0, help="action-history noise in training; < 0 (default): "
+                    "layouts.MPC_HIST_NOISE for an MPC teacher, else 0")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--recency", type=float, default=1.0, help="weight of the k-th newest dataset: r^k")
     ap.add_argument("--ensemble", type=int, default=1, help="nets averaged in each exported policy")
@@ -158,6 +159,9 @@ def main(argv: list[str] | None = None) -> int:
         args.steer_rate = profile_steer_rate(args.steer_profile)
     from lowprio import below_normal
     below_normal()
+    if args.hist_noise < 0:
+        from policy.layouts import MPC_HIST_NOISE, is_mpc_teacher
+        args.hist_noise = MPC_HIST_NOISE if is_mpc_teacher(args.teacher) else 0.0
     cfg = TrainConfig(hidden=tuple(int(h) for h in args.hidden.split(",")), epochs=args.epochs,
                       steer_w=args.steer_w, hist_noise=args.hist_noise, seed=args.seed, recency=args.recency,
                       ensemble=args.ensemble, act_mode=args.act_mode, steer_rate=args.steer_rate)

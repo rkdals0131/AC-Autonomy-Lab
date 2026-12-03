@@ -92,4 +92,5 @@ class KinematicEnv:
 
     def _obs(self) -> Obs:
         return Obs(t=self.t, x=self.x, y=self.y, yaw=self.yaw, vx=self.v, vy=0.0, yaw_rate=self.r, gear=1, rpm=0.0,
-                   slip_ratio=(0.0, 0.0, self.slip, self.slip))
+                   slip_ratio=(0.0, 0.0, self.slip, self.slip),
+                   steer_meas=self.delta / self.vehicle.max_wheel_steer_rad)

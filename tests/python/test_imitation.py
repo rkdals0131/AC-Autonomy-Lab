@@ -29,13 +29,15 @@ except ImportError:      # pragma: no cover
     HAVE_TORCH = False
 
 
-def synthetic_dataset(root: Path, episodes: int = 12, frames: int = 150, seed: int = 0, hidden_state=False) -> Path:
+def synthetic_dataset(root: Path, episodes: int = 12, frames: int = 150, seed: int = 0, hidden_state=False,
+                      version: int = C.CONTRACT_VERSION) -> Path:
     """Random contract observations; the label is a fixed smooth function of a few inputs."""
     rng = np.random.default_rng(seed)
-    w = D.DatasetWriter(root, teacher="synthetic", obs_source="estimator:st", prefix="t")
+    w = D.DatasetWriter(root, teacher="synthetic", obs_source="estimator:st", prefix="t", version=version)
+    n_obs = C.obs_size(version)
     for e in range(episodes):
         w.begin_episode(e, "nominal" if e % 2 else "loc mid")
-        x = X.random_obs(frames, rng) if HAVE_TORCH else rng.normal(size=(frames, C.OBS_SIZE)).astype(np.float32)
+        x = X.random_obs(frames, rng, n_obs) if HAVE_TORCH else rng.normal(size=(frames, n_obs)).astype(np.float32)
         ey = x[:, C.OBS_PREVIEW_AT + 5 * 6]            # e_y at 7 m
         steer = np.tanh(0.3 * ey)
         lng = np.tanh(0.1 * (15.0 - x[:, 0]))
@@ -340,9 +342,20 @@ class TestStabilizers(unittest.TestCase):
             path, par = T.export_policy(net, mean, std, "v2", ds, rep, out_dir=Path(d) / "m", verbose=False)
             self.assertTrue(par["ok"])
             meta = C.read_onnx_metadata(path)
-            self.assertEqual((meta["contract"], meta["contract_version"], meta[C.ACT_STEER_RATE_KEY]),
-                             (C.CONTRACT, "2", "1.9"))
+            self.assertEqual((meta["contract"], meta["contract_version"], meta[C.ACT_STEER_RATE_KEY], meta["obs_size"]),
+                             (C.CONTRACT, "3", "1.9", "76"))
             self.assertIn("policy.driver:make", K.student_spec(str(path), "name=t,driver=trim"))
+            # a v2 dataset (74 inputs) still trains and exports a v2 model; v2 and v3 data never mix
+            r2 = synthetic_dataset(Path(d) / "b", episodes=4, frames=40, version=2)
+            ds2 = T.load_many([str(r2)])
+            self.assertEqual((ds2.version, ds2.obs.shape[1]), (2, 74))
+            net, mean, std, rep = T.train(ds2, cfg, verbose=False)
+            p2, par = T.export_policy(net, mean, std, "v2", ds2, rep, out_dir=Path(d) / "m2", verbose=False)
+            self.assertTrue(par["ok"])
+            m2 = C.read_onnx_metadata(p2)
+            self.assertEqual((m2["contract_version"], m2["obs_size"], m2["obs_layout"]), ("2", "74", C.obs_layout_hash(2)))
+            with self.assertRaises(C.ContractError):
+                T.load_many([str(root), str(r2)])
         prof = REPO / "docs" / "profiles" / "fs_eps_example.json"
         if prof.exists():
             from policy.driver import profile_steer_rate
@@ -407,7 +420,12 @@ class TestLayouts(unittest.TestCase):
         self.assertEqual(LY.teacher_for("name=x,driver=trim", "skidpad:a:b"), "name=x,driver=trim")
         with self.assertRaises(KeyError):
             LY.teacher_for({"skidpad": "x"}, "circuit:gen-endu-1")
-        self.assertEqual(set(K.student_spec("m.onnx", t)), {"skidpad", "circuit"})
+        self.assertEqual(set(K.student_spec("m.onnx", t)), {"skidpad", "circuit", "accel"})
+        self.assertEqual(LY.parse_layouts("accel=1,skid=1"), ["accel:gen-accel-0", "skidpad:gen-skid-0:ksae"])
+        self.assertEqual([x[0] for x in LY.val_sets("accel=4", 2, 2)], ["accel_train", "accel_heldout"])
+        self.assertTrue(LY.is_mpc_teacher("mpc"))
+        self.assertFalse(LY.is_mpc_teacher("trim"))
+        self.assertFalse(LY.is_mpc_teacher("name=x,driver=trim"))
         mixed = LY.with_fixed(LY.parse_layouts("skid=40,endu=40"), ["a", "b"])
         self.assertEqual((len(mixed), mixed.count("a"), mixed.count("b")), (90, 5, 5))
         self.assertEqual(LY.with_fixed(["x"], []), ["x"])
@@ -425,6 +443,13 @@ class TestLayouts(unittest.TestCase):
         c = LY.course("gen-endu-1", veh, event="circuit")
         self.assertEqual(type(c).__name__, "CircuitCourse")
         self.assertGreater(c.length, 300.0)
+        widths = set()
+        for seed in (2, 3):
+            c = LY.course(f"gen-accel-{seed}", veh, event="accel")
+            self.assertEqual((type(c).__name__, c.kind, round(c.length_m, 3)), ("AccelCourse", "accel", 75.0))
+            widths.add(round(2 * c.half_width_m, 4))
+            self.assertTrue(2.85 <= 2 * c.half_width_m <= 3.15)
+        self.assertEqual(len(widths), 2)                              # randomized width
 
 
 if __name__ == "__main__":

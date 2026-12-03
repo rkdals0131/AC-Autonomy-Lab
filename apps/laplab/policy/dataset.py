@@ -3,7 +3,7 @@
     bridge/recordings/datasets/<name>/
         dataset.json        format, contract + version, obs_size, obs_source, teacher spec, conds, shard list
         shard_<prefix>_<k>.npz
-            obs          float32 [F, OBS_SIZE]   contract.build_obs of the ESTIMATOR output
+            obs          float32 [F, obs_size]   contract.build_obs of the ESTIMATOR output (v3: 76, v1/v2: 74)
             act_teacher  float32 [F, 2]          what the teacher would do ([steer, long])
             act_exec     float32 [F, 2]          what was executed (BC: = teacher; DAgger: the student / mix)
             ep           int32   [F]             episode id (unique within the dataset)
@@ -44,15 +44,17 @@ class DatasetWriter:
     """Buffers frames and writes a shard when an episode ends with >= shard_frames buffered."""
 
     def __init__(self, root, teacher: str, obs_source: str, prefix: str = "s", shard_frames: int = 50000,
-                 extra: dict | None = None):
+                 extra: dict | None = None, version: int = C.CONTRACT_VERSION):
+        """version: always CONTRACT_VERSION for recordings; 2 only for tests of v2 compatibility (74 inputs)."""
         if not obs_source.startswith(C.OBS_SOURCE_PREFIX):
             raise ValueError(f"obs_source must be '{C.OBS_SOURCE_PREFIX}<spec>'")
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.prefix = str(prefix)
         self.shard_frames = int(shard_frames)
-        self.header = {"format": FORMAT, "contract": C.CONTRACT, "contract_version": C.CONTRACT_VERSION,
-                       "obs_size": C.OBS_SIZE, "act_size": C.ACT_SIZE, "obs_layout": C.obs_layout_hash(),
+        self.n_obs = C.obs_size(version)
+        self.header = {"format": FORMAT, "contract": C.CONTRACT, "contract_version": int(version),
+                       "obs_size": self.n_obs, "act_size": C.ACT_SIZE, "obs_layout": C.obs_layout_hash(version),
                        "obs_source": obs_source, "teacher": teacher, "prefix": self.prefix, **(extra or {})}
         self.k = len(list(self.root.glob(f"shard_{self.prefix}_*.npz")))
         self._clear()
@@ -77,8 +79,8 @@ class DatasetWriter:
         if self._ep is None:
             raise RuntimeError("begin_episode() first")
         obs = np.asarray(obs, dtype=np.float32)
-        if obs.shape != (C.OBS_SIZE,):
-            raise ValueError(f"obs must be [{C.OBS_SIZE}]")
+        if obs.shape != (self.n_obs,):
+            raise ValueError(f"obs must be [{self.n_obs}]")
         self.obs.append(obs)
         self.a_t.append(np.asarray(act_teacher, dtype=np.float32).reshape(C.ACT_SIZE))
         self.a_e.append(np.asarray(act_exec, dtype=np.float32).reshape(C.ACT_SIZE))
@@ -183,13 +185,21 @@ def dataset_problems(meta: dict) -> list[str]:
         p.append(f"format '{meta.get('format')}' != '{FORMAT}'")
     if meta.get("contract") != C.CONTRACT:
         p.append(f"contract '{meta.get('contract')}' != '{C.CONTRACT}'")
-    if meta.get("contract_version") not in C.SUPPORTED_VERSIONS:      # v1 / v2: the same observation and labels
-        p.append(f"contract_version {meta.get('contract_version')} not in {C.SUPPORTED_VERSIONS}")
-    if meta.get("obs_size") != C.OBS_SIZE or meta.get("act_size") != C.ACT_SIZE:
-        p.append(f"sizes {meta.get('obs_size')}/{meta.get('act_size')} != {C.OBS_SIZE}/{C.ACT_SIZE}")
-    if meta.get("obs_layout") != C.obs_layout_hash():
-        p.append(f"obs_layout {meta.get('obs_layout')} != {C.obs_layout_hash()}")
+    ver = meta.get("contract_version")
+    if ver not in C.SUPPORTED_VERSIONS:      # v1 / v2: the same observation and labels; v3: + measured steering
+        p.append(f"contract_version {ver} not in {C.SUPPORTED_VERSIONS}")
+        ver = C.CONTRACT_VERSION
+    n = C.obs_size(ver)
+    if meta.get("obs_size") != n or meta.get("act_size") != C.ACT_SIZE:
+        p.append(f"sizes {meta.get('obs_size')}/{meta.get('act_size')} != {n}/{C.ACT_SIZE} (v{ver})")
+    if meta.get("obs_layout") != C.obs_layout_hash(ver):
+        p.append(f"obs_layout {meta.get('obs_layout')} != {C.obs_layout_hash(ver)} (v{ver})")
     return p
+
+
+def layout_version(meta: dict) -> int:
+    """The observation layout a dataset has: 3 for v3 (76 inputs), 2 for v1/v2 (74; their models export as v2)."""
+    return 3 if int(meta.get("contract_version", C.CONTRACT_VERSION)) >= 3 else 2
 
 
 @dataclass
@@ -208,11 +218,16 @@ class Dataset:
     def __len__(self) -> int:
         return int(self.obs.shape[0])
 
+    @property
+    def version(self) -> int:
+        """The contract version a model trained on this dataset is exported with (layout_version)."""
+        return layout_version(self.meta)
+
     def stats(self) -> tuple[np.ndarray, np.ndarray]:
         """Per-dimension mean and std of obs (std floored at 1e-3; the event one-hot keeps mean 0 / std 1)."""
         mean = self.obs.mean(axis=0, dtype=np.float64)
         std = np.maximum(self.obs.std(axis=0, dtype=np.float64), 1e-3)
-        ev = slice(C.OBS_EVENT_AT, C.OBS_SIZE)
+        ev = slice(C.OBS_EVENT_AT, C.OBS_EVENT_AT + len(C.EVENTS))
         mean[ev], std[ev] = 0.0, 1.0
         return mean, std
 

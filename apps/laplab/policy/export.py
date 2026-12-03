@@ -62,14 +62,14 @@ def _cpu(net: nn.Module) -> nn.Module:
 
 
 def export(net: nn.Module, path, mean, std, obs_source: str, extra: dict | None = None,
-           act_steer_rate: float = 0.0) -> Path:
-    """Writes the ONNX file with the contract metadata (v2: act_steer_rate, the steering slew limit the driver
-    applies, normalized steer / s, 0: none); returns its path."""
-    meta = C.onnx_metadata(obs_source, mean, std, extra, act_steer_rate=act_steer_rate)
+           act_steer_rate: float = 0.0, version: int = C.CONTRACT_VERSION) -> Path:
+    """Writes the ONNX file with the contract metadata (v2+: act_steer_rate, the steering slew limit the driver
+    applies, normalized steer / s, 0: none; version: the layout of mean/std, 2 for 74 inputs); returns its path."""
+    meta = C.onnx_metadata(obs_source, mean, std, extra, act_steer_rate=act_steer_rate, version=version)
     wrapper = Normalized(_cpu(net), mean, std).eval()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    dummy = torch.zeros(2, C.OBS_SIZE)
+    dummy = torch.zeros(2, C.obs_size(version))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         torch.onnx.export(wrapper, (dummy,), str(path), input_names=[C.ONNX_OBS], output_names=[C.ONNX_ACT],
@@ -86,8 +86,8 @@ def export(net: nn.Module, path, mean, std, obs_source: str, extra: dict | None 
     return path
 
 
-def random_obs(n: int, rng: np.random.Generator) -> np.ndarray:
-    """Observations in the contract's value ranges (for parity checks)."""
+def random_obs(n: int, rng: np.random.Generator, size: int = C.OBS_SIZE) -> np.ndarray:
+    """Observations in the contract's value ranges (for parity checks); size 74: the v1/v2 layout."""
     x = np.zeros((n, C.OBS_SIZE), dtype=np.float32)
     x[:, 0] = rng.uniform(0.0, 30.0, n)
     x[:, 1:5] = rng.normal(0.0, [0.5, 0.6, 3.0, 8.0], (n, 4))
@@ -99,7 +99,9 @@ def random_obs(n: int, rng: np.random.Generator) -> np.ndarray:
     pv[:, :, 2] = rng.normal(0.0, 0.05, (n, len(C.PREVIEW_M)))
     pv[:, :, 3:] = rng.uniform(0.5, 4.0, (n, len(C.PREVIEW_M), 2))
     x[np.arange(n), C.OBS_EVENT_AT + rng.integers(0, len(C.EVENTS), n)] = 1.0
-    return x
+    x[:, C.OBS_MEAS_AT] = rng.uniform(-1.0, 1.0, n)
+    x[:, C.OBS_MEAS_AT + 1] = rng.normal(0.0, 2.0, n)
+    return np.ascontiguousarray(x[:, :size])
 
 
 def parity(net: nn.Module, path, mean, std, extra_obs=None, seed: int = 0, tolerance: float = 1e-5,
@@ -113,14 +115,15 @@ def parity(net: nn.Module, path, mean, std, extra_obs=None, seed: int = 0, toler
     names = ([i.name for i in sess.get_inputs()], [o.name for o in sess.get_outputs()])
     shapes = ([i.shape for i in sess.get_inputs()], [o.shape for o in sess.get_outputs()])
     ok = names == ([C.ONNX_OBS], [C.ONNX_ACT])
-    ok &= shapes == ([["N", C.OBS_SIZE]], [["N", C.ACT_SIZE]])
+    meta = dict(sess.get_modelmeta().custom_metadata_map)
+    n_obs = C.obs_size(C.version_of(meta) or C.CONTRACT_VERSION)
+    ok &= shapes == ([["N", n_obs]], [["N", C.ACT_SIZE]])
     opset = max(o.version for o in onnx.load(str(path)).opset_import if o.domain in ("", "ai.onnx"))
     ok &= opset == C.ONNX_OPSET
-    meta = dict(sess.get_modelmeta().custom_metadata_map)
     problems = C.metadata_problems(meta)
     ok &= not problems
     rng = np.random.default_rng(seed)
-    batches = [random_obs(n, rng) for n in (1, 7, 256)]
+    batches = [random_obs(n, rng, n_obs) for n in (1, 7, 256)]
     if extra_obs is not None and len(extra_obs):
         batches.append(np.ascontiguousarray(extra_obs, dtype=np.float32))
     worst, total = 0.0, 0
