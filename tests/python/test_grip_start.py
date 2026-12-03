@@ -3,6 +3,7 @@ learning launch and the study report. Synthetic models and data only (dynenv def
 from __future__ import annotations
 
 import math
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -87,6 +88,71 @@ class TestGripPosterior(unittest.TestCase):
         for k in ("mu_hat", "mu_sd", "mu_low", "grip_end", "t_sure"):
             self.assertIn(k, s)
         self.assertLessEqual(s["mu_sd"], 0.21)                 # only the slow random walk (mpc_grip_q) adds to it
+
+
+class TestGripStore(unittest.TestCase):
+    """mpc_grip_store: the posterior kept between driver objects (drive.py builds one per episode) and days."""
+
+    def test_save_load_forget(self):
+        import tempfile
+
+        from mpc.driver import load_grip, save_grip
+        with tempfile.TemporaryDirectory() as d:
+            f = str(Path(d) / "sub" / "grip.json")
+            self.assertIsNone(load_grip(f, ("car", "acl", "s1"), 0.0, 0.01, 0.1, 0.04))     # no store yet
+            save_grip(f, ("car", "acl", "s1"), 1.06, 0.021 ** 2, 1000.0)
+            save_grip(f, ("car", "acl", "s1"), 1.07, 0.02 ** 2, 2000.0)                  # same key: replaced
+            mu, var, info = load_grip(f, ("car", "acl", "s1"), 2000.0, 0.01, 0.1, 0.04)
+            self.assertEqual((mu, info["runs"], info["other_session"]), (1.07, 2, False))
+            self.assertAlmostEqual(var, 0.02 ** 2)
+            # forgetting with time: + sd_h^2 per hour
+            mu, var, info = load_grip(f, ("car", "acl", "s1"), 2000.0 + 24 * 3600.0, 0.01, 0.1, 0.04)
+            self.assertAlmostEqual(var, 0.02 ** 2 + 0.01 ** 2 * 24)
+            self.assertAlmostEqual(info["hours"], 24.0)
+            # another session of the same car and track: the newest entry, plus the session sd
+            save_grip(f, ("car", "acl", "s0"), 0.9, 0.02 ** 2, 1500.0)
+            mu, var, info = load_grip(f, ("car", "acl", "s2"), 2000.0, 0.01, 0.1, 0.04)
+            self.assertEqual((mu, info["other_session"], info["session"]), (1.07, True, "s1"))
+            self.assertAlmostEqual(var, 0.02 ** 2 + 0.1 ** 2)
+            # never above the prior's variance; other cars and tracks are never used
+            _, var, _ = load_grip(f, ("car", "acl", "s2"), 2000.0 + 1e7, 0.01, 0.1, 0.04)
+            self.assertEqual(var, 0.04)
+            self.assertIsNone(load_grip(f, ("car", "fsk", "s1"), 2000.0, 0.01, 0.1, 0.04))
+            self.assertIsNone(load_grip(f, ("other", "acl", "s1"), 2000.0, 0.01, 0.1, 0.04))
+            from mpc import driver as D
+            self.assertEqual(D.grip_store_path({"mpc_grip_store": 0.0}), "")
+            self.assertEqual(D.grip_store_path({"mpc_grip_store": f}), f)           # a path given as a string
+            old = os.environ.get("LAPLAB_GRIP_STORE")
+            os.environ["LAPLAB_GRIP_STORE"] = f                                      # bench params are numbers
+            try:
+                self.assertEqual(D.grip_store_path({"mpc_grip_store": 1.0}), f)
+            finally:
+                os.environ.pop("LAPLAB_GRIP_STORE") if old is None else os.environ.update(LAPLAB_GRIP_STORE=old)
+            Path(f).write_text("{broken", encoding="utf-8")
+            self.assertIsNone(load_grip(f, ("car", "acl", "s1"), 0.0, 0.01, 0.1, 0.04))   # unreadable = no store
+
+    def test_driver_saves_at_finish_and_next_driver_loads(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = str(Path(d) / "grip.json")
+            kw = dict(mpc_grip_bayes=1.0, mpc_grip_store=f, mpc_grip_session="s1", mpc_grip_car="car")
+            _, _, _, drv = _driver(**kw)
+            drv.stop_mode = True                     # never reached the MPC: nothing learned, nothing written
+            self.assertFalse(Path(f).exists())
+            drv.reset()
+            drv.t_mpc0 = 0.0
+            drv.post = [1.06, 0.021 ** 2, 1.04]
+            drv.stop_mode = True                     # past the finish
+            drv.post = [0.5, 0.04, 0.0]
+            drv.summary()                            # once per run: the finish value stays
+            _, _, _, nxt = _driver(**kw)
+            self.assertAlmostEqual(nxt.post[0], 1.06)
+            self.assertAlmostEqual(math.sqrt(nxt.post[1]), 0.021, places=3)
+            self.assertEqual(nxt.post[2], 0.0)        # the unsaturated bound is not carried
+            self.assertAlmostEqual(nxt.grip, 1.06 - 1.5 * math.sqrt(nxt.post[1]), places=4)
+            self.assertEqual(nxt.grip_loaded["session"], "s1")
+            _, _, _, new = _driver(**{**kw, "mpc_grip_session": "s2"})   # a new day: less trusted
+            self.assertAlmostEqual(new.post[1], 0.021 ** 2 + 0.1 ** 2, places=5)
 
 
 class TestTractionControl(unittest.TestCase):

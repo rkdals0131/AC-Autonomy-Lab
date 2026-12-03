@@ -92,6 +92,13 @@ DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance"
             "mpc_grip0": 1.0, "mpc_grip_bayes": 0.0, "mpc_grip_sigma0": 0.2, "mpc_grip_k": 1.5, "mpc_grip_r": 0.3,
             "mpc_grip_q": 0.01, "mpc_grip_probe": 0.0, "mpc_grip_probe_s": 8.0, "mpc_grip_sigma_done": 0.04,
             "mpc_grip_carry": 1.0,
+            # grip posterior kept between driver objects / runs / days: a JSON store keyed by car | track |
+            # session (grip_store_path); a stored entry is trusted less with the hours since it was written
+            # (sd mpc_grip_forget_h per sqrt(hour)) and once more from another session (sd mpc_grip_forget_session).
+            # Bench params are numbers: mpc_grip_store 1 = the default store (or a path, given as a string),
+            # mpc_grip_session a number (or a string); the car is LAPLAB_CAR or mpc_grip_car
+            "mpc_grip_store": 0.0, "mpc_grip_car": "", "mpc_grip_session": 0.0, "mpc_grip_forget_h": 0.01,
+            "mpc_grip_forget_session": 0.1,
             # traction control on the executed throttle (0 = off): cut when the largest wheel slip ratio passes
             # mpc_tc_slip (the car drives all four wheels; at low grip a full-throttle launch spins them for
             # seconds and the front loses its lateral force - the unknown-grip study's x0.7 DNFs)
@@ -140,6 +147,61 @@ def grip_at_least(mu: float, var: float, low: float) -> tuple[float, float]:
         return mu, var
     lam = math.exp(-0.5 * a * a) / math.sqrt(2 * math.pi) / max(1e-300, 0.5 * math.erfc(a / math.sqrt(2)))
     return mu + sd * lam, var * max(1e-4, 1.0 + a * lam - lam * lam)
+
+
+GRIP_STORE = REPO / "data" / "grip" / "grip_store.json"     # gitignored local data root
+
+
+def grip_store_path(p: dict) -> str:
+    """mpc_grip_store: a path (string), or a number > 0 for LAPLAB_GRIP_STORE / the default store; "" / 0 = off."""
+    v = p.get("mpc_grip_store", 0.0)
+    if isinstance(v, str):
+        return v
+    return str(os.environ.get("LAPLAB_GRIP_STORE") or GRIP_STORE) if float(v or 0.0) > 0 else ""
+
+
+def grip_key(car: str, track: str, session: str) -> str:
+    return f"{car}|{track}|{session}"
+
+
+def load_grip(path: str, parts: tuple[str, str, str], now: float, sd_per_sqrt_h: float, sd_session: float,
+              var_max: float) -> tuple[float, float, dict] | None:
+    """(mean, variance, info) from a grip store, or None. The entry of this car | track | session if there is
+    one, else the newest of this car | track from another session (variance + sd_session^2). Forgetting: the
+    variance grows by sd_per_sqrt_h^2 per hour since the entry was written; never above var_max (the prior)."""
+    try:
+        store = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    car, track, session = parts
+    e = store.get(grip_key(car, track, session))
+    other = e is None
+    if other:
+        same = [v for k, v in store.items() if isinstance(v, dict) and k.startswith(f"{car}|{track}|")]
+        if not same:
+            return None
+        e = max(same, key=lambda v: float(v.get("t_wall", 0.0)))
+    hours = max(0.0, now - float(e.get("t_wall", now))) / 3600.0
+    var = float(e["var"]) + sd_per_sqrt_h ** 2 * hours + (sd_session ** 2 if other else 0.0)
+    info = {"mu": float(e["mu"]), "sd_stored": round(math.sqrt(float(e["var"])), 4), "hours": round(hours, 3),
+            "other_session": other, "session": e.get("session", ""), "runs": int(e.get("runs", 0))}
+    return float(e["mu"]), float(min(var, var_max)), info
+
+
+def save_grip(path: str, parts: tuple[str, str, str], mu: float, var: float, now: float) -> None:
+    """Write one entry (read, update, replace: a crash never leaves half a file)."""
+    f = Path(path)
+    try:
+        store = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        store = {}
+    k = grip_key(*parts)
+    runs = int((store.get(k) or {}).get("runs", 0)) + 1
+    store[k] = {"mu": round(mu, 5), "var": round(var, 8), "t_wall": now, "session": parts[2], "runs": runs}
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(store, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, f)
 
 
 def fitted(dyn: dict, cache: bool = True, speed_grip: bool = False) -> StParams:
@@ -304,6 +366,14 @@ class MpcDriver:
         self.cfg0 = self.cfg
         self.stop_mode = False
         self.post = None                  # grip posterior [mean, variance, best unsaturated bound] (mpc_grip_bayes)
+        self.grip_loaded = None
+        if float(p["mpc_grip_bayes"]) > 0 and grip_store_path(p):
+            got = load_grip(grip_store_path(p), self._grip_key_parts(), time.time(),
+                            float(p["mpc_grip_forget_h"]), float(p["mpc_grip_forget_session"]),
+                            float(p["mpc_grip_sigma0"]) ** 2)
+            if got is not None:
+                mu, var, self.grip_loaded = got
+                self.post = [mu, var, 0.0]   # the unsaturated bound is a fact of one run: not carried
         self.ay_cap1 = np.stack([self.ay_tab[0], [model_st.steady_ay_max(st, float(v), st.apk_f, st.apk_r, 1.0)
                                                   for v in self.ay_tab[0]]])   # lateral limit at grip 1, full slip
         if self.own_solver and float(p["mpc_rearm_max"]) > 0:
@@ -351,6 +421,7 @@ class MpcDriver:
         if self.post is None or not (float(p["mpc_grip_bayes"]) > 0 and float(p["mpc_grip_carry"]) > 0):
             self.post = [float(p["mpc_grip0"]), float(p["mpc_grip_sigma0"]) ** 2, 0.0]
         self.t_mpc0 = None
+        self.grip_saved = False
         self.tc_cut = 0.0
         self.t_sure = None                # time into the run when the grip sd first reached mpc_grip_sigma_done
         self.grip = self._mu_cmd(0.0) if float(p["mpc_grip_bayes"]) > 0 else float(p["mpc_grip0"])
@@ -456,6 +527,26 @@ class MpcDriver:
         self._stop = bool(v)
         if hasattr(self, "trim"):
             self.trim.stop_mode = bool(v)
+        if v:                              # past the finish: what this run learned about the grip is kept
+            self.save_grip()
+
+    def _grip_key_parts(self) -> tuple[str, str, str]:
+        p = self.params
+        track = getattr(self.course, "track_id", "") or getattr(getattr(self.course, "geo", None), "track_id", "")
+        car = str(p.get("mpc_grip_car") or os.environ.get("LAPLAB_CAR", "") or "car")
+        ses = p.get("mpc_grip_session", "")
+        ses = ses if isinstance(ses, str) else f"{float(ses):g}"
+        return car, str(track or "unknown"), ses
+
+    def save_grip(self) -> None:
+        """Write the grip posterior to mpc_grip_store (once per run; at the finish, or from summary())."""
+        p = getattr(self, "params", None)
+        if (p is None or getattr(self, "grip_saved", True) or self.post is None or float(p["mpc_grip_bayes"]) <= 0
+                or not grip_store_path(p) or getattr(self, "t_mpc0", None) is None):
+            return
+        self.grip_saved = True
+        save_grip(grip_store_path(p), self._grip_key_parts(), float(self.post[0]), float(self.post[1]),
+                  time.time())
 
     # drive.py calls commit_executed(cmd) on a shadow that has external_commit: the MPC then starts its next plan
     # from the command the car really got (delta, Fx in x0; the internal estimator's history), not its own
@@ -843,6 +934,7 @@ class MpcDriver:
 
     # ------------------------------------------------------------------ diagnostics
     def summary(self) -> dict:
+        self.save_grip()
         fr = [f for f in self.frames if f["mode"] not in ("launch", "stop")]
         if not fr:
             return {"frames": 0}
@@ -867,6 +959,7 @@ class MpcDriver:
                 "grip_end": round(float(self.grip), 4), "mu_hat": round(float(self.post[0]), 4),
                 "mu_sd": round(math.sqrt(self.post[1]), 4), "mu_low": round(float(self.post[2]), 4),
                 "t_sure": None if self.t_sure is None else round(float(self.t_sure), 2),
+                "grip_loaded": self.grip_loaded,
                 "tc_share": round(float(np.mean([1.0 if f.get("tc") else 0.0 for f in self.frames])), 4)}
 
 
