@@ -614,7 +614,9 @@ class EstimatedDriver:
     By default act() commits the inner driver's own command to the estimator (it is the command that gets
     executed). A shadow driver's command is NOT executed: with external_commit=True act() leaves the commit to
     the caller, which calls commit_executed(cmd) with the command that was actually sent (drive.py does this),
-    so the estimator's command history matches what the car did. last_seen: the estimate of the last act()."""
+    so the estimator's command history matches what the car did. commit_executed is also forwarded to an inner
+    driver that has its own (e.g. mpc.driver.MpcDriver with an internal estimator): it then plans from the command
+    that was really executed, not its own. last_seen: the estimate of the last act()."""
 
     def __init__(self, inner, estimator: StateEstimator, external_commit: bool = False):
         self.inner, self.est = inner, estimator
@@ -623,6 +625,9 @@ class EstimatedDriver:
 
     def commit_executed(self, cmd: Command) -> None:
         self.est.commit(cmd)
+        inner = getattr(self.inner, "commit_executed", None)   # the inner itself, not this class's __getattr__
+        if callable(inner):
+            inner(cmd)
 
     @property
     def stop_mode(self):
