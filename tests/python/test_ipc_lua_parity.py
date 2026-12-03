@@ -53,6 +53,8 @@ CONST_PAIRS = {
     "kAxisSteer": "AXIS_STEER",
     "kAxisPedals": "AXIS_PEDALS",
     "kAxisGear": "AXIS_GEAR",
+    "kCmdFlagStampProducerClock": "CMD_FLAG_STAMP_PRODUCER_CLOCK",
+    "kSimReqFlagStampProducerClock": "SIMREQ_FLAG_STAMP_PRODUCER_CLOCK",
     "kMagicSimCmdRequest": "MAGIC_SIMCMD_REQUEST",
     "kMagicSimCmdAck": "MAGIC_SIMCMD_ACK",
     "kSimCmdAbiVersion": "SIMCMD_ABI_VERSION",

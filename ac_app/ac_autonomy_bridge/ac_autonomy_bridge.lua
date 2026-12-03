@@ -45,6 +45,9 @@ local function nowQpcNs()
   end
   return math.floor(os.preciseClock() * 1e9)
 end
+-- Host stamps in our clock may be up to this far in the future (relay offset estimate jitter) before
+-- they count as made for another clock origin (same value as ac_core::kStampFutureToleranceMs).
+local STAMP_FUTURE_TOLERANCE_MS = 50.0
 
 -- Open / create shared memory files (CSP automatically maps them in Local\ session namespace).
 local stateMm = ac.writeMemoryMappedFile(ipc.SHM_STATE_NAME, ipc.STATE_LAYOUT, true)
@@ -454,6 +457,7 @@ local function processDriveCommands(dt)
   local seq = tonumber(controlMm.sequence) or 0
   local sentQpc = tonumber(controlMm.sent_qpc_ns) or 0
   local leaseMs = tonumber(controlMm.lease_timeout_ms) or 200
+  local cmdFlags = tonumber(controlMm.cmd_flags) or 0
   local ownerHash = tonumber(controlMm.owner_hash) or 0
   local steerNorm = tonumber(controlMm.steer_norm) or 0.0
   local throttle = tonumber(controlMm.throttle) or 0.0
@@ -496,11 +500,17 @@ local function processDriveCommands(dt)
     latchedEpoch = nil -- a new arm request (different epoch) clears the latch
   end
 
-  -- Watchdog check (both QPC age when available and local arrival delta)
+  -- Watchdog check: local arrival delta, and the age of the host's write stamp. The relay stamps
+  -- sent_qpc_ns in OUR clock (nowQpcNs, mapped from its QPC via our state qpc_ns) and sets
+  -- CMD_FLAG_STAMP_PRODUCER_CLOCK; CSP blocks ffi.C, so we have no QPC and an unflagged (host QPC)
+  -- stamp can only be aged when QPC works here. A stamp clearly in the future was made for another
+  -- clock origin (e.g. before a script reload): treat it as stale.
   local ageMs = (nowLocal - lastCmdRecvTime) * 1000.0
-  if qpcScaleToNs > 0.0 and sentQpc > 0 then
-    local qpcAgeMs = (nowQpcNs() - sentQpc) * 1e-6
-    if qpcAgeMs > ageMs then ageMs = qpcAgeMs end
+  local stampOwnClock = bit.band(cmdFlags, ipc.CMD_FLAG_STAMP_PRODUCER_CLOCK) ~= 0
+  if sentQpc > 0 and (stampOwnClock or qpcScaleToNs > 0.0) then
+    local stampAgeMs = (nowQpcNs() - sentQpc) * 1e-6
+    if stampAgeMs < -STAMP_FUTURE_TOLERANCE_MS then stampAgeMs = math.huge end
+    if stampAgeMs > ageMs then ageMs = stampAgeMs end
   end
   if ageMs > math.max(50, leaseMs) then
     releaseControls(ipc.DISARM_TIMEOUT)

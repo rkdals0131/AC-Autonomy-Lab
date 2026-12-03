@@ -5,6 +5,7 @@
 #include "coord_frames.hpp"
 #include "depth_lidar.hpp"
 #include "gpu_texture_reader.hpp"
+#include "producer_clock.hpp"
 #include "sensor_synthesizer.hpp"
 #include "sim_cmd_shm.hpp"
 #include "sim_command_util.hpp"
@@ -55,7 +56,37 @@
 #include <unordered_map>
 #include <vector>
 
+#include <timeapi.h>
+
 namespace {
+
+// Windows wakes timers only at the system timer resolution (default 15.6 ms), whatever period the
+// rclcpp wall timer asks for: the relay then saw a new game frame 0-16 ms late (lat_game2: observation
+// age median 9.1 ms, p90 15.3 ms). Request 1 ms for the lifetime of the process, and opt out of the
+// Windows 11 power throttling that may ignore the request for background processes.
+class TimerResolutionGuard {
+public:
+    explicit TimerResolutionGuard(UINT period_ms) : period_ms_(period_ms) {
+#if defined(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)
+        PROCESS_POWER_THROTTLING_STATE pt{};
+        pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        pt.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        pt.StateMask = 0;  // 0 = do not ignore this process's timer-resolution request
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof(pt));
+#endif
+        active_ = timeBeginPeriod(period_ms_) == TIMERR_NOERROR;
+    }
+    ~TimerResolutionGuard() {
+        if (active_) timeEndPeriod(period_ms_);
+    }
+    TimerResolutionGuard(const TimerResolutionGuard&) = delete;
+    TimerResolutionGuard& operator=(const TimerResolutionGuard&) = delete;
+    bool active() const { return active_; }
+
+private:
+    UINT period_ms_;
+    bool active_ = false;
+};
 
 std::string read_cstr(const char* buf, size_t max_len) {
     size_t n = 0;
@@ -239,16 +270,22 @@ public:
         publish_sensors_config_json();
         push_sensor_rig_to_shm(true);
 
-        const auto period_ms = std::chrono::milliseconds(
-            std::max<int>(5, static_cast<int>(1000.0 / std::max(10.0, publish_hz_))));
-        timer_ = create_wall_timer(period_ms, [this]() { on_tick(); });
+        // Poll the state mapping at poll_hz (default 1 kHz; needs the 1 ms timer resolution set in main)
+        // and publish a new game frame as soon as it is seen. publish_hz caps the publish rate: a frame
+        // that arrives sooner than 0.9/publish_hz after the last published one waits for a later poll
+        // (0.9: frame-time jitter at a game rate equal to publish_hz must not delay frames).
+        const auto poll_period = std::chrono::microseconds(
+            static_cast<int64_t>(1e6 / std::clamp(poll_hz_, 50.0, 4000.0)));
+        min_publish_interval_ns_ = publish_hz_ > 0.0 ? static_cast<uint64_t>(0.9e9 / publish_hz_) : 0;
+        timer_ = create_wall_timer(poll_period, [this]() { on_tick(); });
 
         RCLCPP_INFO(
             get_logger(),
-            "ac_relay ready | preset=%s | tracks_dir=%s | publish_hz=%.0f",
+            "ac_relay ready | preset=%s | tracks_dir=%s | publish_hz=%.0f (cap) | poll_hz=%.0f",
             preset_.preset_id.c_str(),
             tracks_dir_.string().c_str(),
-            publish_hz_);
+            publish_hz_,
+            poll_hz_);
     }
 
 private:
@@ -285,6 +322,7 @@ private:
             tracks_dir_ = j.value("tracks_dir", tracks_dir_.string());
             gt_localization_tf_ = j.value("gt_localization_tf", true);
             publish_hz_ = j.value("publish_hz", 100.0);
+            poll_hz_ = j.value("poll_hz", 1000.0);
             max_command_age_ms_ = j.value("max_command_age_ms", 50.0);
             lease_timeout_ms_ = j.value("lease_timeout_ms", 200u);
             enable_gpu_cameras_ = j.value("enable_gpu_cameras", true);
@@ -763,7 +801,9 @@ private:
         ctl->axes_mask = msg.axes != 0 ? msg.axes : armed_axes_;
         ctl->epoch = msg.epoch;
         ctl->sequence = msg.sequence;
-        ctl->sent_qpc_ns = now_ns;
+        const auto [stamp_ns, stamp_flags] = producer_stamp(now_ns);
+        ctl->sent_qpc_ns = stamp_ns;
+        ctl->cmd_flags = stamp_flags ? ac_ipc::kCmdFlagStampProducerClock : 0u;
         ctl->lease_timeout_ms = lease_timeout_ms_;
         ctl->owner_hash = ac_win::fnv1a_hash(msg.owner);
         ctl->steer_norm = std::clamp(msg.steering, -1.0f, 1.0f);
@@ -910,7 +950,11 @@ private:
 
         const uint64_t id = sim_next_id_++;
         r.command_id = id;
-        r.sent_qpc_ns = now_ns;
+        {
+            const auto [stamp_ns, stamp_flags] = producer_stamp(now_ns);
+            r.sent_qpc_ns = stamp_ns;
+            r.req_flags = stamp_flags ? ac_ipc::kSimReqFlagStampProducerClock : 0u;
+        }
         ac_win::write_simcmd_request(shm, r, sim_req_seq_);
 
         const uint64_t grace_ms = restart ? 15000u : 5000u;
@@ -928,7 +972,9 @@ private:
         ac_ipc::AcSimCmdShm r{};
         r.command_id = id;
         r.command = static_cast<uint32_t>(ac_ipc::SimCommand::None);
-        r.sent_qpc_ns = ac_win::now_qpc_ns();
+        const auto [stamp_ns, stamp_flags] = producer_stamp(ac_win::now_qpc_ns());
+        r.sent_qpc_ns = stamp_ns;
+        r.req_flags = stamp_flags ? ac_ipc::kSimReqFlagStampProducerClock : 0u;
         ac_win::write_simcmd_request(simcmd_shm_.get(), r, sim_req_seq_);
     }
 
@@ -1018,23 +1064,59 @@ private:
         }
     }
 
-    void on_tick() {
-        push_sensor_rig_to_shm(false);
-        poll_sim_command(ac_win::now_qpc_ns());
+    // Command stamp in the producer's clock (see producer_clock.hpp); host QPC and no flag until the
+    // first state frame of the current producer session was seen.
+    std::pair<uint64_t, bool> producer_stamp(uint64_t host_ns) {
+        std::lock_guard<std::mutex> lk(clock_mtx_);
+        const uint64_t p = producer_clock_.to_producer(host_ns);
+        if (p == 0) return {host_ns, false};
+        return {p, true};
+    }
 
-        ac_ipc::AcStateShm st{};
-        if (!ac_win::read_state_seqlock(state_shm_.get(), st)) {
+    void on_tick() {
+        const uint64_t tick_ns = ac_win::now_qpc_ns();
+        // Housekeeping at <= 100 Hz; the state mapping is polled every tick.
+        if (tick_ns - last_housekeeping_ns_ >= 10000000ULL) {
+            last_housekeeping_ns_ = tick_ns;
+            push_sensor_rig_to_shm(false);
+            poll_sim_command(tick_ns);
+        }
+
+        // Cheap peek first: the producer bumps seq_begin on every write, so an unchanged counter means
+        // no new frame and the full seqlock copy can be skipped (most 1 kHz polls).
+        const auto* shm = state_shm_.get();
+        if (!shm) return;
+        const uint64_t seq_now = *static_cast<const volatile uint64_t*>(&shm->seq_begin);
+        if (seq_now == last_state_seq_ && last_frame_index_ != 0 && last_frame_index_ == last_seen_frame_index_) {
             return;
         }
+        ac_ipc::AcStateShm st{};
+        if (!ac_win::read_state_seqlock(shm, st)) {
+            return;
+        }
+        last_state_seq_ = seq_now;
+        const uint64_t read_ns = ac_win::now_qpc_ns();
         if (st.session_id != active_session_id_) {
             active_session_id_ = st.session_id;
             last_frame_index_ = 0;
+            last_seen_frame_index_ = 0;
             synth_->reset();
             for (auto& cp : cam_pubs_) cp.last_frame_id = 0;
             RCLCPP_INFO(get_logger(), "Connected to AC producer PID=%u session=%llu",
                         st.producer_pid, static_cast<unsigned long long>(st.session_id));
         }
+        if (st.frame_index != last_seen_frame_index_) {
+            // First sight of this frame: (read time - producer write stamp) = clock offset + read lag.
+            last_seen_frame_index_ = st.frame_index;
+            std::lock_guard<std::mutex> lk(clock_mtx_);
+            producer_clock_.observe(st.session_id, read_ns, st.qpc_ns);
+        }
         if (st.frame_index == last_frame_index_) return;
+        if (min_publish_interval_ns_ > 0 && last_publish_ns_ != 0 &&
+            read_ns - last_publish_ns_ < min_publish_interval_ns_) {
+            return;  // publish_hz cap: publish the newest frame on a later poll
+        }
+        last_publish_ns_ = read_ns;
         last_frame_index_ = st.frame_index;
         last_sim_us_ = st.paused_sim_time_us;
         last_state_ = st;
@@ -1287,7 +1369,15 @@ private:
     std::filesystem::path tracks_dir_;
     bool auto_match_car_preset_ = true;
     bool gt_localization_tf_ = true;
-    double publish_hz_ = 100.0;
+    double publish_hz_ = 100.0;   // publish-rate cap
+    double poll_hz_ = 1000.0;     // state-mapping poll rate
+    uint64_t min_publish_interval_ns_ = 0;
+    uint64_t last_publish_ns_ = 0;
+    uint64_t last_housekeeping_ns_ = 0;
+    uint64_t last_seen_frame_index_ = 0;
+    uint64_t last_state_seq_ = 0;
+    std::mutex clock_mtx_;
+    ac_core::ProducerClock producer_clock_;
     double max_command_age_ms_ = 50.0;
     uint32_t lease_timeout_ms_ = 200;
     bool enable_gpu_cameras_ = true;
@@ -1384,6 +1474,10 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--config") {
             cfg_path = argv[i + 1];
         }
+    }
+    const TimerResolutionGuard timer_resolution(1);
+    if (!timer_resolution.active()) {
+        RCLCPP_WARN(rclcpp::get_logger("ac_relay"), "timeBeginPeriod(1) failed: state polling runs at the default timer resolution");
     }
     try {
         auto node = std::make_shared<AcRelayNode>(cfg_path);

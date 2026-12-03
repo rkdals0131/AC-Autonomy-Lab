@@ -183,6 +183,7 @@ local function readRequest()
   local r = {
     id = tonumber(mm.command_id) or 0,
     sentQpc = tonumber(mm.sent_qpc_ns) or 0,
+    reqFlags = tonumber(mm.req_flags) or 0,
     command = tonumber(mm.command) or 0,
     pos = VEC3(mm.target_pos_ac[0], mm.target_pos_ac[1], mm.target_pos_ac[2]),
     dir = VEC3(mm.target_dir_ac[0], mm.target_dir_ac[1], mm.target_dir_ac[2]),
@@ -302,8 +303,13 @@ local function startCommand(req)
   receivedId = req.id
   dirty = true
   local sim = ctx.sim
-  if ctx.qpcAvailable() and req.sentQpc > 0 then
+  -- The relay stamps sent_qpc_ns in our clock (ctx.nowQpcNs) and flags it; an unflagged stamp is host
+  -- QPC, comparable only when QPC works here (it does not in CSP). A stamp far in the future was made
+  -- for another clock origin: stale.
+  local stampOwnClock = bit.band(req.reqFlags or 0, ipc.SIMREQ_FLAG_STAMP_PRODUCER_CLOCK) ~= 0
+  if req.sentQpc > 0 and (stampOwnClock or ctx.qpcAvailable()) then
     local ageMs = (ctx.nowQpcNs() - req.sentQpc) * 1e-6
+    if ageMs < -50 then ageMs = 1e9 end -- finite: formatted with %d below
     if ageMs > STALE_REQUEST_MS then
       return finish(req, ipc.SIMRES_REJECTED, 0, string.format('stale request (%d ms old)', math.floor(ageMs)))
     end

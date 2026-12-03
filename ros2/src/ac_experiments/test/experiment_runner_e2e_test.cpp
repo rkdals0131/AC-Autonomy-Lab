@@ -96,7 +96,7 @@ struct Stack {
     std::filesystem::path session_dir;
 
     bool start(const std::string& mock_args, const std::string& session) {
-        const auto lib = kRoot / "ros2" / "install" / "lib";
+        const auto lib = std::filesystem::path(AC_INSTALL_LIB);  // this build's install prefix
         const auto mock_exe = lib / "ac_relay" / "mock_ac.exe";
         const auto relay_exe = lib / "ac_relay" / "ac_relay.exe";
         const auto runner_exe = lib / "ac_experiments" / "experiment_runner.exe";

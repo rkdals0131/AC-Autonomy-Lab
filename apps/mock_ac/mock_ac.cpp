@@ -10,6 +10,7 @@
 
 #include "ac_ipc_layout.hpp"
 #include "coord_frames.hpp"
+#include "producer_clock.hpp"
 #include "sim_cmd_shm.hpp"
 #include "sim_command_util.hpp"
 #include "track_loader.hpp"
@@ -46,7 +47,41 @@ struct Options {
     double freeze_after_s = -1.0; // stop publishing frames (simulated hang) after this wall time
     bool no_simcmd = false;       // behave like an old bridge without the sim-command channel
     bool force_shared = false;    // run even if another live producer owns the mappings
+    // Emulate the in-game Lua clock: CSP blocks ffi.C, so the app has no QPC and its nowQpcNs() is
+    // os.preciseClock() * 1e9, whose origin is the AC process start. qpc_ns / heartbeats are then written
+    // in that clock and only stamps flagged as producer-clock can be aged (like the Lua app).
+    bool lua_clock = false;
+    uint64_t lua_clock_origin_ns = 0;  // host QPC ns of the emulated clock's origin (0 = mock start);
+                                       // pass the same value to a restarted mock = a Lua script reload
+    // Write frames at exactly --hz on absolute deadlines (high-resolution waitable timer + short spin),
+    // like the game's FPS limiter. The default sleep_for(dt) rounds up to the 15.6 ms system tick, so
+    // frames land on the same tick the relay's timer wakes on, which hides the relay's poll latency.
+    bool precise_rate = false;
 };
+
+// Waits until the host QPC reaches deadline_ns: a high-resolution waitable timer for the bulk, then a
+// short spin (sub-0.1 ms accuracy without changing the process timer resolution).
+void wait_until_qpc(HANDLE hr_timer, uint64_t deadline_ns) {
+    for (;;) {
+        const uint64_t now = ac_win::now_qpc_ns();
+        if (now >= deadline_ns) return;
+        const uint64_t left = deadline_ns - now;
+        if (left > 1500000ULL) {
+            const uint64_t sleep_ns = left - 1000000ULL;
+            if (hr_timer) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -static_cast<LONGLONG>(sleep_ns / 100ULL);  // relative, 100 ns units
+                if (SetWaitableTimer(hr_timer, &due, 0, nullptr, nullptr, FALSE)) {
+                    WaitForSingleObject(hr_timer, INFINITE);
+                    continue;
+                }
+            }
+            Sleep(static_cast<DWORD>(sleep_ns / 1000000ULL));
+        } else {
+            YieldProcessor();
+        }
+    }
+}
 
 // PID of a live process currently publishing on the state mapping (0 = none / not alive / not ours).
 // Returns the producer's PID if another live producer writes the State mapping, kLiveUnknownPid if
@@ -128,7 +163,22 @@ int main(int argc, char** argv) {
         else if (a == "--freeze-after-s" && i + 1 < argc) opt.freeze_after_s = std::stod(argv[++i]);
         else if (a == "--no-simcmd") opt.no_simcmd = true;
         else if (a == "--force-shared") opt.force_shared = true;
+        else if (a == "--lua-clock") opt.lua_clock = true;
+        else if (a == "--precise-rate") opt.precise_rate = true;
+        else if (a == "--lua-clock-origin-ns" && i + 1 < argc) {
+            opt.lua_clock = true;
+            opt.lua_clock_origin_ns = std::stoull(argv[++i]);
+        }
     }
+    if (opt.lua_clock && opt.lua_clock_origin_ns == 0) opt.lua_clock_origin_ns = ac_win::now_qpc_ns();
+    // The producer's own clock (what the Lua app's nowQpcNs() returns); the emulated Lua clock starts at 1 s.
+    auto producer_now = [&]() -> uint64_t {
+        const uint64_t host = ac_win::now_qpc_ns();
+        if (!opt.lua_clock) return host;
+        const int64_t t = static_cast<int64_t>(host - opt.lua_clock_origin_ns) + 1000000000LL;
+        return t > 1 ? static_cast<uint64_t>(t) : 1;
+    };
+    const bool qpc_available = !opt.lua_clock;
 
     ac_core::TrackMap track{};
     std::string err;
@@ -285,6 +335,16 @@ int main(int argc, char** argv) {
         }
     };
 
+    HANDLE hr_timer = nullptr;
+    if (opt.precise_rate) {
+#if defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+        hr_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
+        if (!hr_timer) hr_timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }
+    const uint64_t dt_ns = static_cast<uint64_t>(dt * 1e9);
+    uint64_t next_frame_ns = ac_win::now_qpc_ns() + dt_ns;
+
     while (!g_stop) {
         const double wall_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_wall).count();
         if (opt.duration_s > 0.0 && wall_elapsed >= opt.duration_s) break;
@@ -294,6 +354,7 @@ int main(int argc, char** argv) {
             continue;
         }
         const uint64_t now_ns = ac_win::now_qpc_ns();
+        const uint64_t pnow_ns = producer_now();
         const double sim_s = static_cast<double>(sim_us) * 1e-6;
 
         // ---- Sim commands (before drive processing, like the Lua app) ----
@@ -334,7 +395,11 @@ int main(int argc, char** argv) {
                     rq.command != static_cast<uint32_t>(ac_ipc::SimCommand::None)) {
                     received_id = rq.command_id;
                     dirty = true;
-                    const double age_ms = now_ns > rq.sent_qpc_ns ? (now_ns - rq.sent_qpc_ns) * 1e-6 : 0.0;
+                    // Same rule as sim_commands.lua startCommand.
+                    const bool own_clock = (rq.req_flags & ac_ipc::kSimReqFlagStampProducerClock) != 0;
+                    const double age_ms = (rq.sent_qpc_ns > 0 && (own_clock || qpc_available))
+                                              ? std::min(ac_core::stamp_age_ms(pnow_ns, rq.sent_qpc_ns), 1e9)
+                                              : 0.0;
                     const auto cmd = static_cast<ac_ipc::SimCommand>(rq.command);
                     const uint32_t avail = all_api & ~opt.missing_api;
                     auto reject = [&](uint32_t res, uint32_t api, const std::string& msg) {
@@ -426,7 +491,7 @@ int main(int argc, char** argv) {
                 ack.producer_pid = pid;
                 ack.capability_mask = all_api & ~opt.missing_api;
                 ack.session_id = session_id;
-                ack.heartbeat_qpc_ns = now_ns;
+                ack.heartbeat_qpc_ns = pnow_ns;
                 ack.physics_allowed = opt.physics_not_allowed ? 0 : 1;
                 ack.reset_allowed = opt.reset_not_allowed ? 0 : 1;
                 ack.received_command_id = received_id;
@@ -480,9 +545,12 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (!latched_now) {
+                        // Same rule as ac_autonomy_bridge.lua: local arrival age, and the host stamp's age when
+                        // it is in our clock (flag) or we have QPC.
                         double age_ms = static_cast<double>(now_ns - last_cmd_recv_ns) * 1e-6;
-                        if (copy.sent_qpc_ns > 0 && now_ns > copy.sent_qpc_ns) {
-                            age_ms = std::max(age_ms, static_cast<double>(now_ns - copy.sent_qpc_ns) * 1e-6);
+                        const bool own_clock = (copy.cmd_flags & ac_ipc::kCmdFlagStampProducerClock) != 0;
+                        if (copy.sent_qpc_ns > 0 && (own_clock || qpc_available)) {
+                            age_ms = std::max(age_ms, ac_core::stamp_age_ms(pnow_ns, copy.sent_qpc_ns));
                         }
                         if (age_ms > std::max<uint32_t>(50, copy.lease_timeout_ms)) {
                             release(static_cast<uint32_t>(ac_ipc::DisarmReason::LeaseTimeout));
@@ -540,7 +608,7 @@ int main(int argc, char** argv) {
         st.flags = ac_ipc::kFlagPhysicsAvailable | (armed ? (ac_ipc::kFlagArmed | ac_ipc::kFlagOverrideActive) : 0u);
         st.session_id = session_id;
         st.frame_index = frame_idx;
-        st.qpc_ns = ac_win::now_qpc_ns();
+        st.qpc_ns = producer_now();
         st.sim_time_us = sim_us;
         st.paused_sim_time_us = sim_us;
         st.active_epoch = active_epoch;
@@ -598,7 +666,15 @@ int main(int argc, char** argv) {
         }
 
         ac_win::write_state_seqlock(state_shm.get(), st, state_seq);
-        std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(dt * 1e6)));
+        if (opt.precise_rate) {
+            wait_until_qpc(hr_timer, next_frame_ns);
+            next_frame_ns += dt_ns;
+            const uint64_t now = ac_win::now_qpc_ns();
+            if (now > next_frame_ns + dt_ns) next_frame_ns = now + dt_ns;  // fell behind: do not burst
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(dt * 1e6)));
+        }
     }
+    if (hr_timer) CloseHandle(hr_timer);
     return 0;
 }

@@ -2,26 +2,41 @@
 // Spawns mock_ac (FSK-2026-Skidpad, m17c) + ac_relay + baseline_driver_node (pose_source:=gnss_imu)
 // and verifies live IMU, RTK GNSS (35.292N, 126.574E), Wheel Odometry, Cone Detections, TF tree,
 // and closed-loop autonomous progress with bounded cross-track error.
+// Timing tests: relay publish latency (state write -> subscriber receive) against mock_ac at 60 Hz, and
+// the producer-clock command stamp (a stale command left in the control mapping is rejected by a
+// restarted producer that has no QPC, like the in-game Lua app; fresh commands are accepted).
+// Executables come from this build's install prefix (AC_INSTALL_LIB), so an alternate
+// --install-base never runs (or needs) the binaries of the main install.
 
 #include <gtest/gtest.h>
 
+#include "ac_ipc_layout.hpp"
 #include "coord_frames.hpp"
 #include "track_loader.hpp"
+#include "win_shm.hpp"
 
 #include <ac_msgs/msg/cone_array.hpp>
+#include <ac_msgs/msg/drive_command.hpp>
 #include <ac_msgs/msg/drive_state.hpp>
+#include <ac_msgs/msg/vehicle_state.hpp>
+#include <ac_msgs/srv/drive_control.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -58,24 +73,45 @@ struct ChildProc {
         return true;
     }
 
-    ~ChildProc() {
+    void stop() {
         if (running) {
             TerminateProcess(pi.hProcess, 0);
             WaitForSingleObject(pi.hProcess, 2000);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
+            running = false;
         }
     }
+
+    ~ChildProc() { stop(); }
 };
+
+std::filesystem::path install_lib() { return std::filesystem::path(AC_INSTALL_LIB); }
+
+// AC_E2E_RELAY_EXE overrides the relay under test (e.g. to measure an older build); default: this install.
+std::filesystem::path relay_exe_under_test() {
+    if (const char* p = std::getenv("AC_E2E_RELAY_EXE"); p && *p) return p;
+    return install_lib() / "ac_relay" / "ac_relay.exe";
+}
+
+// Each test runs its pair on its own shared-memory names (children inherit the environment).
+void use_shm_namespace(const char* ns) { SetEnvironmentVariableA("AC_AUTONOMY_SHM_NAMESPACE", ns); }
+
+double percentile(std::vector<double> v, double q) {
+    if (v.empty()) return std::nan("");
+    std::sort(v.begin(), v.end());
+    const size_t i = std::min(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size() - 1) + 0.5));
+    return v[i];
+}
 
 }  // namespace
 
 TEST(AcRelayE2E, SensorsAndClosedLoopGnssImuDrive) {
     const std::filesystem::path root = AC_LAB_ROOT;
-    const std::filesystem::path install_lib = root / "ros2" / "install" / "lib";
-    const auto mock_exe = install_lib / "ac_relay" / "mock_ac.exe";
-    const auto relay_exe = install_lib / "ac_relay" / "ac_relay.exe";
-    const auto driver_exe = install_lib / "ac_autonomy" / "baseline_driver_node.exe";
+    const std::filesystem::path lib = install_lib();
+    const auto mock_exe = lib / "ac_relay" / "mock_ac.exe";
+    const auto relay_exe = relay_exe_under_test();
+    const auto driver_exe = lib / "ac_autonomy" / "baseline_driver_node.exe";
 
     ASSERT_TRUE(std::filesystem::exists(mock_exe)) << "Missing " << mock_exe;
     ASSERT_TRUE(std::filesystem::exists(relay_exe)) << "Missing " << relay_exe;
@@ -86,6 +122,7 @@ TEST(AcRelayE2E, SensorsAndClosedLoopGnssImuDrive) {
     }
     ac_core::TrackMap skidpad{};
     ASSERT_TRUE(ac_core::find_and_load_track_map(root / "tracks", "FSK-2026-Skidpad", skidpad));
+    use_shm_namespace("e2e72");
 
     ChildProc mock_proc, relay_proc, driver_proc;
     ASSERT_TRUE(mock_proc.start(
@@ -198,6 +235,256 @@ TEST(AcRelayE2E, SensorsAndClosedLoopGnssImuDrive) {
         EXPECT_TRUE(saw_armed);
         EXPECT_GT(max_travel_m, 8.0);
         EXPECT_LT(max_cte_m, 1.0);
+    }
+    rclcpp::shutdown();
+}
+
+namespace {
+
+struct RelayPair {
+    ChildProc mock, relay;
+    std::filesystem::path root = AC_LAB_ROOT;
+
+    bool start_mock(const std::string& extra) {
+        const auto mock_exe = install_lib() / "ac_relay" / "mock_ac.exe";
+        return mock.start("\"" + mock_exe.string() + "\" --track FSK-2026-Skidpad --car m17c --tracks-dir \"" +
+                              (root / "tracks").string() + "\" " + extra,
+                          root.string());
+    }
+    bool start_relay() {
+        return relay.start("\"" + relay_exe_under_test().string() + "\" --config \"" +
+                               (root / "bridge" / "config" / "bridge.local.json").string() + "\"",
+                           root.string());
+    }
+};
+
+bool have_skidpad() {
+    return std::filesystem::exists(std::filesystem::path(AC_LAB_ROOT) / "tracks" / "FSK-2026-Skidpad.json");
+}
+
+bool have_relay_config() {
+    return std::filesystem::exists(std::filesystem::path(AC_LAB_ROOT) / "bridge" / "config" / "bridge.local.json");
+}
+
+}  // namespace
+
+// State written by the producer -> /ac/vehicle/state received here. The mock stamps every frame with
+// host QPC (AcStateShm.qpc_ns); at receive time the test reads the mapping and, if it still holds the
+// received frame (same sim time), age = receive QPC - qpc_ns. The mock writes at exactly 60 Hz
+// (--precise-rate, like the game's FPS limiter), so frames are not aligned with the system timer tick.
+// Before the 1 kHz poll + timeBeginPeriod(1) the relay woke every 15.6 ms (median ~8 ms); goal < 2 ms.
+TEST(AcRelayE2E, PublishLatencyAgainstMock) {
+    if (!have_skidpad()) GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed";
+    if (!have_relay_config()) GTEST_SKIP() << "bridge/config/bridge.local.json missing (pixi run configure)";
+    use_shm_namespace("e2e72lat");
+
+    ac_win::SharedMemory<ac_ipc::AcStateShm> state_shm;
+    std::string err;
+    ASSERT_TRUE(state_shm.open_or_create(ac_win::shm_name(ac_ipc::kShmNameState).c_str(), &err)) << err;
+
+    RelayPair pair;
+    ASSERT_TRUE(pair.start_mock("--hz 60 --precise-rate"));
+    ASSERT_TRUE(pair.start_relay());
+
+    std::vector<double> ages_ms, intervals_ms;
+    uint64_t last_recv_ns = 0;
+    int unmatched = 0;
+    std::mutex mtx;
+
+    int argc = 0;
+    rclcpp::init(argc, nullptr);
+    {
+        auto node = std::make_shared<rclcpp::Node>("e2e_latency");
+        auto sub = node->create_subscription<ac_msgs::msg::VehicleState>(
+            "/ac/vehicle/state", rclcpp::QoS(10).reliable(),
+            [&](const ac_msgs::msg::VehicleState::SharedPtr m) {
+                const uint64_t recv_ns = ac_win::now_qpc_ns();
+                ac_ipc::AcStateShm st{};
+                if (!ac_win::read_state_seqlock(state_shm.get(), st)) return;
+                const uint64_t stamp_us = static_cast<uint64_t>(m->header.stamp.sec) * 1000000ULL +
+                                          m->header.stamp.nanosec / 1000ULL;
+                std::lock_guard<std::mutex> lk(mtx);
+                if (last_recv_ns != 0) intervals_ms.push_back(static_cast<double>(recv_ns - last_recv_ns) * 1e-6);
+                last_recv_ns = recv_ns;
+                if (st.paused_sim_time_us != stamp_us || recv_ns < st.qpc_ns) {
+                    ++unmatched;  // a newer frame was already written: cannot attribute the write time
+                    return;
+                }
+                ages_ms.push_back(static_cast<double>(recv_ns - st.qpc_ns) * 1e-6);
+            });
+        rclcpp::executors::SingleThreadedExecutor exec;
+        exec.add_node(node);
+        std::thread spin([&]() { exec.spin(); });
+
+        // Discovery + warm-up, then measure.
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::lock_guard<std::mutex> lk(mtx);
+            if (ages_ms.size() >= 30) break;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            ages_ms.clear();
+            intervals_ms.clear();
+            unmatched = 0;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        exec.cancel();
+        spin.join();
+    }
+    rclcpp::shutdown();
+
+    std::lock_guard<std::mutex> lk(mtx);
+    const double med = percentile(ages_ms, 0.5);
+    std::printf("[latency] relay=%s\n[latency] n=%zu unmatched=%d age_ms p10=%.2f median=%.2f p90=%.2f max=%.2f | "
+                "recv interval median=%.2f ms\n",
+                relay_exe_under_test().string().c_str(), ages_ms.size(), unmatched, percentile(ages_ms, 0.1), med,
+                percentile(ages_ms, 0.9), percentile(ages_ms, 1.0), percentile(intervals_ms, 0.5));
+    ASSERT_GT(ages_ms.size(), 200u);  // 60 Hz for 5 s
+    EXPECT_LT(med, 2.0);
+}
+
+// A command left in the control mapping must not drive a producer that starts (or reloads its script)
+// after the lease: the relay stamps commands in the producer's clock (cmd_flags), so a producer without
+// QPC (mock --lua-clock = the in-game Lua app) can age them. Fresh commands are accepted before and after.
+TEST(AcRelayE2E, StaleCommandRejectedFreshAccepted) {
+    if (!have_skidpad()) GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed";
+    if (!have_relay_config()) GTEST_SKIP() << "bridge/config/bridge.local.json missing (pixi run configure)";
+    use_shm_namespace("e2e72lease");
+
+    ac_win::SharedMemory<ac_ipc::AcControlShm> control_shm;
+    std::string err;
+    ASSERT_TRUE(control_shm.open_or_create(ac_win::shm_name(ac_ipc::kShmNameControl).c_str(), &err)) << err;
+
+    // The emulated Lua clock keeps its origin across the mock restart, like os.preciseClock across a
+    // script reload inside one AC process.
+    const std::string mock_args = "--hz 60 --lua-clock-origin-ns " + std::to_string(ac_win::now_qpc_ns());
+    RelayPair pair;
+    ASSERT_TRUE(pair.start_mock(mock_args));
+    ASSERT_TRUE(pair.start_relay());
+
+    struct Obs {
+        bool armed;
+        uint32_t reason;
+        uint64_t epoch;
+    };
+    std::mutex mtx;
+    std::vector<Obs> obs;
+
+    int argc = 0;
+    rclcpp::init(argc, nullptr);
+    {
+        auto node = std::make_shared<rclcpp::Node>("e2e_lease");
+        auto sub = node->create_subscription<ac_msgs::msg::DriveState>(
+            "/ac/drive/state", rclcpp::QoS(10).reliable(),
+            [&](const ac_msgs::msg::DriveState::SharedPtr m) {
+                std::lock_guard<std::mutex> lk(mtx);
+                obs.push_back({m->armed, m->disarm_reason, m->epoch});
+            });
+        auto pub = node->create_publisher<ac_msgs::msg::DriveCommand>("/ac/drive/command", rclcpp::QoS(1).best_effort());
+        auto cli = node->create_client<ac_msgs::srv::DriveControl>("/ac/drive/control");
+        rclcpp::executors::SingleThreadedExecutor exec;
+        exec.add_node(node);
+        std::thread spin([&]() { exec.spin(); });
+
+        ASSERT_TRUE(cli->wait_for_service(std::chrono::seconds(10)));
+        auto req = std::make_shared<ac_msgs::srv::DriveControl::Request>();
+        req->owner = "e2e_lease";
+        req->arm = true;
+        auto fut = cli->async_send_request(req);
+        ASSERT_EQ(fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        const auto res = fut.get();
+        ASSERT_TRUE(res->accepted);
+        const uint64_t epoch = res->epoch;
+
+        std::atomic<bool> sending{true};
+        std::atomic<uint64_t> seq{0};
+        std::thread sender([&]() {
+            while (sending) {
+                ac_msgs::msg::DriveCommand c{};
+                c.owner = "e2e_lease";
+                c.epoch = epoch;
+                c.sequence = ++seq;
+                c.sent_steady_ns = ac_win::now_qpc_ns();
+                c.steering = 0.0f;
+                c.throttle = 0.1f;
+                c.clutch = 1.0f;
+                c.requested_gear = -2;
+                pub->publish(c);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        auto wait_for = [&](auto pred, std::chrono::milliseconds timeout) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (std::chrono::steady_clock::now() - t0 < timeout) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (pred()) return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return false;
+        };
+
+        // 1) Fresh commands are accepted.
+        const bool armed1 = wait_for([&]() { return !obs.empty() && obs.back().armed; }, std::chrono::milliseconds(8000));
+        EXPECT_TRUE(armed1) << "fresh commands were not accepted";
+        // The relay writes the stamp in the producer's clock once it has seen a frame.
+        const auto* ctl = control_shm.get();
+        ASSERT_NE(ctl, nullptr);
+        EXPECT_NE(ctl->cmd_flags & ac_ipc::kCmdFlagStampProducerClock, 0u);
+
+        // 2) Stop sending; the last command stays in the control mapping. Restart the producer well after
+        //    the lease (200 ms): its first sight of that command must be rejected (LeaseTimeout), never armed.
+        sending = false;
+        sender.join();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        pair.mock.stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            obs.clear();
+        }
+        ASSERT_TRUE(pair.start_mock(mock_args));
+        const bool saw_reject = wait_for(
+            [&]() {
+                return std::count_if(obs.begin(), obs.end(), [](const Obs& o) {
+                           return !o.armed && o.reason == static_cast<uint32_t>(ac_ipc::DisarmReason::LeaseTimeout);
+                       }) >= 30;
+            },
+            std::chrono::milliseconds(8000));
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            const auto n_armed = std::count_if(obs.begin(), obs.end(), [](const Obs& o) { return o.armed; });
+            EXPECT_TRUE(saw_reject) << "restarted producer did not report LeaseTimeout (" << obs.size() << " states)";
+            EXPECT_EQ(n_armed, 0) << "stale command drove the restarted producer for " << n_armed << " frames";
+            EXPECT_FALSE(obs.empty() || obs.front().epoch != epoch) << "the producer did not see the stale epoch";
+        }
+
+        // 3) Fresh commands on the same epoch are accepted again.
+        sending = true;
+        std::thread sender2([&]() {
+            while (sending) {
+                ac_msgs::msg::DriveCommand c{};
+                c.owner = "e2e_lease";
+                c.epoch = epoch;
+                c.sequence = ++seq;
+                c.sent_steady_ns = ac_win::now_qpc_ns();
+                c.throttle = 0.1f;
+                c.clutch = 1.0f;
+                c.requested_gear = -2;
+                pub->publish(c);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        const bool armed2 = wait_for([&]() { return !obs.empty() && obs.back().armed; }, std::chrono::milliseconds(5000));
+        EXPECT_TRUE(armed2) << "fresh commands were not accepted after the stale one was rejected";
+        sending = false;
+        sender2.join();
+
+        exec.cancel();
+        spin.join();
     }
     rclcpp::shutdown();
 }

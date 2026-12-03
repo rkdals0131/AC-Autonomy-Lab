@@ -308,3 +308,17 @@ pixi run python apps/laplab/latency.py --session lat1 --analyse          # 저�
   - **`publish_hz` 240은 효과가 없었습니다.** 관측 나이가 두 번 모두 1–16 ms에 고르게 퍼지고, 연속 수신 간격의 중앙값이 15.5 ms입니다. relay 타이머가 설정과 관계없이 Windows 기본 타이머 해상도(15.6 ms, 약 64 Hz)로 돕니다. 게다가 relay는 주기를 `max(5, int(1000 / publish_hz))` ms로 잡아 240은 5 ms(200 Hz)가 됩니다. 관측 나이와 k+2로 밀리는 4 %를 줄이려면 relay가 `timeBeginPeriod(1)`이나 대기 가능한 고해상도 타이머를 쓰거나, MMF의 프레임 이벤트를 기다려야 합니다(시험 안 함).
   - `latency.py`는 이제 프레임마다 받은 `/ac/vehicle/state` 수(`frames.npz`의 `vs_n`)를 저장하고, `frame_rates`에 `ros_missed`(게임이 썼지만 ROS로 오지 않은 프레임)와 `ros_duplicated`를 씁니다.
 - **시계 메모:** Lua 쪽 `qpc_ns`는 속도는 맞지만 원점이 호스트 QPC(`time.perf_counter_ns`, relay의 `now_qpc_ns`)와 다릅니다(이번 세션 316763 s 차이, AC 프로세스 시작 시점이 원점으로 보임). 측정 도구는 (읽은 시각 − qpc_ns)의 최솟값으로 원점을 맞춥니다. 같은 이유로 Lua가 relay의 `sent_qpc_ns`로 명령 나이를 재는 검사는 항상 음수가 되어 동작하지 않고, 로컬 수신 시각 기준의 lease만 동작합니다.
+- **relay 타이머와 명령 시각 수정 (2026-12-03, mock에서 확인, 게임 확인은 아직):**
+  - **타이머:** relay가 시작할 때 `timeBeginPeriod(1)`을 걸고(끝날 때 `timeEndPeriod`, Windows 11 전원 제한의 타이머 해상도 무시도 끔) 상태 MMF를 1 kHz(`poll_hz`, 기본 1000)로 봅니다. 새 프레임을 보면 바로 발행합니다. `publish_hz`는 이제 **발행 상한**입니다(직전 발행 뒤 0.9/`publish_hz`보다 빨리 온 프레임은 다음 poll까지 기다림). 새 프레임이 없으면 seqlock 카운터만 보고 돌아갑니다.
+  - **mock 측정 (`ros_relay_e2e_test` `PublishLatencyAgainstMock`, mock 60 Hz `--precise-rate`, 상태 기록 → 구독자 수신):**
+
+    | relay | 중앙값 | p90 | 최대 | 수신 간격 중앙값 | CPU (코어 1개 기준) |
+    | --- | ---: | ---: | ---: | ---: | ---: |
+    | 이전 (15.6 ms 타이머) | 8.1 ms | 14.3 ms | 16.4 ms | 15.5 ms | 1.3 % |
+    | 수정 후 (1 kHz poll) | 0.8 ms | 1.3–1.6 ms | 2.9–3.6 ms | 16.7 ms | 4.2 % |
+
+    이전 relay는 mock에서도 게임(`lat_game2`: 9.1 / 15.3 ms, 간격 15.5 ms)과 같은 분포를 냅니다. mock의 기본 `sleep_for` 간격은 15.6 ms 틱에 맞춰져 relay와 같은 틱에 깨어나므로 지연이 가려집니다. 그래서 측정에는 고해상도 대기 타이머로 정확히 60 Hz를 맞추는 `--precise-rate`를 씁니다.
+  - **명령 나이 검사:** CSP는 `ffi.C`의 Win32 호출을 막습니다. 그래서 Lua의 `nowQpcNs()`는 `os.preciseClock()`으로 떨어지고(원점 = AC 프로세스 시작), `qpcScaleToNs`가 0이라 relay의 `sent_qpc_ns`(호스트 QPC) 나이 검사는 **아예 건너뛰었습니다**(sim-command의 2 s stale 검사도 같음). 로컬 수신 시각 lease만 동작했으므로, 스크립트가 다시 로드되거나 producer가 새로 뜨면 제어 MMF에 남아 있던 옛 명령을 처음 본 프레임부터 최대 lease(200 ms)까지 따랐습니다.
+    - 고친 방법: relay가 새 상태 프레임마다 (읽은 호스트 시각 − Lua `qpc_ns`)의 최솟값(1–2 s 창, 세션이 바뀌면 초기화)으로 Lua 시계 원점을 추정합니다(`bridge/common/producer_clock.hpp`). 그리고 명령 시각을 **Lua 시계로 바꿔** `sent_qpc_ns`에 쓰고 `cmd_flags`(이전 `cmd_reserved`)에 `kCmdFlagStampProducerClock`을 켭니다. sim-command는 `req_flags`에 `kSimReqFlagStampProducerClock`을 켭니다.
+    - Lua(`ac_autonomy_bridge.lua`, `sim_commands.lua`)는 플래그가 켜져 있으면 자기 시계로 나이를 잽니다. 50 ms 넘게 미래인 시각은 다른 시계 원점에서 온 것으로 보고 stale로 처리합니다. 레이아웃·ABI 버전은 그대로이므로 새 relay + 옛 Lua, 옛 relay + 새 Lua 조합 모두 이전처럼(lease만) 동작합니다.
+    - mock의 `--lua-clock` / `--lua-clock-origin-ns`가 이 Lua 시계를 흉내 냅니다. `StaleCommandRejectedFreshAccepted`는 명령을 멈추고 600 ms 뒤 producer를 다시 띄웁니다. 수정 후에는 남은 명령이 `LeaseTimeout`으로 거부되고 새 명령은 받아들여집니다. 이전 relay에서는 다시 뜬 producer가 옛 명령으로 7프레임 동안 arm됐습니다.

@@ -48,7 +48,7 @@ target_link_libraries(ac_relay PRIVATE
   ${diagnostic_msgs_TARGETS}
   ${visualization_msgs_TARGETS}
   nlohmann_json::nlohmann_json
-  d3d11 dxgi windowscodecs ole32
+  d3d11 dxgi windowscodecs ole32 winmm
 )
 
 add_executable(mock_ac
@@ -65,13 +65,14 @@ install(TARGETS ac_relay mock_ac DESTINATION lib/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(ros_relay_e2e_test test/ros_relay_e2e_test.cpp
-    TIMEOUT 60
+    TIMEOUT 120
     ENV ROS_DOMAIN_ID=72 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST AC_AUTONOMY_SHM_NAMESPACE=e2e72)
   target_compile_features(ros_relay_e2e_test PRIVATE cxx_std_20)
   target_include_directories(ros_relay_e2e_test PRIVATE ${BRIDGE}/common ${BRIDGE}/core ${BRIDGE}/windows)
   target_compile_definitions(ros_relay_e2e_test PRIVATE
-    WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00
-    AC_LAB_ROOT="${REPO_ROOT}")
+    WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS
+    AC_LAB_ROOT="${REPO_ROOT}"
+    AC_INSTALL_LIB="${CMAKE_INSTALL_PREFIX}/lib")
   target_compile_options(ros_relay_e2e_test PRIVATE /W4 /EHsc /utf-8 /permissive- /external:anglebrackets /external:W0)
   target_link_libraries(ros_relay_e2e_test
     ac_core_lib

@@ -76,6 +76,9 @@ M.AXIS_STEER = 1
 M.AXIS_PEDALS = 2
 M.AXIS_GEAR = 4
 
+-- controlMm.cmd_flags: sent_qpc_ns is in this app's own clock (nowQpcNs), mapped by the relay
+M.CMD_FLAG_STAMP_PRODUCER_CLOCK = 1
+
 M.DISARM_NONE = 0
 M.DISARM_TIMEOUT = 1
 M.DISARM_USER_BRAKE = 2
@@ -109,6 +112,9 @@ M.SIMRES_NOT_AVAILABLE = 2
 M.SIMRES_ERROR = 3
 M.SIMRES_NOT_VERIFIED = 4
 M.SIMRES_REJECTED = 5
+
+-- simcmd req_flags: sent_qpc_ns is in this app's own clock (nowQpcNs)
+M.SIMREQ_FLAG_STAMP_PRODUCER_CLOCK = 1
 
 M.SIMAPI_SET_CAR_POSITION = 1
 M.SIMAPI_SET_CAR_VELOCITY = 2
@@ -202,7 +208,7 @@ M.CONTROL_LAYOUT = [[
   int32_t requested_gear;
   uint32_t gear_up_pulses;
   uint32_t gear_down_pulses;
-  uint32_t cmd_reserved;
+  uint32_t cmd_flags;
   uint64_t cmd_seq_end;
 
   uint64_t cfg_seq_begin;

@@ -53,7 +53,8 @@ if(BUILD_TESTING)
   target_include_directories(experiment_runner_e2e_test PRIVATE ${BRIDGE}/common ${BRIDGE}/core ${BRIDGE}/windows)
   target_compile_definitions(experiment_runner_e2e_test PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS
-    AC_LAB_ROOT="${REPO_ROOT}")
+    AC_LAB_ROOT="${REPO_ROOT}"
+    AC_INSTALL_LIB="${CMAKE_INSTALL_PREFIX}/lib")
   target_compile_options(experiment_runner_e2e_test PRIVATE /W4 /EHsc /utf-8 /permissive- /bigobj /external:anglebrackets /external:W0)
   target_link_libraries(experiment_runner_e2e_test
     rclcpp::rclcpp

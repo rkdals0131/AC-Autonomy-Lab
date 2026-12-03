@@ -33,6 +33,13 @@ constexpr uint32_t kAxisSteer = 1u << 0;
 constexpr uint32_t kAxisPedals = 1u << 1;
 constexpr uint32_t kAxisGear = 1u << 2;
 
+// AcControlShm.cmd_flags
+// kCmdFlagStampProducerClock: sent_qpc_ns is in the PRODUCER's clock (the clock of AcStateShm.qpc_ns,
+// mapped by the relay from its QPC with ac_core::ProducerClock), not host QPC. The in-game Lua app has
+// no QPC (CSP blocks ffi.C), so only a stamp in its own clock can be aged. Without the bit (old relays)
+// the stamp is host QPC.
+constexpr uint32_t kCmdFlagStampProducerClock = 1u << 0;
+
 // Disarm reasons
 enum class DisarmReason : uint32_t {
     None = 0,
@@ -196,7 +203,7 @@ struct AcControlShm {
     uint32_t axes_mask;
     uint64_t epoch;
     uint64_t sequence;
-    uint64_t sent_qpc_ns;
+    uint64_t sent_qpc_ns;       // write time: host QPC, or the producer's clock with kCmdFlagStampProducerClock
     uint32_t lease_timeout_ms;
     uint32_t owner_hash;
     float steer_norm;
@@ -206,7 +213,7 @@ struct AcControlShm {
     int32_t requested_gear;     // -2 = keep, -1 = R, 0 = N, 1..N = gear
     uint32_t gear_up_pulses;
     uint32_t gear_down_pulses;
-    uint32_t cmd_reserved;
+    uint32_t cmd_flags;         // kCmdFlag* bits
     uint64_t cmd_seq_end;
 
     // Sensor rig config section (seqlock)
@@ -272,6 +279,9 @@ enum class SimCommandResult : uint32_t {
 };
 
 // Capability / API bitmask (capability_mask = function exists; api_used_mask = function was called)
+// AcSimCmdShm.req_flags: sent_qpc_ns is in the producer's clock (see kCmdFlagStampProducerClock).
+constexpr uint32_t kSimReqFlagStampProducerClock = 1u << 0;
+
 constexpr uint32_t kSimApiSetCarPosition = 1u << 0;
 constexpr uint32_t kSimApiSetCarVelocity = 1u << 1;
 constexpr uint32_t kSimApiResetCarState = 1u << 2;
@@ -290,9 +300,9 @@ struct AcSimCmdShm {
     uint32_t req_magic;
     uint32_t req_abi_version;
     uint64_t command_id;          // unique, strictly increasing (wall-clock seeded); 0 = none
-    uint64_t sent_qpc_ns;         // host QPC at write time (stale-request guard)
+    uint64_t sent_qpc_ns;         // write time (stale guard): host QPC, or producer clock with kSimReqFlagStampProducerClock
     uint32_t command;             // SimCommand
-    uint32_t req_flags;           // reserved, 0
+    uint32_t req_flags;           // kSimReqFlag* bits
     double target_pos_ac[3];      // TELEPORT: target for car.position (AC world, X=East Y=Up Z=South)
     double target_dir_ac[3];      // TELEPORT: target forward direction (AC world, unit)
     float pos_tolerance_m;        // TELEPORT verification: horizontal position tolerance

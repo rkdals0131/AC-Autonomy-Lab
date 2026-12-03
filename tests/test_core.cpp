@@ -2,6 +2,7 @@
 #include "coord_frames.hpp"
 #include "depth_lidar.hpp"
 #include "path_follower.hpp"
+#include "producer_clock.hpp"
 #include "sensor_synthesizer.hpp"
 #include "track_loader.hpp"
 
@@ -318,6 +319,55 @@ void test_path_follower_closed_loop_skidpad() {
     CHECK(max_cte < 0.8);
 }
 
+// Relay -> producer clock mapping used for command stamps (bridge/common/producer_clock.hpp).
+void test_producer_clock_and_stamp_age() {
+    constexpr uint64_t kMs = 1000000ULL;
+    // Producer clock = host - 316763 s (the in-game Lua clock offset measured in lat_game2).
+    const uint64_t offset = 316763ULL * 1000ULL * kMs;
+    const uint64_t host0 = 400000ULL * 1000ULL * kMs;
+    ac_core::ProducerClock pc;
+    CHECK(!pc.valid());
+    CHECK(pc.to_producer(host0) == 0);
+
+    // 60 Hz frames read 0.3..15 ms after they were written: the estimate converges to the smallest lag.
+    const double lags_ms[] = {9.0, 4.0, 15.0, 0.3, 7.5, 12.0};
+    for (int i = 0; i < 60; ++i) {
+        const uint64_t write_host = host0 + static_cast<uint64_t>(i) * 16667000ULL;
+        const uint64_t lag = static_cast<uint64_t>(lags_ms[i % 6] * 1e6);
+        pc.observe(7, write_host + lag, write_host - offset);
+    }
+    CHECK(pc.valid());
+    CHECK(pc.offset_ns() >= static_cast<int64_t>(offset));
+    CHECK(pc.offset_ns() - static_cast<int64_t>(offset) <= static_cast<int64_t>(0.3 * 1e6) + 1);
+
+    // A command written by the host now, read by the producer 2 ms later: fresh (age ~2 ms).
+    const uint64_t host_cmd = host0 + 1000 * kMs;
+    const uint64_t stamp = pc.to_producer(host_cmd);
+    const uint64_t producer_now = host_cmd + 2 * kMs - offset;
+    const double age = ac_core::stamp_age_ms(producer_now, stamp);
+    CHECK(age >= 2.0 && age <= 2.4);
+    // The same stamp seen 300 ms later is older than the 200 ms lease.
+    CHECK(ac_core::stamp_age_ms(producer_now + 300 * kMs, stamp) > 200.0);
+    // The old bug: a host-QPC stamp compared with the producer clock looks 316763 s in the future.
+    CHECK(std::isinf(ac_core::stamp_age_ms(producer_now, host_cmd)));
+    // Small negative ages (estimate jitter) clamp to 0.
+    CHECK(ac_core::stamp_age_ms(producer_now, producer_now + 10 * kMs) == 0.0);
+
+    // New producer session (script reload / game restart): estimate restarts from its frames.
+    const uint64_t offset2 = 5000ULL * kMs;
+    pc.observe(8, host0 + 2000 * kMs + kMs, host0 + 2000 * kMs - offset2);
+    CHECK(pc.offset_ns() == static_cast<int64_t>(offset2 + kMs));
+
+    // Sliding window: a drifted offset replaces an old minimum after two 1 s buckets.
+    ac_core::ProducerClock drift;
+    drift.observe(1, host0 + kMs, host0);  // offset 1 ms
+    for (int i = 1; i <= 200; ++i) {
+        const uint64_t h = host0 + static_cast<uint64_t>(i) * 20 * kMs;  // 4 s of frames
+        drift.observe(1, h + 3 * kMs, h);   // now offset 3 ms
+    }
+    CHECK(drift.offset_ns() == static_cast<int64_t>(3 * kMs));
+}
+
 }  // namespace
 
 int main() {
@@ -327,6 +377,7 @@ int main() {
     test_cone_detector_latency();
     test_depth_lidar_unprojection();
     test_path_follower_closed_loop_skidpad();
+    test_producer_clock_and_stamp_age();
     if (g_failures == 0) {
         std::cout << "[PASS] All portable C++ core tests passed.\n";
         return 0;
