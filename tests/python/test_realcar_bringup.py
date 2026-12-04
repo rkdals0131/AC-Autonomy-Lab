@@ -20,11 +20,16 @@ a start-button press before any mission (must do nothing), the skidpad mission, 
   0.3 s and only that until the disarm, standstill within 6 s, EMERGENCY latched after the RES is released.
 - heartbeat: the course node stopped while the car drives -> EMERGENCY (heartbeat:perception_course) within the
   heartbeat timeout + 0.5 s, the same braking.
+- load: the mission while LOAD_PROCS busy processes at normal priority compete for the CPU (other jobs on the car
+  computer / the dev PC; U1's game run lost the lease in the stop phase: K1, docs/16 section 2.2). The same mission
+  verdict (stopped in the area, FINISHED), no lease expiry on the platform, and every command within half the
+  lease of the one before (the drive loop's worst case, not its average).
 Every other process (the platform too) must stay up (a crash fails the run). Takes a few minutes per run (real
 time). Skipped where the ROS build has no AsState (an install from before contract v2) or the track is missing.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -49,7 +54,23 @@ def _missing() -> str:
     return ""
 
 
-def _run(test: unittest.TestCase, scenario: str, timeout_s: float = 420.0) -> tuple[dict, str, int]:
+LOAD_PROCS = 4      # busy processes for the load scenario (the dev PC's usual batch-work budget)
+
+
+@contextlib.contextmanager
+def _cpu_load(n: int):
+    """n busy-loop processes at normal priority for the duration of the block (stopped and reaped after it)."""
+    ps = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(n)]
+    try:
+        yield
+    finally:
+        for p in ps:
+            p.terminate()
+        for p in ps:
+            p.wait(timeout=10)
+
+
+def _run(test: unittest.TestCase, scenario: str, timeout_s: float = 420.0, record: str = "") -> tuple[dict, str, int]:
     sys.path.insert(0, str(REPO / "apps" / "laplab"))
     import realcar_bringup
     test.assertNotIn(realcar_bringup.MOCK_DOMAIN, ("43", "52"), "the mock run joins neither the game's nor 52")
@@ -60,7 +81,7 @@ def _run(test: unittest.TestCase, scenario: str, timeout_s: float = 420.0) -> tu
         r = subprocess.run([sys.executable, str(REPO / "apps" / "laplab" / "realcar_bringup.py"),
                             "--mock", TRACK, "--vehicle", str(REPO / "docs" / "profiles" / "fs_spec_example.json"),
                             "--mission", "skidpad", "--scenario", scenario, "--episodes", "1",
-                            "--record", f"test_realcar_bringup_{scenario}", "--out", tmp, "--report", str(report),
+                            "--record", record or f"test_realcar_bringup_{scenario}", "--out", tmp, "--report", str(report),
                             "--timeout-s", str(timeout_s)],
                            cwd=str(REPO), env=env, capture_output=True, text=True, timeout=timeout_s + 300)
         test.assertTrue(report.exists(), r.stdout[-3000:] + r.stderr[-3000:])
@@ -110,6 +131,21 @@ class TestRealcarBringup(unittest.TestCase):
         cr = np.flatnonzero((sig[:-1] < 0) & (sig[1:] >= 0)) + 1
         self.assertGreaterEqual(len(cr), 5)
         self.assertLessEqual(float(z["log__mu_sd"][cr[1]]), 0.05)
+
+    def test_skidpad_mission_keeps_the_lease_under_cpu_load(self):
+        with _cpu_load(LOAD_PROCS):
+            s, out, code = _run(self, "mission", record="test_realcar_bringup_load")
+        from contract import COMMAND_LEASE_S
+        failed = [k for k, ok in s["verdict"]["checks"].items() if not ok]
+        self.assertEqual(failed, [], out)                       # processes up, stopped_in_area, AS order, ...
+        self.assertEqual(code, 0, out)
+        self.assertEqual(s["as"]["sequence"][-2:], ["DRIVING", "FINISHED"], out)
+        self.assertEqual(s["platform_stats"]["lease_timeouts"], 0, s["platform_stats"])
+        ep = s["verdict"]["episodes"][0]
+        self.assertTrue(ep["stopped"] and ep["stop_area"]["in"], ep.get("stop_area"))
+        g = ep["cmd_gaps"]
+        self.assertGreater(g["n"], 1000, g)                     # the whole mission was driven by commands
+        self.assertLess(g["max_ms"], 0.5 * COMMAND_LEASE_S * 1e3, g)
 
     def test_emergency_while_driving_on_the_mock(self):
         for scenario, reason in (("res", "emergency_stop"), ("heartbeat", "heartbeat:perception_course")):

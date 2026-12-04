@@ -48,6 +48,7 @@ Results: one line per episode on stdout and in meta.json (with the shadow agreem
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import sys
 import time
@@ -469,6 +470,11 @@ def main(argv: list[str] | None = None) -> int:
     from lowprio import above_normal, below_normal
     # a live controller holds the lease: above the batch work (the game's own threads are normal); offline: below
     above_normal() if ros else below_normal()
+    if ros:
+        # the loop's threads at real-time thread priority (lowprio.ControlThreads, ticked every frame) and a short
+        # GIL switch interval: a worker holding the GIL (map refit, MPC spare) hands it back to the loop within
+        # 1 ms instead of 5 ms (docs/16 section 2.2, K1: the stop-phase lease expiry)
+        sys.setswitchinterval(0.001)
     try:
         return _run(args, cands, ros)
     finally:
@@ -481,7 +487,11 @@ def _run(args, cands, ros: bool) -> int:
     from dynenv import load_params
     rec = None
     session = None
+    threads = None
     if ros:
+        from lowprio import ControlThreads, LoopGC
+        threads = ControlThreads()
+        threads.tick()
         from ros_env import AcRosEnv
         from tune import find_track_file
         from track import TRACKS_DIR
@@ -611,10 +621,21 @@ def _run(args, cands, ros: bool) -> int:
                 sd.shadow_errors = {n: 0 for n in sd.shadows}
                 fs0 = getattr(e, "frames_skipped", 0)
                 prep = prepare_drivers(sd)  # solvers loaded and warm before the arm (never inside the lease)
+                if threads is not None:
+                    threads.tick()          # the solver workers prepare just started
                 if getattr(e, "as_gate", False):
                     e.mark_ready()          # the drivers are built: the next reset waits for the go
                 try:
-                    with after_send(e, sd.flush_shadows):     # shadows run once the primary's command is out
+                    # the live loop (docs/16 section 2.2, K1): its threads at real-time priority and no full
+                    # garbage collection while it drives; both kept up right after each command is out
+                    gcl = LoopGC() if threads is not None else contextlib.nullcontext()
+
+                    def sent(sd=sd, gcl=gcl):
+                        sd.flush_shadows()
+                        if threads is not None:
+                            threads.tick()
+                            gcl.tick()
+                    with after_send(e, sent), gcl:     # shadows run once the primary's command is out
                         res = run_episode(e, sd, timer, start,
                                           EpisodeConfig(traj_hz=args.traj_hz), recorder=rec)
                 finally:
@@ -629,6 +650,9 @@ def _run(args, cands, ros: bool) -> int:
                     res["prepare"] = prep
                 if getattr(e, "cmd_gaps", None) is not None:
                     res["cmd_gaps"] = e.cmd_gap_summary()
+                    if threads is not None:
+                        res["cmd_gaps"]["control_threads"] = dict(threads.raised)
+                        res["cmd_gaps"]["young_gc"] = gcl.young
                 if getattr(e, "as_gate", False):
                     res["as_log"] = list(e.as_log)
                 if getattr(e, "est_topic", None):

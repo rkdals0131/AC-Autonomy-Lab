@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 
 import rclpy
@@ -130,6 +131,15 @@ class AcRosEnv:
         self.frames_skipped = 0   # frames older than the newest when step() returned (controller slower than the game)
         self.cmd_gaps: list = []  # while armed: the times between two published commands (the lease's margin), s
         self._last_pub: float | None = None
+        self.loop_frames: list = []  # while armed, per frame (s): act, send, wait, longest spin, drain, callbacks
+        self.late: list = []      # commands later than 50 ms after the previous one (cmd_gap_summary)
+        self._t_out: float | None = None
+        self._loop_mark = ("", 0.0)
+        self._gc_seen = 0
+        self.gc_ms: list = []     # while armed: the garbage collector's pauses (generation, ms), any thread
+        self._gc_t0 = 0.0
+        import gc
+        gc.callbacks.append(self._on_gc)
         self.static_config = config
         if config is not None:
             self._apply_config(config)
@@ -344,17 +354,52 @@ class AcRosEnv:
         self.pub.publish(msg)
         now = time.monotonic()
         if self.armed and self._last_pub is not None:
-            self.cmd_gaps.append(now - self._last_pub)
+            gap = now - self._last_pub
+            self.cmd_gaps.append(gap)
+            if gap > 0.05:          # a late command: which part of the loop it came from (sections of the frame)
+                what, t0 = self._loop_mark
+                last = self.loop_frames[-1] if self.loop_frames else None
+                self.late.append({"gap_ms": round(gap * 1e3, 1), "in": what,
+                                  "act_ms": round((t0 - self._t_out) * 1e3, 1) if what == "act" and self._t_out else None,
+                                  "prev_frame_ms": [round(x * 1e3, 1) for x in last[:5]] + [last[5]] if last else None,
+                                  "threads": sorted(t.name for t in threading.enumerate()
+                                                    if t is not threading.main_thread()),
+                                  "gc_ms": round(sum(m for _, m in self.gc_ms[self._gc_seen:]), 1)})
+            self._gc_seen = len(self.gc_ms)
         self._last_pub = now if self.armed else None
 
+    def _on_gc(self, phase: str, info: dict) -> None:
+        if phase == "start":
+            self._gc_t0 = time.monotonic()
+        elif self.armed and self._gc_t0:
+            self.gc_ms.append((int(info.get("generation", -1)), (time.monotonic() - self._gc_t0) * 1e3))
+
     def cmd_gap_summary(self) -> dict:
-        """The command gaps while armed (since the last arm): max / p99 (ms) and how many exceeded half the lease."""
+        """The command gaps while armed (since the last arm): max / p99 (ms), how many exceeded half the lease, the
+        loop's sections per frame (p50 / p99 / max ms: act = the caller's work between two frames (driver, timer,
+        recorder), send = after_send (shadows), wait = for the next frame, spin = the longest single spin_once in
+        that wait, drain = the callbacks waiting behind the frame), the garbage collector's longest pause per
+        generation, and the late commands (> 50 ms): the section they fell in ('act': the frame's command, act_ms
+        the caller's work before it / 'wait': a re-send while waiting), the previous frame's sections [act, send,
+        wait, spin, drain, callbacks], the other threads alive and the GC time since the command before."""
         from contract import COMMAND_LEASE_S
         g = sorted(self.cmd_gaps)
         if not g:
             return {"n": 0}
-        return {"n": len(g), "max_ms": round(g[-1] * 1e3, 1), "p99_ms": round(g[int(0.99 * (len(g) - 1))] * 1e3, 1),
-                "over_half_lease": sum(1 for x in g if x > 0.5 * COMMAND_LEASE_S)}
+        out = {"n": len(g), "max_ms": round(g[-1] * 1e3, 1), "p99_ms": round(g[int(0.99 * (len(g) - 1))] * 1e3, 1),
+               "over_half_lease": sum(1 for x in g if x > 0.5 * COMMAND_LEASE_S)}
+        if self.loop_frames:
+            import numpy as np
+            a = np.asarray(self.loop_frames, float)
+            out["sections_ms"] = {k: [round(float(np.percentile(a[:, i], q)) * 1e3, 1) for q in (50, 99, 100)]
+                                  for i, k in enumerate(("act", "send", "wait", "spin", "drain"))}
+            out["drain_callbacks_max"] = int(a[:, 5].max())
+        out["late"] = sorted(self.late, key=lambda e: -e["gap_ms"])[:8]
+        if self.gc_ms:
+            out["gc_ms_max"] = {str(g): round(max(m for gg, m in self.gc_ms if gg == g), 1)
+                                for g in sorted({g for g, _ in self.gc_ms})}
+            out["gc_n"] = len(self.gc_ms)
+        return out
 
     def _check(self) -> None:
         if self.as_gate and self.estop is None and self.armed and self._as_name() != "DRIVING":
@@ -446,6 +491,8 @@ class AcRosEnv:
             raise Interrupted(f"arm_rejected: {res.message}")
         self.epoch, self.seq = int(res.epoch), 0
         self.cmd_gaps, self._last_pub = [], None
+        self.loop_frames, self.late, self._t_out, self._loop_mark = [], [], None, ("arm", time.monotonic())
+        self.gc_ms, self._gc_seen = [], 0
         end = time.monotonic() + 3.0
         while time.monotonic() < end:
             self._publish(Command(brake=1.0))
@@ -475,28 +522,40 @@ class AcRosEnv:
         return Command(steer=cmd.steer, throttle=0.0, brake=1.0)
 
     def step(self, cmd: Command) -> Obs:
+        t_in = time.monotonic()
         self._check()
         passive = self.as_gate and not self.armed     # the look before the go: send nothing
         if self.estop is not None:
             cmd = self._estop_cmd(cmd)
         if not passive:
+            self._loop_mark = ("act", t_in)            # what ran since the previous frame (a long gap is blamed on it)
             self._publish(cmd)
         n0 = self.odom_count
+        t_pub = time.monotonic()
         if self.after_send is not None:
             self.after_send()
-        start = last_pub = time.monotonic()
+        start = last_pub = t_sent = time.monotonic()
+        spin_max = 0.0
         while self.odom_count == n0:
+            w = time.monotonic()
             rclpy.spin_once(self.node, timeout_sec=0.005)
             now = time.monotonic()
+            spin_max = max(spin_max, now - w)
             if now - start > self.stale_s:
                 raise Interrupted("stale_ground_truth")
             if now - last_pub > 0.08 and not passive:  # slow frame: keep the bridge's 200 ms lease alive
+                self._loop_mark = ("wait", now)
                 self._publish(cmd)
                 last_pub = now
-        n1 = self.odom_count
+        n1, t_frame, cb0 = self.odom_count, time.monotonic(), self.cb_count
         self._drain()
         self.frames_skipped += self.odom_count - n1
         self._check()
+        t_out = time.monotonic()
+        if self.armed:
+            self.loop_frames.append((t_in - self._t_out if self._t_out else 0.0, t_sent - t_pub, t_frame - t_sent,
+                                     spin_max, t_out - t_frame, self.cb_count - cb0))
+        self._t_out = t_out
         return self.obs()
 
     def release(self) -> None:
@@ -511,6 +570,9 @@ class AcRosEnv:
         self.ready = False
 
     def close(self) -> None:
+        import gc
+        if self._on_gc in gc.callbacks:
+            gc.callbacks.remove(self._on_gc)
         try:
             self.release()
         finally:

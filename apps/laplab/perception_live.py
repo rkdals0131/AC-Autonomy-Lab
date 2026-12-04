@@ -372,7 +372,7 @@ class LiveRefit(P.OnlineRefit):
             except (ValueError, np.linalg.LinAlgError):
                 self.pending = ("fail",)
             self.work_ms.append((time.perf_counter() - t0) * 1e3)
-        self.job = threading.Thread(target=run, daemon=True)
+        self.job = threading.Thread(target=run, name="refit", daemon=True)
         self.job.start()
 
     def _collect(self) -> None:
@@ -633,7 +633,7 @@ class RemoteRefit(LiveRefit):
             except (ValueError, np.linalg.LinAlgError, KeyError):
                 self.pending = ("fail",)
             self.work_ms.append((time.perf_counter() - t0) * 1e3)
-        self.job = threading.Thread(target=run, daemon=True)
+        self.job = threading.Thread(target=run, name="refit", daemon=True)
         self.job.start()
 
 
