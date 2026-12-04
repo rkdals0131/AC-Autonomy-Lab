@@ -74,6 +74,7 @@ if str(LAPLAB) not in sys.path:
 
 import numpy as np  # noqa: E402
 
+from contract import SOLVE_DEADLINE_MAX_S  # noqa: E402
 from driver import Command, Obs, PathDriver, VehicleInfo, default_params  # noqa: E402
 from mpc import model_st  # noqa: E402
 from mpc.model_st import NP, Pedals, StParams, st_terms  # noqa: E402
@@ -87,8 +88,12 @@ CACHE_DIR = MODELS_DIR / "mpc"
 DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance": 0.10, "mpc_v_scale": 1.0,
             "mpc_ay_frac": 1.08, "mpc_budget_ms": 12.0, "mpc_slack_max": 0.6, "mpc_est_act": -1.0,
             "mpc_dist_k": 0.3, "mpc_grip_tau": 1.0, "mpc_grip_vref_max": 1.0, "mpc_slide_deg": 3.0,
-            "mpc_deadline_s": 0.25, "mpc_fb_slew": 1.0, "mpc_speed_grip": 0.0, "mpc_rearm_max": 3.0,
-            "mpc_rearm_s": 0.5, "mpc_hang_at": -1.0,
+            # solver watchdog: half the drive lease (contract.SOLVE_DEADLINE_MAX_S), so a missed deadline still leaves
+            # the frame, the trim command and the transport inside it; a hung call that returns late is revived
+            # (memory reset) at most mpc_revive_max times per episode, a spare loaded before the arm swaps in for one
+            # that does not (mpc_rearm_max); either drives again after mpc_rearm_s of healthy shadow solves
+            "mpc_deadline_s": SOLVE_DEADLINE_MAX_S, "mpc_fb_slew": 1.0, "mpc_speed_grip": 0.0, "mpc_rearm_max": 3.0,
+            "mpc_rearm_s": 0.5, "mpc_hang_at": -1.0, "mpc_hang_s": 0.2, "mpc_revive_max": 3.0,
             "mpc_vref_reach": 1.0, "mpc_rate_frac": 0.7, "mpc_steer_tau": -1.0,
             # A4 unknown-grip start (docs/10 section 13): prior grip scale, posterior estimate (off by default)
             "mpc_grip0": 1.0, "mpc_grip_bayes": 0.0, "mpc_grip_sigma0": 0.2, "mpc_grip_k": 1.5, "mpc_grip_r": 0.3,
@@ -346,6 +351,12 @@ def take_spare(cfg: MpcConfig) -> MpcSolver | None:
     return sp["sol"]
 
 
+def _revive(sol) -> bool:
+    """sol.revive() (MpcSolver: a hung instance whose call has come back) where the solver has it."""
+    f = getattr(sol, "revive", None)
+    return bool(f is not None and f())
+
+
 @atexit.register
 def release_solvers() -> None:
     """Unloads every solver DLL of this process (Windows locks a loaded DLL)."""
@@ -417,14 +428,39 @@ class MpcDriver:
                                                   for v in self.ay_tab[0]]])   # lateral limit at grip 1, full slip
         self.warm_ms = self.warm_up(int(round(float(p["mpc_warmup"]))))
         if self.own_solver and float(p["mpc_rearm_max"]) > 0:
-            prefetch_spare(self.sol.cfg)   # a spare for the watchdog (loads in the background)
+            prefetch_spare(self.sol.cfg)   # a spare for the watchdog (loads in the background; prepare() waits)
+        self.revivals = 0
+        self.prepared: dict = {}
         self.reset()
 
-    def warm_up(self, n: int) -> float | None:
+    def prepare(self, timeout_s: float = 30.0) -> dict:
+        """Before the arm (drive.py calls it while the car is disarmed): everything that loads or warms a solver
+        happens here and never inside the drive lease. A retired solver is revived or replaced (loading one if need
+        be), the solver is warm, and the spare for the watchdog (mpc_rearm_max > 0) is loaded and warm. Once armed,
+        a hang only revives the hung instance or swaps in this spare (reset() and the watchdog never load one)."""
+        w0 = time.perf_counter()
+        n = int(round(float(self.params["mpc_warmup"])))
+        if self.own_solver and self.sol.dead and not _revive(self.sol):
+            self.sol = take_spare(self.sol.cfg) or shared_solver(self.sol.cfg)
+            self.first = True
+        self.warm_up(n)
+        spare = None
+        if self.own_solver and float(self.params["mpc_rearm_max"]) > 0:
+            sp = prefetch_spare(self.sol.cfg)
+            sp["done"].wait(timeout_s)
+            spare = sp["sol"]
+            if spare is not None:
+                self.warm_up(n, spare)
+        self.prepared = {"prepare_ms": round((time.perf_counter() - w0) * 1e3, 1), "spare": spare is not None,
+                         "warm": bool(getattr(self.sol, "warm", False))}
+        return self.prepared
+
+    def warm_up(self, n: int, sol=None) -> float | None:
         """Cold start: n solves on a stand-in state (straight, 10 m/s, at the start of the path) through the guarded
         path (it also starts the solver thread), then the solver memory is reset, so the first real solve starts as
-        from a fresh instance. Once per solver instance; returns the wall time (ms), None if nothing was done."""
-        sol = self.sol
+        from a fresh instance. Once per solver instance (default this driver's, or a spare); returns the wall time
+        (ms), None if nothing was done."""
+        sol = self.sol if sol is None else sol
         if n <= 0 or not isinstance(sol, MpcSolver) or sol.dead or getattr(sol, "warm", False):
             return None
         w0 = time.perf_counter()
@@ -459,12 +495,17 @@ class MpcDriver:
 
     # ------------------------------------------------------------------ interface
     def reset(self) -> None:
-        if self.sol.dead and self.own_solver:
-            self.sol = take_spare(self.sol.cfg) or shared_solver(self.sol.cfg)   # the hung one is dropped, never freed
-            if float(self.params["mpc_rearm_max"]) > 0:
-                prefetch_spare(self.sol.cfg)
+        # run_episode resets the driver after the env's reset, i.e. armed: nothing may load here. A retired solver
+        # is revived (its late call came back) or replaced by the spare loaded in prepare(); else it stays retired
+        # (trim) until the next prepare() of a disarmed car. The hung one is dropped, never freed.
+        if self.sol.dead and self.own_solver and not _revive(self.sol):
+            sol = take_spare(self.sol.cfg)
+            if sol is not None:
+                self.sol = sol
         self.rearms = 0
+        self.revivals = 0
         self.retired = []
+        self.late_returns: list = []     # how late the revived calls came back (s from the call)
         self.recover_frames = RECOVER_FRAMES
         self.rearm_pending = False
         self.hang_done = False
@@ -793,27 +834,45 @@ class MpcDriver:
         gear = 1 if o.gear <= 0 else -2
         return Command(steer=steer, throttle=thr, brake=brk, gear=gear)
 
+    def _shadow_restart(self) -> None:
+        """A revived or swapped-in solver: it solves in shadow (the trim drives) and takes over after mpc_rearm_s of
+        healthy solves in a row (status ok, inside the time budget, early slack under mpc_slack_max)."""
+        self.first, self.X, self.U, self.healthy, self.mode = True, None, None, 0, "fallback"
+        self.recover_frames = max(RECOVER_FRAMES, int(round(float(self.params["mpc_rearm_s"]) / self.st.dt)))
+        self.rearm_pending = True
+
+    def _revive(self, log: dict) -> bool:
+        """The hung call has come back (a transient miss: the machine was busy, not HPIPM stuck): the same instance,
+        memory reset, solves in shadow again; at most mpc_revive_max per episode. Nothing is loaded."""
+        if self.revivals >= int(float(self.params["mpc_revive_max"])) or not _revive(self.sol):
+            return False
+        self.revivals += 1
+        hr = getattr(self.sol, "hung_return", None)
+        if hr:
+            self.late_returns.append(hr["wall_s"])
+        self._shadow_restart()
+        log["revive"] = self.revivals
+        return True
+
     def _rearm(self, log: dict) -> bool:
-        """The solver was retired (hung / NaN): swap in the spare if it is loaded (then it solves in shadow until
-        mpc_rearm_s of clean solves); False while there is none (or the re-arms are used up)."""
+        """The solver was retired and its call has not come back (or a NaN QP retired it): swap in the spare that
+        prepare() loaded and warmed before the arm (then it solves in shadow until mpc_rearm_s of clean solves);
+        False while there is none (or the re-arms are used up). Never loads one: that waits for the next
+        prepare() of a disarmed car."""
         if not self.own_solver or self.rearms >= int(float(self.params["mpc_rearm_max"])):
             return False
         sol = take_spare(self.sol.cfg)
         if sol is None:
-            prefetch_spare(self.sol.cfg)
             return False
         self.retired.append(self.sol)    # diagnostics: did the retired call come back, and how late (summary)
         self.sol = sol
         self.rearms += 1
-        prefetch_spare(sol.cfg)            # the next spare
-        self.first, self.X, self.U, self.healthy, self.mode = True, None, None, 0, "fallback"
-        self.recover_frames = max(RECOVER_FRAMES, int(round(float(self.params["mpc_rearm_s"]) / self.st.dt)))
-        self.rearm_pending = True
+        self._shadow_restart()
         log["rearm"] = self.rearms
         return True
 
     def _mpc(self, o: Obs, trim_cmd: Command, log: dict) -> Command:
-        if self.sol.dead and not self._rearm(log):
+        if self.sol.dead and not (self._revive(log) or self._rearm(log)):
             # a solve hung earlier this episode and there is no spare (yet / any more): trim
             log.update({"mode": "trim", "why": "dead", "fallback": 1, "status": STATUS_HUNG})
             self.mode = "trim"
@@ -847,7 +906,8 @@ class MpcDriver:
         else:
             deadline = float(self.params["mpc_deadline_s"])
             if 0.0 <= float(self.params["mpc_hang_at"]) <= o.t and not self.hang_done:
-                self.sol.stall_next, self.hang_done = deadline + 0.2, True   # test hook: a real missed deadline
+                # test hook: a real missed deadline; the call comes back mpc_hang_s after it
+                self.sol.stall_next, self.hang_done = deadline + float(self.params["mpc_hang_s"]), True
             try:
                 status = self.sol.solve(x0, stage, Xg, Ug, iters=iters, deadline_s=deadline)
                 ok_num = bool(np.isfinite(self.sol.x).all() and np.isfinite(self.sol.u).all())
@@ -878,7 +938,7 @@ class MpcDriver:
             if self.rearm_pending:
                 log["rearmed"] = 1         # back on a re-armed solver
             self.recover_frames, self.rearm_pending = RECOVER_FRAMES, False
-            self.mode = "mpc"
+            self.mode = log["mode"] = "mpc"
             self.tail = 0
             self.X, self.U = self.sol.x.copy(), self.sol.u.copy()
             # the command holds for one frame: the plan at the end of the (measured) frame period
@@ -1062,6 +1122,8 @@ class MpcDriver:
                 "why": dict(Counter(f["why"] for f in fr if f.get("fallback") and f.get("why"))),
                 "hangs": int(sum(f.get("why") == "hung" for f in fr)), "rearms": int(sum(1 for f in fr if f.get("rearm"))),
                 "rearmed": int(sum(1 for f in fr if f.get("rearmed"))),
+                "revivals": int(sum(1 for f in fr if f.get("revive"))),
+                "late_returns_s": [round(float(x), 3) for x in self.late_returns], "prepared": dict(self.prepared),
                 "qp_iter_p99": int(np.percentile([f.get("qp_iter", 0) for f in fr], 99)),
                 "qp_iter_max": int(max(f.get("qp_iter", 0) for f in fr)),
                 "hung_late": [(round(r.hung_return["wall_s"], 3), r.hung_return.get("qp_iter"))

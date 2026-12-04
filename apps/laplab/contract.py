@@ -21,6 +21,11 @@ from dataclasses import dataclass
 
 CONTRACT_VERSION = 2
 SUPPORTED_VERSIONS = (1, 2)    # course messages of these versions are read (v2 added topics, changed none of v1)
+# The drive lease: the platform disarms (DISARM_TIMEOUT) when no command of the armed epoch arrived for this long.
+COMMAND_LEASE_S = 0.2
+# The longest a controller frame may wait for one MPC solve (mpc_deadline_s): half the lease, so a missed deadline
+# still leaves the frame's other work, the trim fallback's command and the transport inside the lease.
+SOLVE_DEADLINE_MAX_S = 0.5 * COMMAND_LEASE_S
 
 # version history (docs/16 section 2.1 has the same rows)
 HISTORY = {

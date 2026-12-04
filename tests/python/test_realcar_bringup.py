@@ -1,9 +1,10 @@
 """Feature: the real-car stack runs on the contract topics only, without the game, under the autonomous-system state
 machine (docs/16 sections 2.2 / 2.3, contract v2).
 
-`realcar_bringup.py --mock` starts mock_ac + ac_relay on ROS_DOMAIN_ID 54 (set in-process: pixi's activation sets
-the game's 43; the domain is checked from inside a node) with their own shared-memory names (never the game's), puts
-the car at the skidpad start (as people would), and runs the stack as on the car: the AS node (as_state.py), the
+`realcar_bringup.py --mock` starts the platform on ROS_DOMAIN_ID 54 (set in-process: pixi's activation sets the
+game's 43; the domain is checked from inside a node): dyn_platform.py, the contract's platform topics from DynEnv
+physics on the proxy spec's model (wheel speeds, the relay's virtual cone detector, the drive lease), puts the car
+at the skidpad start (as people would), and runs the stack as on the car: the AS node (as_state.py), the
 course node (typed CourseEstimate) and drive.py --platform realcar --as-gate (MPC + st estimator on the proxy spec's
 model, grip store, no teleport, no game lock). A sim car_bridge plays the car's AS signals and the operators: DSMS on,
 a start-button press before any mission (must do nothing), the skidpad mission, the go once RTAD shows.
@@ -16,8 +17,8 @@ a start-button press before any mission (must do nothing), the skidpad mission, 
   0.3 s and only that until the disarm, standstill within 6 s, EMERGENCY latched after the RES is released.
 - heartbeat: the course node stopped while the car drives -> EMERGENCY (heartbeat:perception_course) within the
   heartbeat timeout + 0.5 s, the same braking.
-Every other process must stay up (a crash fails the run). Takes a few minutes per run (real time). Skipped where the
-ROS build has no AsState (an install from before contract v2) or the track / mock are missing.
+Every other process (the platform too) must stay up (a crash fails the run). Takes a few minutes per run (real
+time). Skipped where the ROS build has no AsState (an install from before contract v2) or the track is missing.
 """
 from __future__ import annotations
 
@@ -40,8 +41,6 @@ def _missing() -> str:
         from ac_msgs.msg import AsState  # noqa: F401
     except ImportError:
         return "ac_msgs without AsState (ROS build from before contract v2)"
-    if not (REPO / "ros2" / "install" / "lib" / "ac_relay" / "mock_ac.exe").exists():
-        return "no mock_ac build"
     if not (REPO / "tracks" / f"{TRACK}.json").exists():
         return f"no tracks/{TRACK}.json"
     return ""
