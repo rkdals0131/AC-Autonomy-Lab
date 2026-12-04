@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -113,6 +114,7 @@ LOW = 0.65          # grip scale at which this car's full-throttle launch spins 
 
 
 class MeasuredSlipTraction(unittest.TestCase):
+    @pytest.mark.slow
     def test_launch_on_estimated_vx(self):
         seeds = range(3)
         jobs = {"ref": {"grip": 1.0}, "off_low": {"grip": LOW, "tc": 0.0}}
