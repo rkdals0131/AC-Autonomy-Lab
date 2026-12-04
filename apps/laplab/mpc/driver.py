@@ -655,7 +655,7 @@ class MpcDriver:
         if hasattr(self, "trim"):
             self.trim.stop_mode = bool(v)
         if v:                              # past the finish: what this run learned about the grip is kept
-            self.save_grip()
+            self.save_grip(wait=False)     # this is a drive-loop frame: the file I/O goes to a worker thread
             if hasattr(self, "trim") and hasattr(self, "post"):   # the stop phase brakes within the grip in use
                 self.trim.stop_grip = (float(self.grip) * float(np.max(self.ay_tab[1])), float(self.post[0]),
                                        math.sqrt(float(self.post[1])), float(self.params["mpc_grip_k"]))
@@ -672,15 +672,34 @@ class MpcDriver:
         ses = ses if isinstance(ses, str) else f"{float(ses):g}"
         return car, str(track or "unknown"), ses
 
-    def save_grip(self) -> None:
-        """Write the grip posterior to mpc_grip_store (once per run; at the finish, or from summary())."""
+    def save_grip(self, wait: bool = True) -> None:
+        """Write the grip posterior to mpc_grip_store (once per run; at the finish, or from summary()). The values
+        are taken now; wait=False (the stop-entry frame, inside the drive loop) writes the file on a worker thread
+        (read, update, replace: file I/O the loop must not wait for), which summary() joins (drive.py calls it at
+        the end of every episode, before the next driver loads the store)."""
         p = getattr(self, "params", None)
         if (p is None or getattr(self, "grip_saved", True) or self.post is None or float(p["mpc_grip_bayes"]) <= 0
                 or not grip_store_path(p) or getattr(self, "t_mpc0", None) is None):
             return
         self.grip_saved = True
-        save_grip(grip_store_path(p), self._grip_key_parts(), float(self.post[0]), float(self.post[1]),
-                  time.time())
+        args = (grip_store_path(p), self._grip_key_parts(), float(self.post[0]), float(self.post[1]), time.time())
+        if wait:
+            save_grip(*args)
+            return
+        self.grip_writer = threading.Thread(target=self._save_grip_bg, args=args, name="grip-store")
+        self.grip_writer.start()           # not a daemon: an exit right after the finish still writes the file
+
+    def _save_grip_bg(self, *args) -> None:
+        try:
+            save_grip(*args)
+        except OSError as e:               # reported by summary(); the run itself is not affected
+            self.grip_save_error = f"{type(e).__name__}: {e}"
+
+    def join_grip_writer(self, timeout_s: float = 5.0) -> None:
+        th = getattr(self, "grip_writer", None)
+        if th is not None:
+            th.join(timeout_s)
+            self.grip_writer = None
 
     # drive.py calls commit_executed(cmd) on a shadow that has external_commit: the MPC then starts its next plan
     # from the command the car really got (delta, Fx in x0; the internal estimator's history), not its own
@@ -1207,6 +1226,7 @@ class MpcDriver:
 
     # ------------------------------------------------------------------ diagnostics
     def summary(self) -> dict:
+        self.join_grip_writer()
         self.save_grip()
         fr = [f for f in self.frames if f["mode"] not in ("launch", "stop")]
         if not fr:
@@ -1231,6 +1251,7 @@ class MpcDriver:
                 "qp_iter_max": int(max(f.get("qp_iter", 0) for f in fr)),
                 "hung_late": [(round(r.hung_return["wall_s"], 3), r.hung_return.get("qp_iter"))
                               if getattr(r, "hung_return", None) else None for r in self.retired if getattr(r, "hung", False)],
+                **({"grip_save_error": self.grip_save_error} if getattr(self, "grip_save_error", None) else {}),
                 "grip_end": round(float(self.grip), 4), "mu_hat": round(float(self.post[0]), 4),
                 "mu_sd": round(math.sqrt(self.post[1]), 4), "mu_low": round(float(self.post[2]), 4),
                 "t_sure": None if self.t_sure is None else round(float(self.t_sure), 2),
