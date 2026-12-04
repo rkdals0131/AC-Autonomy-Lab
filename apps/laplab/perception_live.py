@@ -492,18 +492,33 @@ class CourseClient:
 
 
 class RosCourseClient(CourseClient):
-    def __init__(self, node, course_topic: str = "/ac/perception/course", cmd_topic: str = "/ac/perception/course_cmd"):
+    """CourseClient on an rclpy node: ac_msgs/CourseCommand out, ac_msgs/CourseEstimate in (perception_course
+    payload_to_msg / msg_to_payload); transport json: the old std_msgs/String JSON topics (one release)."""
+
+    def __init__(self, node, course_topic: str = "/ac/perception/course", cmd_topic: str = "/ac/perception/course_cmd",
+                 transport: str = "auto"):
         super().__init__()
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
-        self.node, self._String = node, String
+        import perception_course as PCo
+        self.node, self._String, self._PCo = node, String, PCo
+        self.M, self.transport = PCo.course_messages(transport)
         rel = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.pub = node.create_publisher(String, cmd_topic, rel)
-        self.sub = node.create_subscription(String, course_topic, lambda m: self.on_payload(json.loads(m.data)), latched)
+        if self.M is not None:
+            self.pub = node.create_publisher(self.M.CourseCommand, cmd_topic, rel)
+            self.sub = node.create_subscription(self.M.CourseEstimate, course_topic,
+                                                lambda m: self.on_payload(PCo.msg_to_payload(m)), latched)
+        else:
+            self.pub = node.create_publisher(String, cmd_topic, rel)
+            self.sub = node.create_subscription(String, course_topic, lambda m: self.on_payload(json.loads(m.data)),
+                                                latched)
 
     def send(self, cmd: dict) -> None:
-        self.pub.publish(self._String(data=json.dumps(cmd)))
+        if self.M is not None:
+            self.pub.publish(self._PCo.command_to_msg(cmd, self.M))
+        else:
+            self.pub.publish(self._String(data=json.dumps(cmd)))
 
     def close(self) -> None:
         for f, x in ((self.node.destroy_subscription, self.sub), (self.node.destroy_publisher, self.pub)):

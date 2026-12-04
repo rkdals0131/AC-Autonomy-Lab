@@ -1,17 +1,24 @@
 """Course node: cone map + course fit + refits in their own process (P1, docs/17 section 10.9).
 
 The real car runs mapping and course estimation beside the controller, not inside it. This node takes the cone
-detections (ac_msgs/ConeArray, base_link, capture stamps) and the pose (GT odom here), keeps the map, fits the
-event's course and publishes it; the driver (drive.py --perception ...,remote=1) only builds the path from it and
-swaps it in at its safe point (perception_live.RemoteRefit). No new message types:
+detections (ac_msgs/ConeArray, base_link, capture stamps) and the pose (--odom: GT odom in the game, an INS or an
+estimated odom on the car), keeps the map, fits the event's course and publishes it; the driver
+(drive.py --perception ...,remote=1) only builds the path from it and swaps it in at its safe point
+(perception_live.RemoteRefit). Topics (contract v1, docs/16 section 2, contract.py):
 
-  /ac/perception/course_cmd  std_msgs/String JSON  driver -> node  {"cmd": "reset", "episode": id, "stamp": t}
-                                                   (the car stands at the start from t on: a new map)
-  /ac/perception/course      std_msgs/String JSON  node -> driver  {"episode", "seq", "phase": static|online,
-                                                   "stamp", "kind", "geo" (course parameters), "fit" (fit diag),
-                                                   "quality" {"rms_m", "n", "map_cones"}, "limited", "pose0"}
-  /ac/perception/map         ac_msgs/ConeArray     node -> anyone  map cones in the odom frame (2 Hz),
-                                                   confidence = hits / scans since the reset
+  /ac/perception/course_cmd  ac_msgs/CourseCommand   driver -> node  CMD_RESET, episode, header.stamp = the time from
+                                                     which the car stands at the start (a new map)
+  /ac/perception/course      ac_msgs/CourseEstimate  node -> driver  episode, seq, phase (static|online|failed), kind,
+                                                     the event geometry (skidpad | accel block + cones), reference line
+                                                     and lane edges, quality (fit rms, cones, scans), limited, pose0
+  /ac/perception/map         ac_msgs/ConeArray       node -> anyone  map cones in the odom frame (2 Hz),
+                                                     confidence = hits / scans since the reset
+  /diagnostics               DiagnosticArray         heartbeat (1 Hz; WARN while an episode runs without poses)
+
+Inside, a course is a payload dict (CourseServer.step(): "episode", "seq", "phase", "stamp", "kind", "geo" (course
+parameters), "fit", "quality" {"rms_m", "n", "map_cones", "scans"}, "limited", "pose0"); payload_to_msg /
+msg_to_payload convert it at the topic. --transport json keeps the old std_msgs/String JSON topics (one release,
+for an install without the new messages; auto picks json only when ac_msgs has no CourseEstimate).
 
 Protocol: after a reset the node maps the scans stamped after it; once look_s of pose time has passed (and
 min_scans scans) it publishes the static course (cones seen in >= static_frac of the scans). Then every refit_s
@@ -36,6 +43,9 @@ import perception as P  # noqa: E402
 import perception_live as LV  # noqa: E402
 
 COLOR_OF_LABEL = {"blue": 1, "yellow": 2, "orange": 3, "orange_large": 4}
+KIND_CODE = {"skidpad": 1, "accel": 2}          # CourseEstimate.KIND_*
+PHASE_CODE = {"static": 0, "online": 1, "failed": 2}   # CourseEstimate.PHASE_*
+CMD_RESET = 1                                   # CourseCommand.CMD_RESET
 
 
 # ----------------------------------------------------------------------------------------------- payloads
@@ -109,6 +119,169 @@ def fit_quality(course, cones: np.ndarray) -> dict:
         e = np.abs(np.abs(lat) - course.half_width_m)
     m = e < 0.5
     return {"rms_m": round(float(np.sqrt(np.mean(e[m] ** 2))), 4) if m.any() else None, "n": int(m.sum())}
+
+
+# ----------------------------------------------------------------------------------------------- topic messages
+def course_lines(course, params: dict | None = None, step_m: float = 1.0):
+    """(centerline, left, right) as (N, 2) arrays: the course's path with the default driving options (or params)
+    and its corridor edges (the cone lines), about step_m apart."""
+    from types import SimpleNamespace
+    from driver import default_params
+    path = course.path(params or default_params())
+    xy = np.asarray(path.xy, float)
+    s = np.asarray(path.s, float)
+    k = max(1, int(round(step_m / max(float(np.median(np.diff(s))) if len(s) > 1 else step_m, 1e-3))))
+    idx = np.unique(np.r_[np.arange(0, len(xy), k), len(xy) - 1])
+    seg = np.asarray(path.seg_dir, float)
+    sub = SimpleNamespace(xy=xy[idx], seg_dir=seg[np.minimum(idx, len(seg) - 1)], s=s[idx], length=float(path.length))
+    if isinstance(course, P.SkidpadCourse):
+        from mpc.refs import skidpad_corridor_fast      # same values as course.corridor, ~10x faster
+        cor = skidpad_corridor_fast(course, sub)
+    else:
+        cor = course.corridor(sub)
+    nrm = np.stack([-sub.seg_dir[:, 1], sub.seg_dir[:, 0]], axis=1)
+    return sub.xy, sub.xy + cor.left[:, None] * nrm, sub.xy + cor.right[:, None] * nrm
+
+
+def _stamp_msg(t: float, stamp) -> None:
+    sec = math.floor(t)
+    stamp.sec, stamp.nanosec = int(sec), int(round((t - sec) * 1e9)) % 1_000_000_000
+
+
+def _points(Point, xy) -> list:
+    out = []
+    for x, y in np.asarray(xy, float).reshape(-1, 2):
+        p = Point()
+        p.x, p.y = float(x), float(y)
+        out.append(p)
+    return out
+
+
+def payload_to_msg(p: dict, M, frame_id: str = "odom", lines=None):
+    """A payload dict -> ac_msgs/CourseEstimate. M: namespace with CourseEstimate, Cone, Point (the message classes);
+    lines: (centerline, left, right) arrays or None."""
+    import contract
+    m = M.CourseEstimate()
+    m.header.frame_id = frame_id
+    _stamp_msg(float(p.get("stamp") or 0.0), m.header.stamp)
+    m.contract_version = contract.CONTRACT_VERSION
+    m.episode = str(p.get("episode") or "")
+    m.seq = int(p.get("seq") or 0)
+    m.phase = PHASE_CODE[p.get("phase", "failed")]
+    m.reason = str(p.get("reason") or "")
+    m.fit_rms_m = float("nan")
+    if m.phase == PHASE_CODE["failed"]:
+        return m
+    g = p["geo"]
+    m.kind = KIND_CODE[g["kind"]]
+    m.limited = bool(p.get("limited"))
+    m.pose0 = [float(v) for v in p["pose0"]]
+    m.track_id = str(g.get("track_id") or "")
+    if g["kind"] == "skidpad":
+        k = m.skidpad
+        k.c_right, k.c_left = [float(v) for v in g["c_right"]], [float(v) for v in g["c_left"]]
+        k.r_inner, k.r_outer = float(g["r_inner"]), float(g["r_outer"])
+        k.start, k.finish = [float(v) for v in g["start"]], [float(v) for v in g["finish"]]
+        k.entry_half_width = float(g["entry_half_width"])
+        labels = list(g.get("cone_sides") or [])
+    else:
+        a = m.accel
+        a.start_line, a.dir = [float(v) for v in g["start_line"]], [float(v) for v in g["dir"]]
+        a.length_m, a.half_width_m = float(g["length_m"]), float(g["half_width_m"])
+        a.stage_gap_m, a.run_out_m = float(g["stage_gap_m"]), float(g["run_out_m"])
+        a.event = str(g.get("event") or "accel")
+        labels = []
+    xy = np.asarray(g.get("cones_xy") or [], float).reshape(-1, 2)
+    cones = []
+    for i, (x, y) in enumerate(xy):
+        c = M.Cone()
+        c.id = i
+        c.color = COLOR_OF_LABEL.get(labels[i] if i < len(labels) else "", 0)
+        c.position.x, c.position.y = float(x), float(y)
+        c.confidence = 1.0
+        cones.append(c)
+    m.cones = cones
+    if lines is not None:
+        m.centerline, m.left, m.right = (_points(M.Point, v) for v in lines)
+    q = p.get("quality") or {}
+    m.fit_rms_m = float("nan") if q.get("rms_m") is None else float(q["rms_m"])
+    m.fit_cones, m.map_cones, m.scans = int(q.get("n") or 0), int(q.get("map_cones") or 0), int(q.get("scans") or 0)
+    fit = dict(p.get("fit") or {})
+    m.fit_gate = str(fit.pop("gate", fit.pop("rows", "")) or "")
+    m.diag_json = json.dumps(fit)
+    return m
+
+
+def msg_to_payload(m) -> dict:
+    """ac_msgs/CourseEstimate -> the payload dict the driver side (CourseClient, course_from_geo) uses."""
+    phase = {v: k for k, v in PHASE_CODE.items()}.get(int(m.phase), "failed")
+    p = {"episode": m.episode, "seq": int(m.seq), "phase": phase,
+         "stamp": m.header.stamp.sec + m.header.stamp.nanosec * 1e-9, "contract_version": int(m.contract_version)}
+    if phase == "failed":
+        p["reason"] = m.reason
+        return p
+    kind = {v: k for k, v in KIND_CODE.items()}[int(m.kind)]
+    xy = [[c.position.x, c.position.y] for c in m.cones]
+    if kind == "skidpad":
+        k = m.skidpad
+        geo = {"kind": "skidpad", "c_right": [float(v) for v in k.c_right], "c_left": [float(v) for v in k.c_left],
+               "r_inner": float(k.r_inner), "r_outer": float(k.r_outer), "start": [float(v) for v in k.start],
+               "finish": [float(v) for v in k.finish], "entry_half_width": float(k.entry_half_width),
+               "track_id": m.track_id, "cones_xy": xy,
+               "cone_sides": [LV.LABEL_OF_COLOR.get(int(c.color), "") for c in m.cones]}
+    else:
+        a = m.accel
+        geo = {"kind": "accel", "start_line": [float(v) for v in a.start_line], "dir": [float(v) for v in a.dir],
+               "length_m": float(a.length_m), "half_width_m": float(a.half_width_m),
+               "stage_gap_m": float(a.stage_gap_m), "run_out_m": float(a.run_out_m), "track_id": m.track_id,
+               "event": a.event, "cones_xy": xy}
+    try:
+        fit = json.loads(m.diag_json) if m.diag_json else {}
+    except ValueError:
+        fit = {}
+    if m.fit_gate:
+        fit["gate" if kind == "skidpad" else "rows"] = m.fit_gate
+    rms = float(m.fit_rms_m)
+    p.update({"kind": kind, "geo": geo, "fit": fit,
+              "quality": {"rms_m": None if rms != rms else rms, "n": int(m.fit_cones), "map_cones": int(m.map_cones),
+                          "scans": int(m.scans)},
+              "limited": bool(m.limited), "pose0": [float(v) for v in m.pose0],
+              "lines": {"centerline": [[q.x, q.y] for q in m.centerline], "left": [[q.x, q.y] for q in m.left],
+                        "right": [[q.x, q.y] for q in m.right]}})
+    return p
+
+
+def command_to_msg(cmd: dict, M):
+    """{"cmd": "reset", "episode", "stamp"} -> ac_msgs/CourseCommand."""
+    import contract
+    m = M.CourseCommand()
+    _stamp_msg(float(cmd["stamp"]), m.header.stamp)
+    m.contract_version = contract.CONTRACT_VERSION
+    m.cmd = CMD_RESET if cmd.get("cmd") == "reset" else 0
+    m.episode = str(cmd.get("episode", ""))
+    return m
+
+
+def msg_to_command(m) -> dict:
+    return {"cmd": "reset" if int(m.cmd) == CMD_RESET else str(int(m.cmd)), "episode": m.episode,
+            "stamp": m.header.stamp.sec + m.header.stamp.nanosec * 1e-9}
+
+
+def course_messages(transport: str = "auto"):
+    """(namespace of the message classes, "msg") or (None, "json"). auto: msg when ac_msgs has CourseEstimate."""
+    from types import SimpleNamespace
+    if transport not in ("auto", "msg", "json"):
+        raise ValueError(f"transport {transport}: auto, msg or json")
+    if transport != "json":
+        try:
+            from ac_msgs.msg import Cone, CourseCommand, CourseEstimate
+            from geometry_msgs.msg import Point
+            return SimpleNamespace(CourseEstimate=CourseEstimate, CourseCommand=CourseCommand, Cone=Cone,
+                                   Point=Point), "msg"
+        except ImportError:
+            if transport == "msg":
+                raise
+    return None, "json"
 
 
 # ----------------------------------------------------------------------------------------------- core (no ROS)
@@ -238,6 +411,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seconds", type=float, default=0.0, help="stop after this long (0: run until Ctrl+C)")
     ap.add_argument("--log", default="", help="append every published payload (without the cones) as JSON lines")
     ap.add_argument("--below-normal", action="store_true")
+    ap.add_argument("--transport", default="auto", choices=["auto", "msg", "json"],
+                    help="course topics: ac_msgs CourseEstimate / CourseCommand (msg), the old std_msgs/String JSON "
+                         "(json, one release), auto = msg when built")
+    ap.add_argument("--no-lines", action="store_true", help="leave CourseEstimate centerline / left / right empty")
+    ap.add_argument("--vehicle", default="", help="vehicle spec or sensor fragment JSON (default: the game car's "
+                    "defaults)")
     a = ap.parse_args(argv)
     if a.below_normal:
         from lowprio import below_normal
@@ -249,14 +428,24 @@ def main(argv: list[str] | None = None) -> int:
     from ac_msgs.msg import Cone, ConeArray
     from nav_msgs.msg import Odometry
     from driver import VehicleInfo
+    import contract
 
+    M, transport = course_messages(a.transport)
+    veh = VehicleInfo()
+    if a.vehicle:
+        import vehicle_spec
+        veh = vehicle_spec.vehicle_info_file(a.vehicle)
     rclpy.init()
     node = rclpy.create_node("perception_course")
-    srv = CourseServer(gt_course_for(a.event, VehicleInfo()), VehicleInfo(), look_s=a.look_s, refit_s=a.refit_s,
+    srv = CourseServer(gt_course_for(a.event, veh), veh, look_s=a.look_s, refit_s=a.refit_s,
                        static_frac=a.static_frac, max_step_m=a.max_step, min_change_m=a.min_change, mapper=a.mapper)
     rel = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE)
     latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-    pub_course = node.create_publisher(String, "/ac/perception/course", latched)
+    pub_course = node.create_publisher(M.CourseEstimate if M else String, "/ac/perception/course", latched)
+    hb = contract.Heartbeat(node, "perception_course", stale_s=0.5,
+                            values=lambda: {"transport": transport, "episode": srv.episode or "", "seq": srv.seq,
+                                            "scans": srv.feed.scans, **srv.stats})
+    node.get_logger().info(f"course topics: {transport} (contract v{contract.CONTRACT_VERSION}), odom {a.odom}")
     pub_map = node.create_publisher(ConeArray, "/ac/perception/map", rel)
     frame = {"id": "odom"}
 
@@ -274,19 +463,24 @@ def main(argv: list[str] | None = None) -> int:
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         frame["id"] = m.header.frame_id or frame["id"]
         srv.pose(t_of(m.header), m.pose.pose.position.x, m.pose.pose.position.y, yaw)
+        hb.tick()
 
     def on_cmd(m):
-        try:
-            c = json.loads(m.data)
-        except ValueError:
-            return
+        if M is not None:
+            c = msg_to_command(m)
+        else:
+            try:
+                c = json.loads(m.data)
+            except ValueError:
+                return
         if c.get("cmd") == "reset":
+            hb.expect = True
             srv.reset(c.get("episode", ""), float(c["stamp"]))
             node.get_logger().info(f"reset: episode {c.get('episode')} at {c['stamp']:.2f}")
 
     node.create_subscription(ConeArray, a.cones, on_cones, rel)
     node.create_subscription(Odometry, a.odom, on_odom, QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
-    node.create_subscription(String, "/ac/perception/course_cmd", on_cmd, rel)
+    node.create_subscription(M.CourseCommand if M else String, "/ac/perception/course_cmd", on_cmd, rel)
     logf = open(a.log, "a") if a.log else None
     t_map = [0.0]
     proc_ms: list[float] = []
@@ -296,7 +490,16 @@ def main(argv: list[str] | None = None) -> int:
         out = srv.step()
         if out is not None:
             proc_ms.append((time.perf_counter() - t1) * 1e3)
-            pub_course.publish(String(data=json.dumps(out)))
+            if M is not None:
+                lines = None
+                if not a.no_lines and out.get("phase") != "failed" and srv.course is not None:
+                    try:
+                        lines = course_lines(srv.course)
+                    except Exception as e:  # noqa: BLE001  (information only: never block the course)
+                        node.get_logger().warn(f"course lines: {e}")
+                pub_course.publish(payload_to_msg(out, M, frame["id"], lines))
+            else:
+                pub_course.publish(String(data=json.dumps(out)))
             if logf is not None:
                 logf.write(json.dumps({**{k: v for k, v in out.items() if k != "geo"},
                                        "geo": {k: v for k, v in (out.get("geo") or {}).items()

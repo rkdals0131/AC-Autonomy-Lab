@@ -265,9 +265,20 @@ class LocalClient(LV.CourseClient):
         self.server.reset(cmd["episode"], cmd["stamp"])
 
 
+def topic_round_trip(payload: dict) -> dict:
+    """A payload as the driver receives it from /ac/perception/course: through ac_msgs/CourseEstimate when built,
+    else through the old JSON topic."""
+    import json
+    import perception_course as PCo
+    M, transport = PCo.course_messages("auto")
+    if M is None:
+        return json.loads(json.dumps(payload))
+    return PCo.msg_to_payload(PCo.payload_to_msg(payload, M, "odom"))
+
+
 class SimServerEnv:
     """Kinematic env + simulated 10 Hz cone sensor feeding a CourseServer (the course node without ROS); each
-    step delivers the server's payloads to the client, through a JSON round trip as on the topic."""
+    step delivers the server's payloads to the client, through the topic's message round trip."""
 
     def __init__(self, env, detector, server, client):
         self.env, self.det, self.server, self.client = env, detector, server, client
@@ -276,7 +287,6 @@ class SimServerEnv:
         self.published = []
 
     def _obs(self, o):
-        import json
         self.server.pose(o.t, o.x, o.y, o.yaw)
         if self.next_t is None or o.t >= self.next_t - 1e-9:
             self.next_t = o.t + 0.1
@@ -285,7 +295,7 @@ class SimServerEnv:
         out = self.server.step()
         if out is not None:
             self.published.append(out)
-            self.client.on_payload(json.loads(json.dumps(out)))
+            self.client.on_payload(topic_round_trip(out))
         return o
 
     def reset(self, x, y, yaw):
@@ -338,6 +348,74 @@ class TestCourseNode(unittest.TestCase):
         client.reset("ep1", 0.0)                                    # a new episode: the old payloads are ignored
         client.on_payload({**payload, "seq": 99})
         self.assertIsNone(client.latest)
+
+
+HAVE_COURSE_MSG = False
+try:
+    from ac_msgs.msg import CourseEstimate  # noqa: F401
+    HAVE_COURSE_MSG = True
+except ImportError:
+    pass
+
+
+@unittest.skipUnless(HAVE_COURSE_MSG, "ac_msgs without CourseEstimate (pixi run build)")
+class TestCourseMessage(unittest.TestCase):
+    """The course payload through ac_msgs/CourseEstimate and the reset through CourseCommand (contract v1)."""
+
+    def _round(self, gt, fit, phase="static"):
+        import contract
+        import perception_course as PCo
+        M, transport = PCo.course_messages("msg")
+        self.assertEqual(transport, "msg")
+        xy = P.gt_cones(gt)[0]
+        p = {"episode": "ep7", "seq": 3, "phase": phase, "stamp": 12.345678912, "kind": PCo.course_to_geo(gt)["kind"],
+             "geo": PCo.course_to_geo(gt), "fit": fit,
+             "quality": {**PCo.fit_quality(gt, xy), "map_cones": len(xy), "scans": 21}, "limited": True,
+             "pose0": [1.0, 2.0, 0.3]}
+        lines = PCo.course_lines(gt)
+        m = PCo.payload_to_msg(p, M, "world", lines)
+        self.assertEqual((m.header.frame_id, m.contract_version), ("world", contract.CONTRACT_VERSION))
+        q = PCo.msg_to_payload(m)
+        self.assertEqual((q["episode"], q["seq"], q["phase"], q["kind"], q["limited"]), ("ep7", 3, phase, p["kind"], True))
+        self.assertAlmostEqual(q["stamp"], p["stamp"], places=8)
+        self.assertEqual(q["pose0"], p["pose0"])
+        self.assertEqual(q["quality"]["map_cones"], len(xy))
+        self.assertAlmostEqual(q["quality"]["rms_m"], p["quality"]["rms_m"], places=5)
+        self.assertEqual(q["fit"], fit)
+        est = P.CourseEstimator(gt, VehicleInfo())
+        c = PCo.course_from_geo(q["geo"], est)
+        self.assertEqual(PCo.geo_change(p["geo"], PCo.course_to_geo(c)), 0.0)
+        self.assertEqual(len(q["lines"]["centerline"]), len(lines[0]))
+        return p, q, lines
+
+    def test_skidpad(self):
+        gt = make_course("skidpad_std", VehicleInfo(), event="skidpad", scoring="ksae")
+        p, q, lines = self._round(gt, {"cones": 80, "inner": 30, "outer": 40, "outliers": 2, "template_score": 1.5,
+                                       "gate": "fit"})
+        # cone labels travel as Cone.color: colour labels survive, the GT layout's side names ("ring") do not
+        import perception_course as PCo
+        self.assertEqual(q["geo"]["cone_sides"], [s if s in PCo.COLOR_OF_LABEL else "" for s in p["geo"]["cone_sides"]])
+        # the lane edges lie left / right of the centre line, within the lane half widths
+        c, left, right = (np.asarray(v) for v in lines)
+        self.assertTrue(np.all(np.linalg.norm(left - c, axis=1) < 6.01))
+        self.assertGreater(float(np.median(np.linalg.norm(left - right, axis=1))), 2.5)
+
+    def test_accel(self):
+        gt = make_course("accel_std", VehicleInfo(), event="accel")
+        p, q, lines = self._round(gt, {"cones": 40, "rows": "both"}, phase="online")
+        w = np.linalg.norm(np.asarray(lines[1]) - np.asarray(lines[2]), axis=1)
+        self.assertTrue(np.allclose(w, 2 * gt.half_width_m, atol=1e-6))
+
+    def test_failed_and_command(self):
+        import perception_course as PCo
+        M, _ = PCo.course_messages("msg")
+        m = PCo.payload_to_msg({"episode": "e", "seq": 0, "phase": "failed", "stamp": 3.5, "reason": "too few"}, M)
+        q = PCo.msg_to_payload(m)
+        self.assertEqual((q["phase"], q["reason"], q["episode"]), ("failed", "too few", "e"))
+        c = PCo.msg_to_command(PCo.command_to_msg({"cmd": "reset", "episode": "ep1", "stamp": 4.25}, M))
+        self.assertEqual(c, {"cmd": "reset", "episode": "ep1", "stamp": 4.25})
+        with self.assertRaises(ValueError):
+            PCo.course_messages("xml")
 
 
 class TestNodePipeline(unittest.TestCase):

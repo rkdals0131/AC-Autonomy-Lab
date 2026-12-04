@@ -15,6 +15,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ConeArray.msg"
   "msg/SimCommandResult.msg"
   "msg/ExperimentEvent.msg"
+  "msg/SkidpadGeometry.msg"
+  "msg/AccelGeometry.msg"
+  "msg/CourseEstimate.msg"
+  "msg/CourseCommand.msg"
   "srv/DriveControl.srv"
   "srv/SimCommand.srv"
   DEPENDENCIES std_msgs geometry_msgs
