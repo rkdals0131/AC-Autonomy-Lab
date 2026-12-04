@@ -198,7 +198,11 @@ K1 뒤에도 가끔 lease가 끊겼습니다. G2의 게임 recovery 시도 하�
     - 명령 간격 최대가 100 ms 미만입니다.
     - 러너와 플랫폼이 스스로 등급을 되돌렸습니다(class_restores > 0).
     - 모든 프로세스가 끝까지 살아 있고 종료 코드 0입니다.
+  - 고치기 전(같은 시험, 등급 유지 끔): 불합격했습니다. 플랫폼이 idle에서 시작하며 굶어 텔레포트 서비스가 답하지 않았고(`no response from /ac/sim/command`), 러너가 종료 코드 1로 끝났습니다.
   - 고친 뒤: 합격했습니다. 명령 간격 최대 50.3 / 60.3 ms, p99 18.4 / 18.3 ms, 러너 되돌림 15 / 28회, 플랫폼 되돌림 57회, 플랫폼 lease 끊김 0입니다.
+- 게임(2026-12-05 02:49–02:53, 게임 락 4분, `acl_proving_ground-all`, ucm_2016, 메인 relay 그대로):
+  - 스키드패드 미션 2회(실차 스택 + judge, 식별 모델 v3): 둘 다 합격했습니다. judge 공식 기록은 9.6475 / 9.6155 s, 콘 0, 정지 구역 안입니다. 명령 간격 최대 69.0 / 34.5 ms, p99 21.7 / 22.9 ms, lease 끊김 0입니다. 69 ms 한 번은 프레임이 60.7 ms 늦게 온 경우(대기 구간, 게임·relay 쪽)이고, 루프 안 지연(`pre_ms`)은 0이었습니다. 둘째 미션 중 drive의 등급이 한 번 바뀌었고 keeper가 되돌렸습니다(`class_restores` 1). 같은 시간 Lasso 로그에는 python 제한이 20번 넘게 있었습니다.
+  - `recovery.py game --ctrl mpc_new`, ring_beta-10 / ring_beta+15 × 2 seed: 4회 모두 한 번에 완주했고 킥은 OK였습니다. 명령 간격 최대 31.4–35.3 ms, p99 20.4–20.9 ms, 50 ms 넘은 명령 0입니다.
 - 사용자 조치(이 PC):
   - Process Lasso의 ProBalance 제외 목록(Options → ProBalance → Exclusions)에 `python.exe`, `ac_relay.exe`, `acs.exe`를 넣으십시오. 또는 이 작업 동안 ProBalance를 끄십시오.
   - SmartTrim 제외 목록에도 같은 셋을 넣으십시오. `acs.exe`(게임)가 5시간에 37번, python이 189번 정리됐습니다.
