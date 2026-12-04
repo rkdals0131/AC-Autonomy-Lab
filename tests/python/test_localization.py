@@ -27,7 +27,6 @@ sys.path.insert(0, str(REPO / "apps" / "laplab"))
 
 import bench  # noqa: E402
 from driver import default_params  # noqa: E402
-from localization import Geometry, _est_params  # noqa: E402
 
 HAVE_ROS = all(importlib.util.find_spec(m) is not None for m in ("rclpy", "ac_msgs", "nav_msgs", "std_msgs"))
 
@@ -76,10 +75,100 @@ class EstimatedStateDriving(unittest.TestCase):
             self.assertTrue(all(abs(x["bg_est_dps"] - x["bg_true_dps"]) < 0.05 for x in dr), dr)
 
 
+class RecordedSkidpadAtTheLimit(unittest.TestCase):
+    """The cones package on a recorded Skidpad run as the game records it (localization.py replay): the car holds
+    more lateral force than the filter's tyre model (its grip is 15 % above the model's; the model is never exact),
+    the recorded body acceleration is that of the odometry's reference point (the simulator's body, not
+    base_link), and the cone detector's error grows with range and comes with its covariance. The estimate stays
+    on the ring and its velocities stay right."""
+
+    @pytest.mark.slow
+    def test_lateral_error_on_a_limit_run(self):
+        import perception as P
+        from courses import make_course
+        from driver import default_params as driver_params
+        from dynenv import DynEnv, default_params as dyn_params
+        from episode import EpisodeConfig, run_episode
+        from localization import CourseLandmarks, err_summary, fusion_spec, replay_arrays
+
+        plant = dyn_params()
+        plant["surface_grip"] = 1.15
+        env = DynEnv(plant)
+        dp = driver_params()
+        dp["a_lat"] = 15.0                             # at the plant's limit, above the model's
+        course = make_course("skidpad_std", env.vehicle, event="skidpad", scoring="ksae")
+        path = course.path(dp)
+        rows = []
+
+        class Rec:
+            vehicle = env.vehicle
+
+            def reset(self, x, y, yaw):
+                o = env.reset(x, y, yaw)
+                self._rec(o, 0.0, 1.0)
+                return o
+
+            def step(self, cmd):
+                o = env.step(cmd)
+                self._rec(o, cmd.throttle, cmd.brake)
+                return o
+
+            def release(self):
+                pass
+
+            def _rec(self, o, thr, brk):
+                s = env.s
+                rows.append((o.t, o.x, o.y, o.yaw, o.vx, o.vy, o.yaw_rate, *np.asarray(s.omega[0], float),
+                             *np.asarray(s.delta[0], float), thr, brk))
+
+        res = run_episode(Rec(), course.make_driver(path, env.vehicle, dp), course.make_timer(path),
+                          course.start_pose(path), EpisodeConfig(traj_hz=0.0))
+        self.assertEqual(res["status"], "ok")
+        a = np.array(rows)
+        n = 180                                         # 3 s standing at the start (the static look)
+        stand = np.repeat(a[:1], n, axis=0)
+        stand[:, 0] = a[0, 0] - (n - np.arange(n)) / 60.0
+        stand[:, 4:15], stand[:, 16] = 0.0, 1.0
+        a = np.vstack([stand, a])
+        t, vx, vy, r = a[:, 0], a[:, 4], a[:, 5], a[:, 6]
+        self.assertGreater(float(np.max(np.abs(vx * r))), 14.0)          # really at the limit
+        # Obs.vy is at the model's reference point (here the CG): the simulator's body acceleration is there too
+        ax, ay = np.gradient(vx, t) - r * vy, np.gradient(vy, t) + r * vx
+        z = np.zeros_like(t)
+        d = {"t": t, "x": a[:, 1], "y": a[:, 2], "yaw": a[:, 3], "vx": vx, "vy": vy, "r": r,
+             "w_angular_velocity_radps": a[:, 7:11], "w_steering_angle_rad": a[:, 11:15], "throttle": a[:, 15],
+             "brake": a[:, 16], "acc": np.stack([ax, ay, z], 1), "omega_base": np.stack([z, z, r], 1)}
+        cfg = P.perc_noise({"base": "mid", "ghosts": 0})   # range and bearing noise growing with range
+        cones, labels = P.gt_cones(course)
+        det = P.ConeDetector(cfg, cones, labels, np.random.default_rng(5))
+        scans, nxt = [], -1.0
+        sb = math.radians(cfg.sigma_bearing_deg)
+        for k in range(len(t)):
+            if t[k] >= nxt - 1e-9:
+                nxt = t[k] + 1.0 / cfg.hz
+                xy = det.detect(a[k, 1], a[k, 2], a[k, 3])[0]
+                rel = xy - [cfg.sensor_x_m, 0.0]
+                rng, b = np.hypot(rel[:, 0], rel[:, 1]), np.arctan2(rel[:, 1], rel[:, 0])
+                vr, vt = (cfg.sigma_r0_m + cfg.sigma_r_per_m * rng) ** 2, (rng * sb) ** 2
+                c, s = np.cos(b), np.sin(b)                  # the detector's own covariance (polar -> base_link)
+                cov = np.stack([vr * c * c + vt * s * s, (vr - vt) * c * s, (vr - vt) * c * s, vr * s * s + vt * c * c], 1)
+                scans.append((t[k], xy, cov))
+        e = replay_arrays(d, fusion_spec("cones"), dyn_params(), seed=0, landmarks=CourseLandmarks.from_course(course),
+                          scans=scans)
+        s = err_summary(e, e["v"] > 3.0)
+        self.assertGreater(e["stats"]["cone_used"], 1000)
+        self.assertLess(e["stats"]["cone_rejected"], 0.1 * e["stats"]["cone_used"])
+        self.assertLess(s["lat_rms_m"], 0.05, s)
+        self.assertLess(s["lat_max_m"], 0.2, s)
+        self.assertLess(s["vy_rms_mps"], 0.2, s)
+        self.assertLess(s["vx_rms_mps"], 0.12, s)
+
+
 def _stream_run(event: str, stand_s: float = 3.0):
     """A run in DynEnv (course driver, GT course) after stand_s standing at the start (the static look): per
-    frame the truth, the wheel signals and the simulator's instantaneous body motion at base_link (ax, ay, yaw
-    rate: what the game's /ac/vehicle/state carries), and the cone scans of the calibrated lidar table.
+    frame the truth, the wheel signals and the simulator's instantaneous body motion (ax, ay, yaw rate) at its
+    body point, the one whose velocity the odometry reports (what the game's /ac/vehicle/state carries), and the
+    cone scans of the calibrated lidar table.
     Stamps > 0."""
     import perception as P
     from courses import make_course
@@ -120,7 +209,7 @@ def _stream_run(event: str, stand_s: float = 3.0):
     stand = [(t0 - (n - k) / 60.0, *frames[0][1:4], 0.0, 0.0, 0.0, np.zeros(4), 0.0, 0.0, 1.0) for k in range(n)]
     frames = [(f[0] + 10.0, *f[1:]) for f in stand + frames]
     t, u, r = (np.array([f[k] for f in frames]) for k in (0, 4, 6))
-    v = np.array([f[5] for f in frames]) - r * Geometry(_est_params("default")).p_ref        # lateral velocity of base_link
+    v = np.array([f[5] for f in frames])                 # lateral velocity of the odometry's point
     ax, ay = np.gradient(u, t) - r * v, np.gradient(v, t) + r * u
     frames = [(*f, (float(ax[k]), float(ay[k]), float(r[k]))) for k, f in enumerate(frames)]
     cones, labels = P.gt_cones(course)

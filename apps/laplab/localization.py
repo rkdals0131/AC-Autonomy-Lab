@@ -24,20 +24,23 @@ calibrated effective rolling radius (`calibrate`: a drive with a reference speed
 smaller radius than its nominal one).
 
 Filter (`Localizer`): EKF, state [X, Y, psi, u, v, b_gyro, k_R] (base_link = rear-axle point, body velocities of
-that point, gyro bias, wheel-radius scale error). Prediction with the IMU (exact rotation over the frame);
+that point, gyro bias, wheel-radius scale error). Prediction with the IMU at base_link (exact rotation over
+the frame; a measured acceleration is carried there from its point, Geometry.acc_ref);
 per-frame updates:
-  - wheel speeds: one wheel per frame, by the sign of the measured ax (driving: the slowest wheel, braking: the
+  - wheel speeds: one wheel per frame, by the sign of the CG's ax (driving: the slowest wheel, braking: the
     fastest, else the median), its rigid-body longitudinal velocity with the encoder's wheel angle; sigma grows
     with the used friction (slip), chi-square gate;
-  - lateral velocity pseudo-measurement: a single-track lateral-force observer with the identified model's tyres
-    (estimator.SingleTrackModel, vx and yaw rate pinned to the filter's), sigma = 0.6 deg of slip angle
-    (docs/07 section 6); below 3 m/s the rear axle does not slide;
+  - lateral velocity: the identified model's tyres (estimator.SingleTrackModel) give the lateral force at the
+    filter's slip, measured against the IMU's lateral acceleration (sigma = 0.6 deg of slip angle, docs/07
+    section 6, plus FY_FRAC of the force; weighted by its correlation time VY_TAU_S, not per frame); at the
+    model's force peak it carries no information; below 3 m/s the rear axle does not slide;
   - standstill (all wheels stopped, IMU quiet): zero velocity and the gyro bias (the car stands at the start line
     before every run: the static look).
 GNSS fixes that fail the gate are down-weighted, never dropped (no lock-out once the filter's own error is large).
 Delayed measurements (GNSS, cone scans; stamped with the measurement time) are applied at their frame and the
 frames after it are filtered again from a buffer of the per-frame inputs (no unknown latency).
-Landmarks (`CourseLandmarks`): each detected cone (base_link, capture stamp) becomes a constraint against the
+Landmarks (`CourseLandmarks`): each detected cone (base_link, capture stamp; with the detector's covariance when it
+reports one, else SENSORS['cone_sigma'] by range) becomes a constraint against the
 course: its distance from the nearer circle centre = that ring's radius (skidpad); on accel the mapped lane cone it
 belongs to (both coordinates: across and along the lane), else its offset from the lane axis = +-half width; the
 ring radii are re-measured from the course's own map cones (the fit's r_inner/r_outer are
@@ -93,7 +96,13 @@ Q_POS = 0.002        # m / sqrt(s)
 Q_BIAS = 2e-5        # rad/s / sqrt(s): MEMS gyro bias instability
 Q_KR = 1e-5          # 1 / sqrt(s)
 SLIP_PER_G = 0.05    # wheel slip velocity / speed per g of used friction (the least slipping wheel)
-SLIP_DEG = 0.6       # lateral-velocity observer: slip-angle accuracy (docs/07 section 6)
+SLIP_DEG = 0.6       # lateral-velocity measurement: slip-angle accuracy (docs/07 section 6)
+# The lateral-force measurement's error is tyre-model error: it follows the slip state, so it is correlated over
+# the sideslip dynamics, ~0.1 s for an FS car (m u / (C_f + C_r)), not white per 16 ms frame. Weighted per frame it
+# would count as 6 independent looks in that time and the filter would follow the model's bias near the limit;
+# each frame gets dt / VY_TAU_S of one look's information instead (independent of the frame rate).
+VY_TAU_S = 0.1
+FY_FRAC = 0.05       # the model's lateral force: accuracy as a fraction of the force (judgement, not a fit)
 
 
 # ----------------------------------------------------------------------------------------------- spec
@@ -147,6 +156,10 @@ class Geometry:
             L, lf, tf, tr = vehicle.wheelbase_m, 0.5 * vehicle.wheelbase_m, 1.2, 1.2
             self.R, self.p_ref, self.st = 0.23, 0.0, None
         self.R *= float(radius_scale)
+        # where a measured body acceleration refers to, ahead of base_link: the simulator's body motion
+        # (/ac/vehicle/state, a recording's acc) is that of its body point, the one whose velocity the odometry
+        # reports (p_ref); a car's IMU: its surveyed mount. The emulator carries it to base_link (lever arm).
+        self.acc_ref = self.p_ref
         self.L, self.lf, self.lr = L, lf, L - lf
         self.wx = (L, L, 0.0, 0.0)                     # from base_link (rear axle), FL FR RL RR
         self.wy = (0.5 * tf, -0.5 * tf, 0.5 * tr, -0.5 * tr)
@@ -255,8 +268,8 @@ class SensorEmulator:
         """One frame: (x, y) base_link, vy_ra the lateral velocity of base_link, omega the four wheel speeds
         (rad/s), delta the mean front wheel angle (rad). Returns {'imu': (ax, ay, gz) or None (first frame / a
         jump), 'omega', 'delta', 'gnss': [(t, z)]}.
-        imu_truth: the simulator's own body acceleration (ax, ay) and yaw rate at this frame, when it has them
-        (the game: /ac/vehicle/state). Without them the IMU is the motion between the frame poses, which is exact
+        imu_truth: the simulator's own body acceleration (ax, ay; at Geometry.acc_ref, carried to base_link here)
+        and yaw rate at this frame, when it has them (the game: /ac/vehicle/state). Without them the IMU is the motion between the frame poses, which is exact
         in DynEnv but not in the game: its pose is sampled at the last physics step before the frame (5 or 6
         steps per frame), so pose differences jitter by about 9 % of the motion per frame (docs/07 section 8)."""
         N, rng = self.N, self.rng
@@ -274,6 +287,11 @@ class SensorEmulator:
                     pi = p[5] if p[5] is not None else imu_truth
                     ax, ay, gz = (0.5 * (float(a) + float(b)) for a, b in zip(imu_truth, pi))
                     gz_true = gz
+                    # from the measured point (acc_ref ahead) to base_link: centripetal w^2 l, angular w' l
+                    lv = self.g.acc_ref
+                    r0, r1 = float(pi[2]), float(imu_truth[2])
+                    ax += lv * 0.5 * (r0 * r0 + r1 * r1)
+                    ay -= lv * (r1 - r0) / dt
                 else:
                     dpsi = wrap(yaw - p[3])
                     gz = gz_true = dpsi / dt
@@ -311,13 +329,12 @@ WHEEL_STATES = (IX, IY, IU, IV, IK)      # wheel speeds: velocity (and the posit
 
 
 class _Frame:
-    __slots__ = ("t", "dt", "imu", "omega", "delta", "thr", "brk", "extras", "x", "P", "vyo", "r")
+    __slots__ = ("t", "dt", "imu", "omega", "delta", "thr", "brk", "extras", "x", "P", "r")
 
     def __init__(self, t, dt, imu, omega, delta, thr, brk):
         self.t, self.dt, self.imu, self.omega, self.delta, self.thr, self.brk = t, dt, imu, omega, delta, thr, brk
         self.extras: list = []
         self.x = self.P = None
-        self.vyo = 0.0
         self.r = 0.0
 
 
@@ -348,7 +365,6 @@ class Localizer:
         f.x = np.array([x, y, yaw, u, v, 0.0, 0.0])
         f.P = np.diag([0.01 ** 2, 0.01 ** 2, math.radians(0.1) ** 2, 0.05 ** 2, 0.05 ** 2,
                        max(N["gyro_bias"], 1e-5) ** 2, max(N["wheel_radius"], 1e-4) ** 2])
-        f.vyo = 0.0
         self.frames = [f]
 
     @property
@@ -370,6 +386,8 @@ class Localizer:
         self._delayed(t_meas, ("gnss", tuple(float(v) for v in z)), "gnss_late")
 
     def add_scan(self, t_meas: float, det_xy: np.ndarray, sigma: np.ndarray | None = None) -> None:
+        """det_xy: detected cones (base_link, capture time t_meas). sigma: the detector's per-cone covariance
+        ((n, 2, 2) or (n, 4), base_link axes) or per-cone sigma (n,); None: SENSORS['cone_sigma'] by range."""
         if self.landmarks is None:
             return
         det = np.asarray(det_xy, float).reshape(-1, 2)
@@ -414,11 +432,16 @@ class Localizer:
         filter's velocity, yaw rate, radius scale and vx sigma, the IMU's ax."""
         f = f or self.frames[-1]
         x = f.x
-        ax = float(f.imu[0]) if f.imu is not None else 0.0
+        ax = self._ax_cg(f.imu, float(f.r)) if f.imu is not None else 0.0
         return self.slip.ratios(f.omega, float(x[IU]), float(x[IV]), float(f.r), f.delta, ax=ax,
                                 sigma_v=math.sqrt(max(float(f.P[IU, IU]), 0.0)), radius_scale=1.0 - float(x[IK]))
 
     # ------------------------------------------------------------------ internals
+    def _ax_cg(self, imu, r: float) -> float:
+        """The body's longitudinal acceleration at the centre of gravity (what the tyre forces do: driving,
+        braking, load transfer) from the IMU's at base_link: less the centripetal part of a point lr behind it."""
+        return float(imu[0]) - self.g.lr * r * r
+
     def _index(self, t: float) -> int | None:
         fr = self.frames
         if not fr or t < fr[0].t - 0.02:
@@ -434,7 +457,7 @@ class Localizer:
         f = self.frames[k]
         f.extras.append(item)
         if k == 0:            # the oldest frame in the buffer: apply on top of its posterior
-            self.x, self.P, self.vyo = f.x.copy(), f.P.copy(), f.vyo
+            self.x, self.P = f.x.copy(), f.P.copy()
             self._apply_extra(f, item)
             f.x, f.P = self.x, self.P
             k = 1
@@ -446,13 +469,12 @@ class Localizer:
     def _run(self, f: _Frame, prev: _Frame) -> None:
         """f's posterior from prev's: predict, the per-frame updates, the delayed ones stored at f."""
         self.x, self.P = prev.x.copy(), prev.P.copy()
-        self.vyo = prev.vyo
         r = self._predict(f)
         f.r = r
         self._frame_updates(f)
         for item in f.extras:
             self._apply_extra(f, item)
-        f.x, f.P, f.vyo = self.x, self.P, self.vyo
+        f.x, f.P = self.x, self.P
         f.r = float(f.imu[2] - self.x[IB]) if f.imu is not None else r
 
     def _apply_extra(self, f: _Frame, item) -> None:
@@ -550,8 +572,9 @@ class Localizer:
         if f.imu is None:
             return
         g, N, x = self.g, self.N, self.x
-        ax, ay, gz = f.imu
+        _ax, ay, gz = f.imu
         r = gz - x[IB]
+        ax = self._ax_cg(f.imu, r)           # driving / braking, the used friction: the CG's, not base_link's
         zs = f.omega * g.R
         # standstill: zero velocity, the gyro measures its bias. Stopped wheels alone are not enough (wheels
         # locked under braking while the car slides): the IMU must be quiet too
@@ -562,7 +585,6 @@ class Localizer:
             H[0, IU] = H[1, IV] = H[2, IB] = 1.0
             self._update(np.array([0.0 - x[IU], 0.0 - x[IV], gz - x[IB]]), H,
                          np.diag([0.005 ** 2, 0.005 ** 2, max(N["gyro"], 1e-4) ** 2]), None)
-            self.vyo = 0.0
             return
         # wheel speeds: the least slipping wheel by the sign of the measured longitudinal acceleration
         hs, rows = [], []
@@ -584,27 +606,31 @@ class Localizer:
             self._count("wheel_used")
         else:
             self._count("wheel_rejected")
-        # lateral velocity: single-track lateral-force observer (identified tyres), or no rear slip when slow
+        # lateral velocity: the identified tyres' lateral force at the filter's own slip against the measured
+        # lateral acceleration (Newton at the CG), or no rear slip when slow. Where the model's force no longer
+        # grows with slip (its peak) the measurement carries no information about vy, instead of a model
+        # integrated on its own that runs away once the car holds more force than the model has.
         x = self.x
         u = float(x[IU])
-        if g.st is not None and u >= KIN_BELOW_VX:
-            vy = self.vyo if self.vyo else float(x[IV]) + r * g.lr
-            st = g.st
-            s = VState(0.0, 0.0, 0.0, u, vy, r, ax, u * r)
-            fx_f, fx_r = st.long_forces(s, min(max(f.thr, 0.0), 1.0), min(max(f.brk, 0.0), 1.0))
-            h = f.dt / st.n_sub
-            for _ in range(st.n_sub):
-                _fx, fy, _mz = st.body_forces(s, f.delta, fx_f, fx_r)
-                s.vy += h * (fy / st.m - u * r)
-            self.vyo = s.vy
-            z = s.vy - r * g.lr
-            sig = 0.05 + u * math.tan(math.radians(SLIP_DEG))
-        else:
-            self.vyo = 0.0
-            z, sig = 0.0, 0.1
         H = np.zeros((1, NX))
-        H[0, IV] = 1.0
-        self._update(np.array([z - x[IV]]), H, np.array([[sig * sig]]), None, only=(IU, IV))
+        corr = math.sqrt(max(1.0, VY_TAU_S / max(f.dt, 1e-3)))
+        if g.st is not None and u >= KIN_BELOW_VX:
+            st = g.st
+            s = VState(0.0, 0.0, 0.0, u, float(x[IV]) + r * g.lr, r, ax, ay)
+            fx_f, fx_r = st.long_forces(s, min(max(f.thr, 0.0), 1.0), min(max(f.brk, 0.0), 1.0))
+            fy0 = st.body_forces(s, f.delta, fx_f, fx_r)[1]
+            e = 0.01
+            s.vy += e
+            dfy = (st.body_forces(s, f.delta, fx_f, fx_r)[1] - fy0) / (st.m * e)
+            sig_v = 0.05 + u * math.tan(math.radians(SLIP_DEG))
+            sig_f = FY_FRAC * abs(ay) + N["acc"]
+            H[0, IV] = dfy
+            innov = float(ay) - fy0 / st.m
+            R = ((dfy * sig_v) ** 2 + sig_f ** 2) * corr * corr
+        else:
+            H[0, IV] = 1.0
+            innov, R = 0.0 - float(x[IV]), 0.1 ** 2
+        self._update(np.array([innov]), H, np.array([[R]]), None, only=(IU, IV))
 
     def _gnss(self, f: _Frame, z) -> None:
         lx, ly = SENSORS["gnss_lever_m"]
@@ -644,7 +670,14 @@ class Localizer:
         if lm is None or not len(det):
             return
         a, b = self.N["cone_sigma"]
-        cs = SENSORS["course_sigma_m"]
+        cs2 = SENSORS["course_sigma_m"] ** 2
+        cov = None
+        if sigma is not None:
+            sg = np.asarray(sigma, float)
+            if sg.ndim > 1 or sg.size == 4 * len(det):     # the detector's own 2x2 covariance per cone (base_link)
+                cov = sg.reshape(-1, 2, 2)
+            else:
+                cov = sg.reshape(-1)[:, None, None] ** 2 * np.eye(2)
         X, Y, psi = (float(v) for v in self.x[:3])
         c, s = math.cos(psi), math.sin(psi)
         # associate at the prior of this scan, then update one cone at a time
@@ -655,22 +688,25 @@ class Localizer:
             if not m:
                 self.stats["cone_unmatched"] += 1
                 continue
-            rng = math.hypot(dx, dy)
-            sd = float(sigma[k]) if sigma is not None else a + b * rng
-            for j, (target, _h, _g) in enumerate(m):
-                pairs.append((dx, dy, j, target, math.hypot(sd, cs)))
-        for dx, dy, j, target, sd in pairs:
+            ck = cov[k] if cov is not None else (a + b * math.hypot(dx, dy)) ** 2 * np.eye(2)
+            for j in range(len(m)):
+                pairs.append((dx, dy, j, ck))
+        for dx, dy, j, ck in pairs:
             X, Y, psi = (float(v) for v in self.x[:3])
             c, s = math.cos(psi), math.sin(psi)
             w = np.array([X + c * dx - s * dy, Y + s * dx + c * dy])
             m = lm.match(w, 0.6)
             if len(m) <= j:
                 continue
-            _, hval, grad = m[j]
+            target, hval, grad = m[j]
             H = np.zeros((1, NX))
             H[0, IX], H[0, IY] = grad[0], grad[1]
             H[0, IPSI] = grad[0] * (-s * dx - c * dy) + grad[1] * (c * dx - s * dy)
-            if self._update(np.array([target - hval]), H, np.array([[sd * sd]]), 9.0):
+            # the detection's error along this constraint: its covariance seen through the gradient (a range
+            # error of a far cone is not a lateral one), plus the map's
+            gb = np.array([c * grad[0] + s * grad[1], -s * grad[0] + c * grad[1]])
+            var = float(gb @ ck @ gb) + cs2
+            if self._update(np.array([target - hval]), H, np.array([[var]]), 9.0):
                 self.stats["cone_used"] += 1
             else:
                 self.stats["cone_rejected"] += 1
@@ -840,7 +876,8 @@ def replay_arrays(d: dict, spec: FusionSpec, params: dict | None, seed: int = 0,
                   landmarks: CourseLandmarks | None = None, scans=None, radius_scale: float = 1.0) -> dict:
     """Run the localizer over recorded frames (dynfit.prepare-style arrays: t, x, y, yaw, vx, vy, r,
     w_angular_velocity_radps, w_steering_angle_rad, throttle, brake), frames idx (one continuous stretch).
-    scans: optional [(t, det_xy base_link)] cone scans (package cones). Returns the per-frame errors."""
+    scans: optional [(t, det_xy base_link[, covariance])] cone scans (package cones). Returns the per-frame
+    errors."""
     geom = Geometry(params, radius_scale=radius_scale)
     rng = np.random.default_rng(seed)
     emu = SensorEmulator(geom, spec, rng)
@@ -867,10 +904,13 @@ def replay_arrays(d: dict, spec: FusionSpec, params: dict | None, seed: int = 0,
         for tm, z in m["gnss"]:
             pending.append((tm + SENSORS["gnss_latency_s"], "gnss", tm, z))
         while si < len(sc) and sc[si][0] <= t[k] + 1e-6:
-            pending.append((sc[si][0] + SENSORS["cones_latency_s"], "scan", sc[si][0], sc[si][1]))
+            pending.append((sc[si][0] + SENSORS["cones_latency_s"], "scan", sc[si][0], tuple(sc[si][1:])))
             si += 1
         for p in sorted([p for p in pending if p[0] <= t[k] + 1e-9], key=lambda p: p[2]):
-            (loc.add_gnss if p[1] == "gnss" else loc.add_scan)(p[2], p[3])
+            if p[1] == "gnss":
+                loc.add_gnss(p[2], p[3])
+            else:
+                loc.add_scan(p[2], *p[3])
         pending = [p for p in pending if p[0] > t[k] + 1e-9]
         s = loc.state()
         rows.append((t[k] - t[0], s["x"] - d["x"][idx[k]], s["y"] - d["y"][idx[k]],
@@ -1013,7 +1053,10 @@ def node_main(a) -> int:
         due = sorted([q for q in st["pending"] if q[0] <= t + 1e-9], key=lambda q: q[2])
         st["pending"] = [q for q in st["pending"] if q[0] > t + 1e-9]
         for _, kind, tm, z in due:
-            (loc.add_gnss if kind == "gnss" else loc.add_scan)(tm, z)
+            if kind == "gnss":
+                loc.add_gnss(tm, z)
+            else:
+                loc.add_scan(tm, *z)
         s = loc.state()
         out = Odometry()
         out.header.stamp = m.header.stamp
@@ -1045,9 +1088,12 @@ def node_main(a) -> int:
         if spec.package != "cones":
             return
         xy = np.array([[c.position.x, c.position.y] for c in m.cones], float).reshape(-1, 2)
+        # the detector's covariance of each cone (all zero: it gives none, SENSORS['cone_sigma'] by range)
+        cov = np.array([c.covariance_xy for c in m.cones], float).reshape(-1, 2, 2)
+        cov = cov if len(cov) and np.all(cov[:, 0, 0] > 0.0) and np.all(cov[:, 1, 1] > 0.0) else None
         tm = t_of(m.header)
         # already late by the detector's own latency: apply at once if the filter has passed the capture time
-        st["pending"].append((tm, "scan", tm, xy))
+        st["pending"].append((tm, "scan", tm, (xy, cov)))
 
     from perception_course import course_messages, msg_to_command, msg_to_payload
     M, transport = course_messages(a.transport)
