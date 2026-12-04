@@ -1039,7 +1039,9 @@ def node_main(a) -> int:
     node.create_subscription(String, a.course, on_course, latched)
     node.create_subscription(String, a.course + "_cmd", on_cmd, QoSProfile(depth=20,
                                                                                        reliability=ReliabilityPolicy.RELIABLE))
-    node.get_logger().info(f"localization {spec.label}: {a.odom} -> {a.out}")
+    import os
+    node.get_logger().info(f"localization {spec.label}: {a.odom} -> {a.out} "
+                           f"(ROS_DOMAIN_ID {os.environ.get('ROS_DOMAIN_ID', '0')})")
     t_end = time.monotonic() + a.seconds if a.seconds > 0 else math.inf
     try:
         while rclpy.ok() and time.monotonic() < t_end:
@@ -1051,7 +1053,7 @@ def node_main(a) -> int:
         pass
     finally:
         pm = st["proc_ms"]
-        summ = {"package": spec.label, "frames": st["frames"], "resets": st["resets"], "skipped": st["skipped"],
+        summ = {"package": spec.label, "domain": os.environ.get("ROS_DOMAIN_ID", "0"), "frames": st["frames"], "resets": st["resets"], "skipped": st["skipped"],
                 "gaps": st["gaps"], "imu_from_poses": st["imu_poses"],
                 "err_vs_gt": st["err"].summary(), "stats": loc.stats,
                 "proc_ms_p50": round(float(np.median(pm)), 3) if pm else None,

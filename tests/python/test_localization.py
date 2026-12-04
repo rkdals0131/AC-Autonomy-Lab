@@ -125,7 +125,7 @@ class LocalizationNode(unittest.TestCase):
     """The node on its own graph (a private ROS domain and namespaced topics, never the game's; UDP only: no
     shared-memory segments), fed a streamed accel run with 2 s standing at the start, as on the start line."""
 
-    DOMAIN = "86"
+    DOMAIN = "53"
 
     def _run_node(self, package: str, event: str) -> tuple[list, dict]:
         import rclpy
@@ -218,6 +218,7 @@ class LocalizationNode(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out)
         summ = json.loads(summary.read_text())
         summary.unlink()
+        self.assertEqual(summ["domain"], self.DOMAIN)          # never the game's graph
         return [(f, got.get(round(f[0], 4))) for f in frames], summ
 
     def _check(self, pairs, summ, lat_max: float):
