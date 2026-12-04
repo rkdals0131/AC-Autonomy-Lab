@@ -57,6 +57,8 @@ test-portable = { cmd = "cmake -S tests -B tests/build -G Ninja -DCMAKE_BUILD_TY
 # --manifest-path). test-fast skips @pytest.mark.slow (acados codegen, ONNX export, long closed loops, ROS bring-up)
 test-fast = { cmd = "python tools/run_pytest.py -m \"not slow\" -q" }
 test-python = { cmd = "python tools/run_pytest.py -q" }
+# Comment hygiene of the checkout pixi is started from (CLAUDE.md); test-fast runs it too (test_comment_hygiene)
+lint-comments = { cmd = "python tools/lint_comments.py" }
 # The ROS e2e tests run mock_ac + ac_relay on isolated ROS domains AND isolated shared-memory names
 # (AC_AUTONOMY_SHM_NAMESPACE), never on the game's; sequential so the mock/relay pairs never overlap.
 test = { cmd = "colcon test --merge-install --executor sequential --packages-select ac_relay ac_autonomy ac_experiments && colcon test-result --verbose", cwd = "ros2", depends-on = ["build", "test-portable", "test-python"] }
