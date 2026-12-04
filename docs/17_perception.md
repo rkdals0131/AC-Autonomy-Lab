@@ -22,6 +22,10 @@ Formula Student의 Acceleration과 Skidpad를 대상으로, relay가 게임에�
 | `tests/python/test_perception_p1.py` | 합성 점군/영상 테스트 |
 | `tests/test_core.cpp`, `ros2/src/ac_relay/test/ros_relay_e2e_test.cpp` | relay 수정의 C++ 단위 테스트와 e2e(mock) 테스트 (같은 브랜치) |
 | `apps/laplab/perception_cam.py` | 카메라 콘 검출기(CenterNet형 CNN, ONNX 계약 메타데이터, 거리별 평가, LiDAR+카메라 융합; §9.4) |
+| `apps/laplab/lidar_deskew.py` | 20 Hz 회전 LiDAR(L20)의 자세 이력 deskew 노드: 오도메트리(+자이로) 버퍼, 열 시각별 SE(3) 보간, 마지막 열 기준 (§11) |
+| `apps/laplab/lidar_shadow.py` | 콘 소스들을 GT와 실시간 비교(거리별 재현율·FP, 위치 오차, 마지막 열→콘 지연), `/ac/viz/lidar/gt_cones` (§11) |
+| `bridge/config/foxglove-fsk-dashboard.json` | Foxglove 대시보드 레이아웃(탭: LiDAR, Vehicle; 이후 제어·판단 탭을 붙일 바탕, §11.5) |
+| `tests/python/test_lidar20.py` | 회전 스윕 → deskew 노드 → 콘 노드 연쇄의 기능 테스트(Accel 20 m/s, Skidpad 원) |
 
 ## 2. 합성 센서 감사 (실제 FS 하드웨어 대비)
 
@@ -488,3 +492,136 @@ AC의 시뮬레이션 명령(`SimCommand`: 텔레포트, 리셋, 세션 재시�
 - 0.8 문턱으로 지도 색 틀림이 0–2.5 %p 줄고, 그만큼 모름이 됩니다. 정확도 손실은 명목에서도 accel 0.025뿐입니다.
 - 모름을 표에서 빼는 다수결(모름은 다른 표가 없을 때만)도 재 봤는데 더 나빴습니다. 틀림이 0.6 문턱과 똑같았습니다. 남은 틀림은 대부분 확신 있게 틀린 표, 곧 카메라 클래스나 높은 확률의 HSV 표입니다. 문턱 0.9도 흐림(대비)을 빼면 이득이 없고 모름만 늘어납니다.
 - 어둡거나 흐린 조건에서 skid 지도 색 틀림 7–11 %가 남습니다. 손볼 곳은 §10.8과 같이 카메라 학습 증강(노출 ×0.1–0.4, 흐림+잡음)입니다. 코스 적합은 기하만 쓰므로 영향이 없습니다.
+
+## 11. 20 Hz 회전 LiDAR 주사 패턴과 deskew (L20)
+
+지금까지의 relay LiDAR(L_NOSE)는 깊이 프레임 한 장을 한 순간의 점군으로 바꿨습니다. 실제 회전형 LiDAR는 열마다 찍힌 시각이 달라서, 달리는 차에서는 한 바퀴 안에서 점들이 서로 다른 자세로 찍힙니다. 그래서 그 패턴을 게임에서 재현하고, 실제 차와 같은 방식으로 deskew 해 봤습니다. docs/18 §3.2의 요구(점별 시각 + 오도메트리 deskew)를 게임에서 직접 확인하는 것이 목적입니다.
+
+### 11.1 주사 모델 (relay `RotatingLidar`, `bridge/core/depth_lidar.*`)
+
+| 항목 | 값 / 규약 |
+| --- | --- |
+| 회전 | 20 Hz, 한 바퀴 1024열, 열 시각 `t_col = t_rev + c·(50 ms/1024)`. 바퀴 시작은 stamp 시계에 위상 고정(k번째 바퀴 = k·50 ms) |
+| 열 방향 | 0번 열은 뒤(방위 180°), 위에서 보아 시계 방향: `az = 180° − c·360°/1024` |
+| 링 | 32개, 0° ~ −22.5° 균등(0.726° 간격; OS1-32 "below horizon" 배치급). 0번 링이 가장 아래 |
+| 낸 구간 | 앞 ±90°(열 256..768, 513열), 바퀴 시작 뒤 12.5–37.5 ms. 뒤쪽 반은 카메라가 없어서 냅니다 |
+| 출력 | `/ac/lidar/L20/points`(PointCloud2, `lidar20_link`, relay 배치 x y z range ring time), stamp = **바퀴 시작**, `time` = 점 시각 − stamp. 미리보기 `/ac/lidar/L20/preview/points` |
+| 깊이원 | 같은 위치(후프 0.45, 0, 1.12 m)의 깊이 카메라 2대, yaw ±45°, 10° 아래, 640×248, 수직 시야 46.6°(수평 약 96°), 매 게임 프레임 렌더(`target_hz` 100). 광선마다 축 코사인이 가장 큰 카메라를 미리 골라 둠 |
+| 열 채우기 | 각 열은 시각이 가장 가까운 깊이 프레임에서 뽑습니다(프레임 t_f가 `t < t_f + dt/2`인 열을 채움; dt는 프레임 간격 EMA). 남은 시차(t_col − t_cam, 최대 반 프레임)는 센서 twist로 1차 보정(`p − v·dt − (ω·dt)×p`) |
+| 끊김 | 프레임 간격이 max(50 ms, 6·반 프레임)를 넘으면 그 바퀴를 버리고 다음 열부터 다시 시작 |
+| 설정 | 프리셋 `fsk_e_ucm2016`의 장착 변형 `lidar20`(`sensor_mount_variant`): 카메라 C_L20_LEFT/RIGHT와 L20을 **추가**합니다(변형에 기본에 없는 이름이 있으면 새 센서). 기본 rig와 L_NOSE는 그대로라 기존 소비자는 바뀌지 않습니다. Lua 앱 변경 없음(카메라 슬롯 4개 안) |
+| `/ac/sensors/config` | L20 항목에 `model: "rotating_columns"`, `columns_per_rev`, `az_min/max_deg`, `column0_az_deg: 180`, `rotation: "cw"`, `stamp: "revolution_start"`, `ring0: "lowest"`, `rings`, 고도 범위, `source_cameras` |
+
+시험(`test_core` `test_rotating_lidar_sweep`): 20 m/s, 1.2 rad/s로 도는 차를 해석적 깊이(60 Hz, 흔들림, 프레임 1장 빠짐)로 그려 넣으면, 참 자세로 되돌린 벽 잔차 p95 1.8 cm, 한 순간으로 본 잔차 p50 15.6 cm입니다. 열 시각은 0.025열 안, stamp는 50 ms 배수입니다.
+
+게임 프레임 비용(15 s 측정 × 2회, 기준선 → L20 구독): 59.9 fps 그대로, 프레임 시간 p50 16.7 ms, p99 19.2 → 19.3 ms. 25 ms를 넘는 프레임이 구간마다 3개 생겼고 212 ms 멈칫이 1회 있었습니다. L20은 20.0 Hz, 스캔당 15280점, 31링(맨 아래 링은 대부분 자기 차 마스크), 스캔당 깊이 프레임 2.5장입니다.
+
+### 11.2 deskew 노드 (`lidar_deskew.py`)
+
+```
+pixi run python apps/laplab/lidar_deskew.py --lidar L20 --odom /ac/estimation/odom --imu /ac/imu/data_raw
+```
+
+- 오도메트리(기본 `/ac/estimation/odom`, `--odom /ac/ground_truth/ego/odom`도 가능)를 stamp 순 버퍼(`PoseBuffer`)에 쌓고, 열 시각마다 위치는 선형, 회전은 slerp로 보간합니다(odom에 roll/pitch가 있으면 SE(3)).
+- `--imu`를 주면 회전은 자이로 적분(`GyroBuffer`, 사다리꼴)으로 바꿉니다(LIO 방식).
+- 기준 시각은 **마지막 열**입니다. 모든 점을 그 시각의 `lidar20_link`로 옮기고 출력 stamp = 마지막 열 시각, `time` = 0입니다(`/ac/lidar/L20/deskewed`).
+- 마지막 열을 덮는 odom이 올 때까지 최대 `--max-wait-ms` 60 ms 기다리고, 그래도 없으면 마지막 구간의 속도·각속도로 외삽합니다(통계 `extrapolated`). 대기열은 3스캔입니다.
+- 통계: `/ac/viz/lidar/deskew_stats`(String JSON), `--stats-out`.
+- 게임: deskew p50 6–10 ms(p95 8–19 ms), 대기 p50 3 ms(p95 14–28 ms). 외삽은 텔레포트 직후에만 생겼습니다(669스캔 중 5).
+
+`perception_node.py`에는 `--cloud-topic`(deskew된 점군 구독), `--deskew twist|none`, `--markers`가 붙었습니다. config에 `columns_per_rev`가 있으면 검출기의 기대 점 수를 그 해상도(0.35° × 0.726°)로 계산합니다. `perception_lidar.deskew()`(상수 twist) API는 그대로 둡니다.
+
+**BLAS 스레드:** numpy를 쓰는 ROS 노드 여러 개가 각자 CPU 코어 수만큼 BLAS 스레드를 띄우면 서로 경합해 검출이 2.8 s, 디코드가 376 ms까지 느려졌습니다(약 300배). `lidar_deskew.py`와 `perception_node.py`는 시작할 때 `OMP/OPENBLAS/MKL_NUM_THREADS=1`을 기본값으로 둡니다(이미 정해져 있으면 그대로). 이후 검출 p50은 7 ms입니다.
+
+### 11.3 군집과 시각화
+
+deskew된 점군에서 기존 검출기(RANSAC 지면 → 높이 필터 → 격자 군집 → 형태 검사)를 돌리고 `--markers`로 `/ac/viz/lidar/clusters`(MarkerArray, base_link)를 냅니다.
+
+- 통과한 군집: 클래스 색 원기둥 + "id n=점수".
+- 거부된 군집: 빨간 상자 + "이유 n=점수". 이유는 `radius`, `top`, `n_pts`이고, 가까운 것부터 최대 300개를 냅니다.
+- 매 메시지 첫 마커는 DELETEALL입니다.
+- GT 콘은 `lidar_shadow.py`가 `/ac/viz/lidar/gt_cones`(초록 원기둥, base_link)로 냅니다.
+
+시각화 토픽은 모두 `/ac/viz/lidar/...` 아래에 있습니다.
+
+### 11.4 Shadow 비교 (게임, ACL Proving Ground, 연결 전)
+
+방법:
+- 주행: Skidpad(trim 주행기, GT 코스) 1회 + Accel(path, v_max 30) 1회.
+- 동시에 돌린 콘 소스 다섯 개를 `lidar_shadow.py live`가 GT와 맞춥니다(게이트 0.5 m, 방위 ±55°, 40 m 안).
+  - deskew: 추정 odom + 자이로
+  - deskew_gtpose: GT odom
+  - twist: 상수 twist
+  - raw: deskew 없음
+  - virtual: 기존 `/ac/sensing/cones`
+- 구간 정의: Accel 고속 = v > 12 m/s이고 |r| < 0.2. Skidpad 원 = |r| > 0.6.
+- 지연은 sim 시계로 잽니다. 기준은 마지막 열 시각(virtual은 stamp)이고, 콘 메시지가 도착한 때까지입니다.
+
+| 소스 | 전체 재현율 | FP/스캔 | 오차 p50 / p95 (cm) | Skidpad 원 재현율 / FP | Skidpad 원 오차 p50 | 지연 p50 / p95 (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| deskew (추정 odom) | 0.674 | 0.37 | 3.9 / 43.7 | 0.689 / 0.88 | 6.2 | 48 / 81 |
+| deskew (GT odom) | 0.672 | 0.38 | 3.5 / 43.6 | 0.689 / 0.95 | 5.3 | 45 / 63 |
+| 상수 twist | 0.676 | 0.31 | 4.4 / 42.5 | 0.697 / 0.77 | 7.1 | 32 / 49 |
+| deskew 없음 | 0.442 | 4.37 | 36.9 / 109.7 | 0.342 / 9.46 | 51.1 | 34 / 56 |
+| virtual (`/ac/sensing/cones`) | 0.523 | 0.58 | 10.0 / 45.8 | 0.542 / 0.86 | 11.0 | 67 / 67 |
+
+거리 구간 재현율(deskew, 전체):
+
+| 0–4 m | 4–8 | 8–12 | 12–16 | 16–20 | 20–25 | 25–30 | 30–40 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.75 | 0.99 | 0.99 | 0.88 | 0.71 | 0.44 | 0.28 | 0.13 |
+
+같은 구간의 virtual 재현율은 0.96, 0.96, 0.92, 0.76, 0.41, 0.11, 0, 0입니다.
+
+- **deskew는 필수입니다.** deskew를 하지 않으면 FP가 12배이고, Skidpad 원 오차는 50 cm, 재현율은 0.34입니다. 형태 검사가 번진 콘을 거부합니다.
+- **deskew 방법 사이 차이는 작습니다.** 20 Hz 한 바퀴의 앞 반쪽은 25 ms라, 자세 이력·GT·상수 twist가 cm 단위로만 다릅니다. Skidpad 원에서는 자세 이력이 상수 twist보다 p50으로 1–2 cm 낫습니다. 오프라인에서도 차이는 같은 크기였습니다(Accel 20 m/s 2.2/6.9 cm, Skidpad 원 0.8–1.0/3.0 cm, 이상적 회전 센서).
+- 상수 twist가 지연이 짧은 이유는 odom을 기다리지 않기 때문입니다(deskew 노드 단계가 없음).
+- 0–4 m 재현율이 낮은 원인은 두 가지입니다. 수직 시야의 아래 끝(−22.5°)이 콘 꼭대기를 약 1.9 m 밖에서야 잡습니다. 그리고 ±90° 밖의 옆 콘은 내지 않습니다.
+- **풀지 못한 것: 한 세션의 시각 편향.** 첫 shadow 세션에서 L20 계열 모든 소스(GT odom 포함)의 진행 방향 오차가 −14 ms × 속도였습니다. 콘이 실제보다 가까이 보였고, 그래서 Accel 고속 오차 p50이 20 cm입니다. virtual은 0이었습니다.
+  - 같은 relay로 이어서 돌린 세 세션(연결 주행, L_NOSE 비교, 같은 노드 부하의 L_NOSE 비교)에서는 L20·L_NOSE 모두 0 ± 0.5 ms였습니다.
+  - 의심하는 원인은 기존 GPU 읽기 경로입니다. relay가 `slot.frame_id`가 바뀐 것을 본 뒤 공유 텍스처 한 장을 읽는데, 읽기가 늦으면 다음 프레임의 렌더가 이미 덮어써서 내용은 새 프레임, stamp는 이전 프레임이 됩니다. 앞선 FPS 측정 중 212 ms 멈칫이 그 위상으로 바꿨을 수 있습니다.
+  - 고치려면 Lua에서 이중 버퍼와 프레임 번호를 쓰거나, relay가 읽은 뒤 `frame_id`를 다시 보고 바뀌었으면 버려야 합니다. 재현 시험이 먼저입니다.
+
+### 11.5 연결 주행과 권고
+
+shadow 결과는 virtual과 비교해 재현율이 높고(0.67 대 0.52), FP가 적거나 같고, 오차가 작고(3.9 대 10 cm), 지연이 짧았습니다. 그래서 연결 주행을 1회 했습니다.
+
+- 구성: `drive.py --perception ros:/ac/perception/lidar_cones,protocol=online,look_s=2,mapper=ghost`. 코스 추정의 콘 소스를 deskew된 L20 콘으로 바꾸고, 주행기는 trim(skid_C)입니다.
+- 결과: Skidpad 정상 완주, 랩 4.707 / 4.742 s, 콘 접촉 0, 비용 18.96. 같은 주행기·GT 코스의 shadow 주행은 콘 5개(+1.25 s)로 20.01이었는데, 이 차이는 1회씩이라 우연 범위입니다.
+- 연결 주행 중 shadow(Skidpad 원): deskew 재현율 0.68, FP 1.0, 오차 p50 3.4 cm, 지연 p50 37 ms. virtual은 재현율 0.53, FP 1.5, 오차 11.7 cm였습니다.
+
+권고:
+- **Skidpad에는 꽂아도 됩니다.** `perception_node.py --cloud-topic /ac/lidar/L20/deskewed --deskew none`을 `lidar_deskew.py` 뒤에 두면 됩니다.
+- **Accel 고속은 §11.4의 시각 편향이 다시 나오는지 확인한 뒤에 꽂습니다.** 편향이 나오면 27 m/s에서 40 cm입니다. 코스 적합은 정지 지도라 영향이 작을 수 있지만 확인하지 않았습니다.
+- 실차 구성(`realcar_bringup.py`)에 넣는 일은 G1 파일이라 손대지 않았습니다. 넣을 때는 L20 대신 실제 센서 이름을 쓰고, deskew 노드를 앞에 둡니다.
+
+### 11.6 Foxglove 대시보드
+
+레이아웃 `bridge/config/foxglove-fsk-dashboard.json`은 탭 하나에 묶여 있습니다.
+
+| 탭 | 패널 |
+| --- | --- |
+| LiDAR | 3D raw(`/ac/lidar/L20/points`, `time`으로 색칠, GT 콘 마커), 3D deskewed(`/ac/lidar/L20/deskewed`, 높이로 색칠, `/ac/viz/lidar/clusters`, `/ac/viz/lidar/gt_cones`), 아래에 `/ac/viz/lidar/deskew_stats`와 `/ac/perception/stats` 원문 |
+| Vehicle | 속도·요레이트 그래프(GT, 추정, 자이로) |
+
+제어·판단 탭은 같은 `Tab!dashboard`의 `tabs`에 붙이면 됩니다.
+
+여는 법:
+1. 런처(`apps/launcher/launcher.py`)의 "Foxglove Bridge" 체크로 `foxglove_bridge`를 띄웁니다. 주소는 `ws://127.0.0.1:8765`이고, 설정은 `bridge/config/foxglove.yaml`입니다.
+2. Foxglove에서 Open connection → Foxglove WebSocket → `ws://127.0.0.1:8765`로 연결합니다.
+3. Layouts → Import from file로 위 JSON을 고릅니다.
+
+`foxglove.yaml` 허용 목록에 `/ac/viz/.*`, `/ac/perception/.*`, `/ac/estimation/.*`을 더했습니다. 이 변경은 브리지를 다시 띄워야 적용됩니다.
+
+점군은 0.4 MB 남짓이라 같은 PC의 노드끼리는 공유 메모리 전송으로 갑니다(UDP만 쓰면 best-effort 큰 메시지가 사라집니다).
+
+### 11.7 다시 돌리기
+
+```
+# relay: 설정에 "sensor_mount_variant": "lidar20" (프리셋 fsk_e_ucm2016, auto-match 그대로)
+pixi run python apps/laplab/localization.py node --package gnss --est-model <model.json> --wheel-cal <cal.json>
+pixi run python apps/laplab/lidar_deskew.py --lidar L20 --imu /ac/imu/data_raw
+pixi run python apps/laplab/perception_node.py --source lidar --lidar L20 --no-camera --cloud-topic /ac/lidar/L20/deskewed --deskew none --markers --topic /ac/perception/lidar_cones
+pixi run python apps/laplab/lidar_shadow.py live --sources deskew=/ac/perception/lidar_cones,virtual=/ac/sensing/cones --out <rows.jsonl>
+pixi run python apps/laplab/lidar_shadow.py summarize <rows.jsonl>
+```
