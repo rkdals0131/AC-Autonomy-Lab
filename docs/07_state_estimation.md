@@ -335,3 +335,123 @@ pixi run python apps/laplab/latency.py --session lat1 --analyse          # 저�
   - 관측 나이 분포가 1–16 ms 균등에서 2–5 ms로 모였고(p99 14 ms), 수신 간격이 게임 프레임(16.7 ms)과 같아졌습니다. 명령은 모두 다음 프레임에 받아 갔습니다.
   - 중앙값은 mock(0.8 ms)보다 2 ms 큽니다. 측정 때 오프라인 워커 약 10개(BelowNormal)가 CPU 16스레드의 약 97 %를 쓰고 있었고, 측정 도구 자신의 MMF 폴링 루프도 밀렸습니다(읽기 지연 중앙값 0.8, p90 2.6 ms; `lat_game2`는 0.5 / 1.0 ms). 수신 시각은 같은 Python 루프의 `spin_once`에서 찍으므로 이 지연이 그대로 더해집니다. 측정 프로세스만 HIGH 우선순위로 올린 재측정(`lat_game3_hi`)은 3.4 / 5.9 ms로 나아지지 않았으므로, 남은 몫은 rclpy 수신 경로와 CPU 부하(같은 코어의 하이퍼스레드)로 봅니다. 부하 없는 상태의 게임 값은 아직 재지 않았습니다.
   - 명령 뒤 제어 MMF를 한 번 읽음: `cmd_flags` = 1(`kCmdFlagStampProducerClock`), `sent_qpc_ns`는 Lua 시계 척도입니다(상태 `qpc_ns` − `sent_qpc_ns` = 98.8 s = 마지막 명령 뒤 지난 시간. 호스트 QPC 기준으로는 342476 s 차이).
+
+## 8. GT 없이 주행: 실차 센서로 위치추정 (`localization.py`, 2026-12-04)
+
+지금까지 스택은 자세와 속도를 GT(`/ac/ground_truth/ego/odom`)에서 읽었습니다. 실차에는 GT가 없습니다. 이 절은 실차에 달 수 있는 센서만으로 상태를 추정해 같은 스택을 돌리고, 그 대가를 잽니다. 팀이 결정해야 할 질문은 하나입니다. **Acceleration과 Skidpad에 RTK GNSS/INS가 필요한가, 아니면 IMU + 휠속도 + 조향 엔코더 + 콘 랜드마크로 충분한가?**
+
+**답: RTK는 필요 없습니다.** IMU, 휠속도 4개, 조향 엔코더, 콘 랜드마크(라이다 검출)로 두 종목 모두 GT 상태와 같은 결과(콘 0, 시간 +1 % 안)를 냈습니다. 조건이 셋 있습니다.
+
+1. **유효 회전반경 보정.** 하중을 받은 타이어는 공칭 반경보다 작은 반경으로 굴러갑니다. 게임에서 이 차이는 수 %였습니다(세션 사이 차이는 0.1 % 안). 보정하지 않으면 휠속도로 구한 vx가 같은 비율만큼 틀어집니다. 기준 속도(GNSS나 잰 거리)가 있는 주행 한 번으로 보정합니다(`localization.py calibrate`).
+2. **출발선 정지 중 자이로 바이어스 보정.** 매 주행 전에 출발선에서 정지해 있는 시간(정적 관찰 2 s)에 바퀴가 멈추고 IMU가 조용하면 영속도 갱신으로 자이로 바이어스를 잡습니다. 이것 없이는 바이어스가 yaw로 흘러 Skidpad에서 yaw 오차가 수십 도까지 커졌습니다.
+3. **콘을 랜드마크로 씁니다.** 콘 없이 IMU와 휠만 쓰는 추측항법은 Skidpad 횡오차 RMS가 10–14 cm로 커지고 콘을 칩니다(아래 표). Accel에서는 콘을 차선의 선이 아니라 **점**(맵의 콘 하나하나)으로 써야 종방향 위치도 잡힙니다.
+
+RTK는 정확도를 조금 더 주지만(위치 RMS 약 1 cm) 결과를 바꾸지 않았습니다.
+
+### 8.1 구성
+
+```text
+GT odom + /ac/wheels/state + /ac/vehicle/state ─▶ 센서 에뮬레이터(realcar.NOISE) ─▶ EKF ─▶ /ac/estimation/odom ─▶ drive.py --odom
+/ac/sensing/cones (검출) ─────────────────────────────────────────────────────────┘  ▲
+/ac/perception/course (perception_course: 정적 관찰로 맞춘 코스) ── 랜드마크 ─────────┘
+```
+
+- **센서 패키지** (`gnss` / `cones` / `dr`, `*2`는 realcar.NOISE의 모든 σ × 2):
+
+  | 패키지 | 센서 |
+  | --- | --- |
+  | (a) `gnss` | IMU + 휠속도 4 + 조향 엔코더 + RTK GNSS/INS (안테나 위치, 듀얼 안테나 heading, 도플러 속도; 20 Hz, 지연 30 ms) |
+  | (b) `cones` | IMU + 휠속도 4 + 조향 엔코더 + 콘 검출을 코스(인지로 맞춘 Skidpad 원 / Accel 차선 콘)에 맞춤 (검출 지연 50 ms) |
+  | `dr` | IMU + 휠속도 4 + 조향 엔코더만 (추측항법, 하한) |
+
+- **잡음 모델:** realcar.NOISE(IMU 백색 잡음과 주행마다 뽑는 바이어스, INS 위치·heading·속도, 휠속도, 조향 잡음과 스케일)를 그대로 씁니다. NOISE에 없는 것(주기, 지연, 회전반경 보정 잔차 0.3 %, 차체 롤·피치로 IMU에 새는 중력)은 `SENSORS`에 물리량으로 둡니다. 게임에 맞춘 값은 없습니다.
+- **필터:** EKF, 상태 [X, Y, ψ, u, v, 자이로 바이어스, 회전반경 스케일]. IMU로 예측하고 프레임마다 휠속도(가속 중이면 가장 느린 바퀴, 제동 중이면 가장 빠른 바퀴; σ는 쓰는 마찰만큼 커짐), 단일 트랙 횡력 관측기의 vy 의사측정(6절의 `vymodel`), 정지 시 영속도를 넣습니다. 지연된 측정(GNSS, 콘 스캔)은 측정 시각의 프레임에 넣고 그 뒤 프레임을 다시 거릅니다.
+  - GNSS가 게이트를 넘으면 버리지 않고 가중을 낮춥니다(공분산을 키워 게이트 안으로). 단단한 게이트는 필터 자신의 오차가 게이트보다 커지는 순간 GNSS를 영원히 버립니다.
+- **노드 입력:** odom, 휠, 차량 상태를 header stamp로 버퍼링해 stamp 순서로 처리합니다. 한 프레임은 그 프레임의 휠과 IMU 표본이 다 오거나, 어떤 입력이든 `--wait-ms`(기본 50 ms)만큼 새것이 오면 처리합니다(8.4). IMU는 언제나 측정된 차체 운동(게임: `/ac/vehicle/state`의 가속도·yaw rate, 실차: IMU 드라이버)이고 자세 차이로 만들지 않습니다. 텔레포트(차가 달릴 수 있는 것보다 멀리 움직임)나 시계 되감김에서만 새 주행을 시작합니다.
+- **좌표 규약:** 추정은 GT odom과 같은 frame, 같은 규약(위치 = base_link = 뒷차축, twist.linear.y는 obs_vy_ref 지점)으로 나갑니다. 주행 좌표계는 출발 자세에서 시작합니다(텔레포트할 때마다 새 주행).
+- **소비자:** 모두 odom 토픽을 인자로 받고 기본값은 GT입니다.
+  - `drive.py --odom /ac/estimation/odom --wheel-cal <cal.json>`: 주행기가 보는 상태는 추정입니다. 슬립비는 휠속도와 추정 vx로 계산하고(보정 반경 사용), 슬립각과 하중은 줍니다(None). 타이머와 콘 판정은 계속 GT입니다.
+  - `perception_course.py --odom ...`: 맵을 같은 추정 자세로 만듭니다. 콘 토픽은 best effort로 구독합니다(relay의 `/ac/sensing/cones`가 센서 QoS로 나가므로 reliable 구독은 아무것도 받지 못함). 위치추정 노드도 같습니다. 코스 토픽은 `ac_msgs/CourseEstimate`이고 옛 설치에서는 JSON입니다(`--transport auto`).
+  - 실차(`--platform realcar`)에는 GT가 없으므로 `--odom`이 프레임 시계이자 상태입니다. 게임에서 `--odom`이 GT가 아니면 GT가 프레임 시계와 판정(타이머, 콘)으로 남고, 추정은 주행기의 관측(`observe`)으로만 들어갑니다.
+  - `bench.py`: `fusion` 조건(`fusion gnss`, `fusion cones x2`, ...)과 `fusion` suite.
+
+```powershell
+# 회전반경 보정 (기준 속도가 있는 기록에서; 결과 JSON은 로컬, 커밋하지 않음)
+pixi run python apps/laplab/localization.py calibrate --npz <data.npz> --est-model <model.json> --out <cal.json>
+# 게임: 위치추정 노드 + 코스 노드 + 주행
+pixi run python apps/laplab/localization.py node --package cones --est-model <model.json> --wheel-cal <cal.json> --cones /ac/sensing/cones
+pixi run python apps/laplab/perception_course.py --event skidpad:<track>:ksae --cones /ac/sensing/cones --odom /ac/estimation/odom
+pixi run python apps/laplab/drive.py --env ros --odom /ac/estimation/odom --wheel-cal <cal.json> --perception "ros:/ac/sensing/cones,protocol=online,look_s=2,remote=1" ...
+```
+
+### 8.2 기록된 게임 주행에서 개루프 (실제 움직임 + 에뮬레이션 센서)
+
+게임 기록(`bagdata.py` npz)의 실제 움직임 위에서 센서를 에뮬레이션해 필터를 돌리고 GT와 비교했습니다. Skidpad는 FSK 2026 Skidpad 주행 20회, 출발은 sysid 캠페인의 직선 출발 18회(출발부터 75 m)입니다. 콘 스캔은 보정된 `lidar` 검출 표로 만들었고, 출발 구간에는 규정 크기 차선(75 m, 폭 3 m, 5 m 간격 콘)을 출발 방향에 놓았습니다. 표는 구간별 RMS의 RMS(움직이는 프레임)입니다. 회전반경은 다른 세션의 기록으로 보정했습니다.
+
+| 구간 | 패키지 | 위치 RMS | 위치 최대 | yaw RMS | vx RMS | vy RMS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Skidpad (20) | `gnss` | 1.9 cm | 15 cm | 0.07° | 0.06 m/s | 0.09 m/s |
+| | `gnss*2` | 2.4 cm | 12 cm | 0.12° | 0.07 | 0.10 |
+| | `cones` | 7.3 cm | 18 cm | 0.10° | 0.13 | 0.13 |
+| | `cones*2` | 8.2 cm | 25 cm | 0.14° | 0.16 | 0.14 |
+| | `dr` | 31 cm | 77 cm | 0.88° | 0.11 | 0.13 |
+| | `dr*2` | 48 cm | 146 cm | 1.78° | 0.20 | 0.14 |
+| 출발 75 m (18) | `gnss` | 0.8 cm | 2.1 cm | 0.03° | 0.02 | 0.02 |
+| | `cones` | 1.2 cm | 3.8 cm | 0.03° | 0.05 | 0.01 |
+| | `cones*2` | 1.6 cm | 4.5 cm | 0.04° | 0.06 | 0.01 |
+| | `dr` | 38 cm | 94 cm | 0.07° | 0.18 | 0.01 |
+
+- 추측항법의 출발 구간 오차는 거의 다 종방향입니다. AWD라 출발 중 네 바퀴가 모두 미끄러져 휠속도가 vx를 직접 주지 못합니다. 콘 점이 이것을 잡습니다.
+- Skidpad의 vy 오차(약 0.1 m/s)는 공칭 모델 타이어로 만든 횡력 관측기의 모델 오차입니다. GNSS 도플러 속도가 있어도 크게 줄지 않았습니다(안테나 속도의 횡성분이 yaw rate × 레버암과 섞임).
+
+### 8.3 DynEnv 폐루프: MPC 풀스택 + 인지 코스
+
+ACL Proving Ground All, ucm_2016 v2 모델, MPC 풀스택(그립 베이즈 + 그립 저장소, EPS 액추에이터 `fs_eps_example`), 인지 코스(`lidar` 표, ghost 매퍼, online 재맞춤). 조건마다 seed 4개를 순서대로 돌렸습니다(그립 저장소가 주행을 거듭하며 배움). Skidpad는 모든 조건이 같은 데운 저장소로 시작합니다(차가운 저장소로는 GT 상태 기준도 첫 주행에서 코스를 벗어났음: 상태 추정과 무관). 기준은 같은 인지 코스를 GT 상태로 달린 `perc lidar online`입니다. 위치 오차는 GT 기준 횡(진행 방향에 수직)·종 성분입니다.
+
+| 종목 | 조건 | 완주 | 시간 평균 (s) | GT 대비 | 콘 (4회 합) | 횡 RMS | 횡 최대 | yaw RMS |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Skidpad | GT 상태 | 4/4 | 19.910 | | 1 | | | |
+| | `fusion gnss` | 4/4 | 19.911 | +0.0 % | 0 | 1.1 cm | 2.7 cm | 0.03° |
+| | `fusion gnss x2` | 4/4 | 19.942 | +0.2 % | 0 | 1.2 cm | 3.8 cm | 0.07° |
+| | `fusion cones` | 4/4 | 19.974 | +0.3 % | 1 | 1.3 cm | 6.2 cm | 0.03° |
+| | `fusion cones x2` | 4/4 | 20.041 | +0.7 % | 2 | 1.6 cm | 6.5 cm | 0.06° |
+| | `fusion dr` | 4/4 | 20.206 | +1.5 % | 6 | 9.8 cm | 26 cm | 0.12° |
+| | `fusion dr x2` | 3/4 | 20.437 | +2.6 % | 11 | 12.8 cm | 37 cm | 0.50° |
+| Accel | GT 상태 | 4/4 | 7.249 | | 0 | | | |
+| | `fusion gnss` | 4/4 | 7.219 | −0.4 % | 0 | 0.6 cm | 2.0 cm | 0.03° |
+| | `fusion gnss x2` | 4/4 | 7.207 | −0.6 % | 0 | 0.9 cm | 2.5 cm | 0.07° |
+| | `fusion cones` | 4/4 | 7.209 | −0.6 % | 0 | 2.1 cm | 8.7 cm | 0.05° |
+| | `fusion cones x2` | 4/4 | 7.229 | −0.3 % | 0 | 1.6 cm | 4.7 cm | 0.06° |
+| | `fusion dr` | 4/4 | 7.240 | −0.1 % | 0 | 3.8 cm | 23 cm | 0.07° |
+| | `fusion dr x2` | 4/4 | 7.241 | −0.1 % | 0 | 12.7 cm | 55 cm | 0.18° |
+
+- Skidpad의 시간은 콘 벌점을 포함합니다. `gnss`·`cones`의 콘은 GT 상태 기준과 같은 수준이고, 그 주행들의 횡오차 최대는 3–6 cm였습니다. MPC 자체가 한계에서 달려 가끔 콘을 스칩니다.
+- Accel의 추정 상태 주행이 GT보다 조금 빠른 것은 슬립비 신호 차이입니다. GT 기준은 게임 쪽 슬립비(특권 신호)를, 추정 조건은 휠속도와 추정 vx로 계산한 슬립비를 받아 TC가 조금 다르게 움직입니다.
+- 추측항법(`dr`)은 Skidpad에서 콘이 늘고(6–11개) 2배 잡음에서 DNF 1회가 났습니다. 콘 랜드마크가 필요한 이유입니다.
+
+### 8.4 게임 확인 (2026-12-04, ACL Proving Ground All, KSAE)
+
+게임에서 실제로 돌렸습니다. relay가 GT odom, `/ac/wheels/state`, `/ac/vehicle/state`(차체 가속도·yaw rate), `/ac/sensing/cones`(relay 검출기)를 내고, 위치추정 노드(`cones` / `gnss`, realcar.NOISE 1배)가 `/ac/estimation/odom`을 냅니다. 코스 노드(`perception_course.py`)는 같은 추정 자세로 맵을 만듭니다. 주행은 `drive.py --odom /ac/estimation/odom --perception "ros:/ac/sensing/cones,protocol=online,look_s=2,remote=1"`입니다. MPC 풀스택(그립 베이즈 + 저장소, EPS 가상 액추에이터)이고, 그립 저장소는 조건마다 같은 데운 저장소에서 시작했습니다. 조건마다 2회 달렸고, 기준은 같은 구성을 GT 상태로 달린 것입니다. 위치 오차는 노드가 GT와 비교한 값입니다(움직이는 프레임).
+
+| 종목 | 조건 | 시간 (s) | GT 대비 (평균) | 콘 | DNF | 횡 RMS (최대) | 종 RMS | yaw RMS |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Accel | GT 상태 | 7.090, 7.082 | | 0 | 0 | | | |
+| | `cones` | 7.143, 7.118 | +0.6 % | 0 | 0 | 0.9 cm (2.8 cm) | 16 cm | 0.04° |
+| | `gnss` | 7.103, 7.100 | +0.2 % | 0 | 0 | 0.5 cm (1.7 cm) | 1.0 cm | 0.04° |
+| Skidpad | GT 상태 | 19.756, 19.981 | | 0 | 0 | | | |
+| | `cones` | 19.892, 20.082 | +0.6 % | 0 | 0 | 7.6 cm (19 cm) | 18 cm | 0.37° |
+| | `gnss` | 19.986, 20.235 | +1.2 % | 0 | 0 | 1.9 cm (13 cm) | 1.9 cm | 0.08° |
+
+- 기준(콘 0, DNF 0, GT 대비 +1 % 안)을 Skidpad `gnss`만 조금 넘었습니다. GT 상태 2회 자체가 평균에서 ±0.6 % 흩어져 있어서, 2회 표본으로는 +1.2 %와 GT를 구분할 수 없습니다.
+- 처음 돌린 Skidpad(`cones` +2.8 %, `gnss` +1.8 %, 콘 0)에서는 노드가 IMU를 GT 자세 차이로 만들고 있었습니다. relay는 한 프레임의 odom, 휠, 차량 상태를 정해진 순서 없이 보내는데, 노드가 odom이 오는 즉시 프레임을 처리해서 늦게 온 차량 상태를 하나도 쓰지 못했습니다. 게임 자세는 물리 스텝에서 샘플되므로(8.5) 추정 yaw rate 오차가 5.8 °/s RMS였고, MPC의 그립 추정이 낮아져 느리게 달렸습니다. 노드가 입력을 header stamp 순서로 버퍼링하도록 고치자(한 프레임은 휠과 IMU 표본이 다 오거나, 어떤 입력이든 `--wait-ms`(50 ms)만큼 새것이 오면 처리) yaw rate 오차가 0.5 °/s로 줄었고, 표의 Skidpad 행이 그 결과입니다. 실차에서도 같은 코드가 동작합니다: 센서는 각자의 주기와 stamp로 오고, 노드는 IMU를 자세 차이로 만들지 않습니다.
+- **미해결:** 게임 Skidpad에서 `cones` 패키지의 횡오차(RMS 7–8 cm)가 DynEnv 폐루프(1.3 cm)보다 큽니다. relay 검출기의 오차 모델(거리·방위 바이어스, 원 위 콘의 검출 분포)이 DynEnv의 보정된 `lidar` 표와 다른 것으로 의심하지만 이번에는 확인하지 않았습니다. 콘 0으로 완주했고 시간도 기준 안이므로 RTK 답은 바뀌지 않습니다.
+
+### 8.5 확인된 것과 한계
+
+- **테스트(`tests/python/test_localization.py`, 합성 데이터):** DynEnv에서 Skidpad와 Accel을 세 패키지와 `cones*2`의 추정 상태로 달려 콘 0, GT 상태 시간 +1 % 안, 횡오차·yaw·vx 한계 안, 자이로 바이어스를 출발 정지에서 되찾음. ROS 노드를 따로 띄운 도메인(53)에서 스트리밍한 주행으로: 추정이 GT odom 규약으로 나오고 run을 따라감, 차량 상태(IMU)가 한 프레임 늦게 와도 프레임마다 쓰임(yaw rate 오차 0.5 °/s 안; 대기 창이 없으면 실패), 콘 스캔을 best effort로 받음, `cones` 패키지는 perception_course가 맞춘 코스를 랜드마크로 씀.
+- **게임의 자세는 물리 스텝에서 샘플됩니다.** 프레임(16.7 ms)마다 물리 스텝(3 ms)이 5개 또는 6개 들어가므로, 연속 프레임 자세의 차이는 프레임 stamp 간격보다 최대 ±9 % 길거나 짧은 움직임입니다(stamp 간격 자체는 0.09 ms 안으로 고름). Skidpad에서 자세 차이로 만든 yaw rate는 GT의 `angular.z`와 RMS 5 °/s 차이가 났습니다. 바이어스도 스케일도 시간 차도 아닌 0 평균 지터이고(yaw rate 적분은 GT yaw와 0.3° 안에서 맞음), GT 쪽 산물입니다. 그래서 게임과 그 기록에서는 IMU를 자세 차이가 아니라 게임의 차체 가속도·yaw rate(`/ac/vehicle/state`)의 프레임 평균으로 에뮬레이션합니다. DynEnv는 자세 차이가 정확하므로 그대로 씁니다.
+- 위의 yaw rate 오차(개루프 Skidpad 약 1 °/s, 게임 0.5 °/s RMS)는 프레임 평균 대 순간값의 차이(반 프레임)입니다. 실제 IMU도 프레임 동안 적분한 값을 주므로 같은 성질입니다.
+- 검출기의 거리 바이어스(보정된 `lidar` 표)가 콘 랜드마크의 종방향 오차(Accel 5–16 cm RMS)를 만듭니다. 횡오차에는 거의 영향이 없습니다.
+- **미해결:** 게임 Skidpad의 콘 패키지 횡오차(7–8 cm RMS)가 DynEnv(1.3 cm)보다 큽니다. 의심: relay 검출기의 오차 모델(8.4).
+- 에뮬레이터는 GT에서 센서를 만듭니다. 실차에서는 이 자리에 실제 센서 드라이버가 들어갑니다. 잡음·바이어스·지연은 실차에서 재서 realcar.NOISE와 `SENSORS`를 바꿔야 합니다(docs/16 §3).
+- 노면 경사, 롤 각 추정, IMU 장착 오차, GNSS 다중경로·끊김은 모델링하지 않았습니다.
