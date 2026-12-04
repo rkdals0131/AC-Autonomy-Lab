@@ -449,6 +449,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--as-gate", action="store_true", help="ros: arm only while the stack's AS node (as_state.py, "
                     "contract v2) says DRIVING; brake + disarm when it leaves it; report the mission to it")
     args = ap.parse_args(argv)
+    if args.env == "ros":
+        from lowprio import above_normal, keep_class
+        above_normal()     # before the heavy imports, and kept: a busy normal-class start gets tamed (lowprio.keep_class)
+        keep_class()
 
     import bench
     cands = [bench.Candidate.from_spec(args.cand)] + [bench.Candidate.from_spec(s) for s in args.shadow]
@@ -677,6 +681,7 @@ def _run(args, cands, ros: bool) -> int:
                     res["cmd_gaps"] = e.cmd_gap_summary()
                     if threads is not None:
                         res["cmd_gaps"]["control_threads"] = dict(threads.raised)
+                        res["cmd_gaps"]["class_restores"] = threads.class_restores
                         res["cmd_gaps"]["young_gc"] = gcl.young
                 if getattr(e, "as_gate", False):
                     res["as_log"] = list(e.as_log)

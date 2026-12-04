@@ -156,6 +156,54 @@ U1이 런처에서 돌린 게임 스키드패드 미션(R2 4.860 + L2 4.794 = 9.
 - 시험: `tests/python/test_realcar_bringup.py`의 `test_skidpad_mission_keeps_the_lease_under_cpu_load`(slow)입니다. 바쁜 프로세스 4개를 띄우고 mock 미션을 돌립니다. 판정 전부(정지 구역 안, FINISHED, 크래시 없음), 플랫폼 lease 끊김 0, 명령 간격 최대가 lease의 절반 미만이어야 합니다.
 - 남은 것: 정지 단계에 들어갈 때 MPC `stop_mode`가 그립 저장소에 파일을 씁니다(`save_grip`, 루프 안의 동기 I/O). 이번 원인은 아니지만, 디스크가 느리면 그 한 프레임이 늦습니다. MPC 담당에게 넘겼습니다.
 
+#### K1 뒤에 남은 lease 끊김: 프로세스 길들이기 도구가 우선순위 등급을 내림 (K2, 2026-12-05)
+
+K1 뒤에도 가끔 lease가 끊겼습니다. G2의 게임 recovery 시도 하나(344 ms 간격 한 번, GC 아님), V1의 viz 끔 mock 미션(출발 직후 281 ms, CPU 94 %), G2의 첫 슬롯(모든 시도 `disarm:TIMEOUT`)입니다. lease 200 ms와 기한 0.1 s는 그대로 둡니다.
+
+- 원인(이 PC): Process Lasso의 ProBalance입니다. 설정은 `TameOnlyNormal=true`, 프로세스 5 %·0.9 s 초과면 제한, 최소 4.2 s입니다. 바쁜 **보통 등급** 프로세스를 보통 아래로 내렸다가, 끝나면 처음 본 등급으로 "복원"합니다. 로그는 `C:\ProgramData\ProcessLasso\logs`이고, 읽기만 했습니다.
+  - 실험: 보통 등급으로 바쁘다가 제한된 프로세스가 스스로 보통 이상으로 올라가도 5 s 뒤 ProBalance가 **보통으로 되돌렸습니다**. 처음부터 보통 이상인 프로세스는 건드리지 않았습니다(12 s 바쁨, 조치 0).
+  - 우리 실시간 프로세스(drive.py, recovery.py game, dyn_platform)는 셸·스크립트에서 보통 등급으로 시작합니다. 무거운 import 뒤에야 `above_normal()`을 불렀으므로 그 사이 제한되면 이후 보통이나 보통 아래로 돌아갑니다.
+  - 기록: 12-04 22:00–12-05 01:09에 python.exe 제한 309회, 메인 relay `ac_relay.exe`(보통 등급) 제한 1회(23:40:19–24, 시작 직후)가 있었습니다. G2의 끊긴 시도(텔레포트 확인 23:11:48.1 → 4.1 s 뒤 끊김)와 정확히 같은 23:11:48–53에 python PID 40480이 제한·복원됐습니다. 로그에 명령줄이 없어 그 PID가 recovery 프로세스였는지는 확정하지 못합니다.
+- 기제: 등급이 내려가도 루프 스레드는 시간 임계(K1)라 그대로입니다. 그러나 프레임과 명령을 나르는 DDS 스레드, 시작 중인 import, ControlThreads가 아직 올리지 않은 새 스레드는 등급의 기본 우선순위로 내려가 배치 작업 아래가 됩니다.
+  - 재현: DynEnv mock, 도메인 69, `recovery.py game` mpc_new, SET_VELOCITY 킥. 바쁜 프로세스 4개와 플랫폼·러너를 코어 4개에 묶어 기계를 포화시켰습니다.
+    - 러너를 idle 등급으로 내리면 프레임이 1 s 끊겨 `stale_ground_truth`로 끝났습니다(두 시도 모두).
+    - 시작 중에 내리면 플랫폼이 첫 프레임도 못 냈고, 러너는 relay를 기다리다 `relay_stall`이 났습니다.
+    - 같은 조건에서 보통 이상 등급을 지키면 명령 간격 최대 36 ms였습니다.
+- 확인했고 원인이 아닌 것(같은 재현에서):
+  - SET_VELOCITY 경로: `call_async`는 기다리지 않고 결과는 spin에서 받습니다. 킥 4회 중 명령 간격 최대 32–36 ms였습니다.
+  - DDS 발견: 2.5 s마다 새 참여자 35개가 붙어도 최대 35 ms였습니다.
+  - 작업 집합 정리: SmartTrim처럼 drive와 플랫폼을 5 s마다 `EmptyWorkingSet`했습니다(drive 283 → 17 MB). 명령 사이 페이지 폴트는 최대 4489개였지만 간격은 최대 40 ms였습니다. 다만 메모리 부하 69 %에서 잰 값이고, SmartTrim은 75 % 이상에서 돕니다.
+  - 타이머 해상도: `spin_once(5 ms)`가 최대 16.6 ms(15.6 ms 틱)입니다. 대기 중 80 ms 재전송이 있어 lease에는 닿지 않습니다.
+  - 예비 솔버 교대: 늦은 명령 기록의 스레드는 `mpc-solver` 둘뿐이었습니다.
+  - 기준(주입 없음, 부하 4 + 메인 세션 시험): 4회 최대 32–36 ms, p99 20 ms, 플랫폼 lease 끊김 0이었습니다.
+- 각 사례:
+  - G2 344 ms: 늦은 명령이 `act` 구간이었지만, act_ms 7.8 ms와 이전 프레임이 정상이었습니다. 시간은 step 입구에서 publish 사이에 사라졌습니다. 위 제한 시간과 겹칩니다. 강등 재현에서도 같은 모양의 늦은 명령이 나왔습니다(act 10–12 ms, publish 0.1 ms, 간격 53–91 ms). 다만 그 재현은 진단 덤프(`faulthandler`)가 켜진 상태였고, 그 덤프 스레드도 굶어 루프를 붙잡았습니다. 그래서 덤프는 지웠고, 정확한 대기 지점은 확정하지 못했습니다.
+  - V1 281 ms: drive와 플랫폼이 같이 멈췄습니다(플랫폼 프레임 324 ms 늦음). 이 기록은 남은 것이 적어 확정하지 못했습니다. 그 시각 근처(22:14:46–50)에 SmartTrim이 python 8개를 정리했고 ProBalance도 여러 python을 제한했습니다.
+  - R3 112.8 ms: DynEnv 벤치의 worker는 일부러 보통 아래(`below_normal`)입니다. 부하에서 선점되는 것은 설계대로이고, lease 경로가 아닙니다.
+  - G2 첫 슬롯: 오래된 FastDDS SHM 파일로 전송이 망가진 경우로 봅니다(main 세션의 15 Hz 관찰). 그 슬롯의 결과 파일은 둘째 슬롯이 덮어써서 간격 기록이 없습니다. 강제 종료가 금지라 재현하지 않았습니다.
+- 고친 것(`lowprio.keep_class`, `ControlThreads`):
+  - drive.py(`--env ros`), `recovery.py game`, dyn_platform은 인자를 읽자마자 `above_normal()`을 부르고 `keep_class()`로 그 등급을 지킵니다. 시간 임계 스레드 하나가 50 ms마다 등급을 확인하고, 바뀌었으면 되돌립니다. 시작, relay 대기, 정지 대기, arm 중에도 지키고, `ControlThreads.tick()`도 프레임마다 확인합니다.
+  - ProBalance는 보통 등급만 길들이므로, 되돌린 뒤에는 다시 건드리지 않습니다.
+  - dyn_platform(mock의 relay 자리)도 플랜트 루프와 ROS executor를 시간 임계로 올립니다.
+- 계측:
+  - 늦은 명령 기록에 `pub_ms`(publish 호출), `pre_ms`(프레임 입구부터 publish까지), `after_prev_ms`(앞 명령 뒤 정리), `page_faults`, `ws_mb`, `priority_class`(arm 때와 다를 때)가 붙습니다.
+  - 요약에는 `page_faults_max`, `class_changed_frames`, `class_restores`가 있습니다.
+  - dyn_platform의 `platform_stats`에는 `delivery_ms_max`(보낸 시각 `sent_steady_ns`부터 도착까지, 같은 PC의 QPC)가 있습니다. `lease_events`에는 끊길 때 마지막 명령 뒤 시간, 그 프레임의 지연, 다음 명령이 앞 명령 뒤 몇 ms에 보내졌는지가 남아, 보낸 쪽이 늦었는지 받은 쪽이 늦었는지를 가릅니다. `page_faults_max`, `class_changes`, `class_restores`도 있습니다.
+- 시험: `tests/python/test_lease_under_load.py`(slow, 도메인 67, SHM 기본 전송)입니다.
+  - 바쁜 프로세스 4개와 플랫폼·러너를 코어 4개에 묶고, 길들이기 스레드가 2 s마다 러너와 플랫폼을 idle 등급으로 내립니다.
+  - 그 상태에서 `recovery.py game`(mpc_new, ring_beta-10 / ring_beta+15, 킥)을 돌립니다.
+  - 합격 조건:
+    - 두 회차 모두 한 번에 완주하고 킥이 OK입니다.
+    - 플랫폼 lease 끊김 0입니다.
+    - 명령 간격 최대가 100 ms 미만입니다.
+    - 러너와 플랫폼이 스스로 등급을 되돌렸습니다(class_restores > 0).
+    - 모든 프로세스가 끝까지 살아 있고 종료 코드 0입니다.
+  - 고친 뒤: 합격했습니다. 명령 간격 최대 50.3 / 60.3 ms, p99 18.4 / 18.3 ms, 러너 되돌림 15 / 28회, 플랫폼 되돌림 57회, 플랫폼 lease 끊김 0입니다.
+- 사용자 조치(이 PC):
+  - Process Lasso의 ProBalance 제외 목록(Options → ProBalance → Exclusions)에 `python.exe`, `ac_relay.exe`, `acs.exe`를 넣으십시오. 또는 이 작업 동안 ProBalance를 끄십시오.
+  - SmartTrim 제외 목록에도 같은 셋을 넣으십시오. `acs.exe`(게임)가 5시간에 37번, python이 189번 정리됐습니다.
+  - 메인 relay는 보통 등급으로 떠 있어 시작 때 제한됐습니다. relay는 C++이라 우리 keeper가 없습니다. 보통 이상 등급으로 띄우거나 위 제외로 막아야 합니다.
+
 ### 2.3 자율주행 상태 기계와 미션 선택 (계약 v2, `apps/laplab/as_state.py`)
 
 KSAE 자율주행 포뮬러 규정(2026 제정안 v6, 이하 "규정")이 정한 상태와 미션을 스택의 AS 노드(`as_supervisor`)가 가집니다. 하드웨어 안전 사슬(DSMS, DSB, 셧다운 회로, 시작·종료 버튼)은 차의 것이고, 스택은 car_bridge가 보고하는 그 신호를 보고 상태를 정합니다. 드라이버는 상태가 DRIVING일 때만 arm합니다. 규정의 이름은 FS-Driverless와 다릅니다: DS(AS), DSMS(ASMS), DSSI(ASSI), DSB(EBS), DSO(ASR), RTAD(AS Ready). 둘이 다르면 규정을 따릅니다.

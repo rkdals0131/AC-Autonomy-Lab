@@ -52,6 +52,7 @@ from std_msgs.msg import String
 
 from driver import Command, Obs, VehicleInfo
 from envs import Interrupted
+from lowprio import process_counters
 from slipmeas import MeasuredSlip, resolve_source
 
 AXES_ALL = 0b111
@@ -137,6 +138,8 @@ class AcRosEnv:
         self.late: list = []      # commands later than 50 ms after the previous one (cmd_gap_summary)
         self._t_out: float | None = None
         self._loop_mark = ("", 0.0)
+        self._pc, self._pc_class, self.pf_max, self.class_changes = None, None, 0, 0
+        self._pub_end = 0.0
         self._gc_seen = 0
         self.gc_ms: list = []     # while armed: the garbage collector's pauses (generation, ms), any thread
         self._gc_t0 = 0.0
@@ -353,22 +356,42 @@ class AcRosEnv:
         msg.brake = float(max(0.0, min(1.0, c.brake)))
         msg.clutch = 1.0
         msg.requested_gear = int(max(-2, min(127, c.gear)))
+        t_pub = time.monotonic()
         self.pub.publish(msg)
         now = time.monotonic()
         if self.armed and self._last_pub is not None:
             gap = now - self._last_pub
             self.cmd_gaps.append(gap)
+            pc = process_counters()
             if gap > 0.05:          # a late command: which part of the loop it came from (sections of the frame)
                 what, t0 = self._loop_mark
                 last = self.loop_frames[-1] if self.loop_frames else None
-                self.late.append({"gap_ms": round(gap * 1e3, 1), "in": what,
-                                  "act_ms": round((t0 - self._t_out) * 1e3, 1) if what == "act" and self._t_out else None,
-                                  "prev_frame_ms": [round(x * 1e3, 1) for x in last[:5]] + [last[5]] if last else None,
-                                  "threads": sorted(t.name for t in threading.enumerate()
-                                                    if t is not threading.main_thread()),
-                                  "gc_ms": round(sum(m for _, m in self.gc_ms[self._gc_seen:]), 1)})
+                e = {"gap_ms": round(gap * 1e3, 1), "in": what,
+                     "act_ms": round((t0 - self._t_out) * 1e3, 1) if what == "act" and self._t_out else None,
+                     "pub_ms": round((now - t_pub) * 1e3, 1),
+                     # this frame from its start to the publish call; the bookkeeping after the command before
+                     "pre_ms": round((t_pub - t0) * 1e3, 1) if what == "act" else None,
+                     "after_prev_ms": round((self._pub_end - self._last_pub) * 1e3, 1),
+                     "prev_frame_ms": [round(x * 1e3, 1) for x in last[:5]] + [last[5]] if last else None,
+                     "threads": sorted(t.name for t in threading.enumerate() if t is not threading.main_thread()),
+                     "gc_ms": round(sum(m for _, m in self.gc_ms[self._gc_seen:]), 1)}
+                if pc is not None and self._pc is not None:
+                    # page faults since the command before (a trimmed working set faulting back in), the working
+                    # set, and the priority class if something changed it since the arm (a process tamer)
+                    e["page_faults"] = pc[0] - self._pc[0]
+                    e["ws_mb"] = round(pc[1] / 2 ** 20)
+                    if pc[2] != self._pc_class:
+                        e["priority_class"] = hex(pc[2])
+                self.late.append(e)
+            if pc is not None:
+                if self._pc is not None:
+                    self.pf_max = max(self.pf_max, pc[0] - self._pc[0])
+                self._pc = pc
+                if pc[2] != self._pc_class:
+                    self.class_changes += 1
             self._gc_seen = len(self.gc_ms)
         self._last_pub = now if self.armed else None
+        self._pub_end = time.monotonic()
 
     def _on_gc(self, phase: str, info: dict) -> None:
         if phase == "start":
@@ -397,6 +420,9 @@ class AcRosEnv:
                                   for i, k in enumerate(("act", "send", "wait", "spin", "drain"))}
             out["drain_callbacks_max"] = int(a[:, 5].max())
         out["late"] = sorted(self.late, key=lambda e: -e["gap_ms"])[:8]
+        out["page_faults_max"] = self.pf_max     # the most page faults between two commands
+        if self.class_changes:                   # commands sent while the priority class was not the arm's
+            out["class_changed_frames"] = self.class_changes
         if self.gc_ms:
             out["gc_ms_max"] = {str(g): round(max(m for gg, m in self.gc_ms if gg == g), 1)
                                 for g in sorted({g for g, _ in self.gc_ms})}
@@ -506,6 +532,9 @@ class AcRosEnv:
         self.cmd_gaps, self._last_pub = [], None
         self.loop_frames, self.late, self._t_out, self._loop_mark = [], [], None, ("arm", time.monotonic())
         self.gc_ms, self._gc_seen = [], 0
+        self._pc = process_counters()
+        self._pc_class = self._pc[2] if self._pc else None
+        self.pf_max, self.class_changes = 0, 0
         end = time.monotonic() + 3.0
         while time.monotonic() < end:
             self._publish(Command(brake=1.0))

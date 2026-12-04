@@ -90,14 +90,29 @@ class ControlThreads:
     """Keeps every Python thread of a live controller at control_thread priority: the frame loop's own and the
     ones whose GIL it waits for (the MPC's solver worker and spare loader, the map-refit worker). A thread holding
     the GIL at a lower priority than the loop would starve the loop under load (priority inversion through the GIL).
-    tick() (once per frame) raises the threads started since the last tick."""
+    tick() (once per frame) raises the threads started since the last tick.
+
+    It also keeps the process's priority class (the one at the first keep_class(): above normal for a live
+    controller): a process tamer (Process Lasso's ProBalance) lowers a busy normal-class process for a few seconds and
+    then "restores" the class it saw first, normal, over a later above_normal() (measured: K2, docs/16 section 2.2).
+    The frame loop's own threads stay at time-critical either way, but the DDS threads that carry its frames and
+    commands drop to the class's base, below the batch work (and the frames stop arriving on a saturated machine).
+    keep_class() keeps it (a time-critical thread, also while no frame ticks: start-up, the relay wait, the arm);
+    tick() checks it too; class_restores counts the restores."""
 
     def __init__(self):
         self.done: set[int] = set()
         self.raised: dict[str, int] = {}    # thread name -> how many of that name were raised (for the result)
+        self.keeper = keep_class()
+
+    @property
+    def class_restores(self) -> int:
+        return self.keeper.restores if self.keeper is not None else 0
 
     def tick(self) -> None:
         import threading
+        if self.keeper is not None:
+            self.keeper.check()
         for t in threading.enumerate():
             nid = t.native_id
             if nid is not None and nid not in self.done:
@@ -105,6 +120,48 @@ class ControlThreads:
                 if control_thread(nid):
                     name = t.name.split(" ")[0]
                     self.raised[name] = self.raised.get(name, 0) + 1
+
+
+class _ClassKeeper:
+    """Puts the process's priority class back to `cls` (check(); a time-critical thread checks every period_s)."""
+
+    def __init__(self, cls: int, period_s: float):
+        import threading
+        self.cls, self.restores = cls, 0
+        self._mu = threading.Lock()
+        threading.Thread(target=self._run, args=(period_s,), name="class-keeper", daemon=True).start()
+
+    def _run(self, period_s: float) -> None:
+        import time
+        control_thread()
+        while True:
+            time.sleep(period_s)
+            self.check()
+
+    def check(self) -> None:
+        c = priority_class()
+        if c is not None and c != self.cls:
+            k32 = _k32()
+            if k32.SetPriorityClass(k32.GetCurrentProcess(), self.cls):
+                with self._mu:
+                    self.restores += 1
+
+
+_keeper: _ClassKeeper | None = None
+
+
+def keep_class(period_s: float = 0.05) -> _ClassKeeper | None:
+    """Keep the calling process in its current priority class for the rest of its life (Windows; None elsewhere):
+    a live controller calls it right after above_normal(), before its heavy imports. A process tamer (Process
+    Lasso's ProBalance) lowers a busy process of the normal class for a few seconds and then "restores" the class it
+    saw first, normal, over a later above_normal() (K2, docs/16 section 2.2); in a lowered class the DDS threads that
+    carry the frames and commands (and a start-up still importing) fall below the batch work. Idempotent."""
+    global _keeper
+    if _keeper is None:
+        c = priority_class()
+        if c is not None:
+            _keeper = _ClassKeeper(c, period_s)
+    return _keeper
 
 
 class LoopGC:
@@ -142,15 +199,60 @@ class LoopGC:
         return False
 
 
+class _PMC(__import__("ctypes").Structure):
+    from ctypes import c_size_t as _S, c_ulong as _U
+    _fields_ = [("cb", _U), ("PageFaultCount", _U), ("PeakWorkingSetSize", _S), ("WorkingSetSize", _S),
+                ("QuotaPeakPagedPoolUsage", _S), ("QuotaPagedPoolUsage", _S), ("QuotaPeakNonPagedPoolUsage", _S),
+                ("QuotaNonPagedPoolUsage", _S), ("PagefileUsage", _S), ("PeakPagefileUsage", _S)]
+
+
+_psapi = None
+
+
+def process_counters() -> tuple[int, int, int] | None:
+    """(page faults so far, working set bytes, priority class) of the calling process (Windows; None elsewhere or on
+    failure). A few microseconds: cheap enough for once per frame. A stall's page faults (a trimmed working set) and
+    a priority class changed behind the process's back (a process tamer) show up in these."""
+    global _psapi
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = _k32()
+        if _psapi is None:
+            _psapi = ctypes.WinDLL("psapi")
+            _psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+            _psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        c = _PMC()
+        c.cb = ctypes.sizeof(_PMC)
+        h = k32.GetCurrentProcess()
+        if not _psapi.GetProcessMemoryInfo(h, ctypes.byref(c), c.cb):
+            return None
+        return int(c.PageFaultCount), int(c.WorkingSetSize), int(k32.GetPriorityClass(h))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_k32_cached = None
+
+
+def _k32():
+    global _k32_cached
+    if _k32_cached is None:
+        _k32_cached = _kernel32()
+    return _k32_cached
+
+
 def low_priority_pool(max_workers: int) -> ProcessPoolExecutor:
     return ProcessPoolExecutor(max_workers=max(1, int(max_workers)), initializer=below_normal)
 
 
 def priority_class() -> int | None:
-    """The calling process's Windows priority class (None elsewhere); for tests."""
+    """The calling process's Windows priority class (None elsewhere)."""
     if sys.platform != "win32":
         return None
-    k32 = _kernel32()
+    k32 = _k32()
     return int(k32.GetPriorityClass(k32.GetCurrentProcess()))
 
 

@@ -429,6 +429,9 @@ def cmd_game(a) -> int:
 
 
 def _game(a) -> int:
+    from lowprio import above_normal, keep_class
+    above_normal()                     # before the heavy imports, and kept: a busy normal-class start gets tamed
+    keep_class()                       # (lowprio.keep_class)
     import bench
     import drive
     from dynenv import load_params
@@ -508,11 +511,12 @@ def _game(a) -> int:
                                                   EpisodeConfig(traj_hz=0.0))
                         except Interrupted as ex:    # the lease's margin of the cut attempt (cmd gaps, GC)
                             if hasattr(e, "cmd_gap_summary"):
-                                holder["gaps"].append({"reason": ex.reason, **e.cmd_gap_summary()})
+                                holder["gaps"].append({"reason": ex.reason, **e.cmd_gap_summary(),
+                                                       "class_restores": threads.class_restores})
                             raise
                         res["prepare"] = prep
                         if hasattr(e, "cmd_gap_summary"):
-                            res["cmd_gaps"] = e.cmd_gap_summary()
+                            res["cmd_gaps"] = {**e.cmd_gap_summary(), "class_restores": threads.class_restores}
                         return res
                     w0 = time.time()
                     try:

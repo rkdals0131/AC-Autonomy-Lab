@@ -29,7 +29,7 @@ of the epoch; a lost lease disarms (TIMEOUT) and stays disarmed for that epoch (
 Disarmed, the plant gets no throttle, full brake and the wheel straight (the car's brakes hold it).
 Real time: one plant frame per model dt on absolute deadlines (a frame later than one dt skips ahead, no burst); the
 ROS callbacks run on their own executor thread. --stats writes the frame timing, the late frames and the lease
-events on exit (Ctrl+C).
+events on exit (Ctrl+C, --seconds or --stop-file).
 ROS_DOMAIN_ID: --domain (or the environment's), set in-process before rclpy starts and checked from inside the node;
 the game's 43 is refused.
 """
@@ -218,7 +218,10 @@ class DynPlatform:
         self.cmd_id = 0
         self.stats = {"frames": 0, "late_frames": 0, "late_max_ms": 0.0, "step_ms_max": 0.0, "commands": 0,
                       "dropped_commands": 0, "arms": 0, "lease_timeouts": 0, "teleports": 0, "domain": self.domain,
-                      "late_at_s": [], "slow": []}
+                      "late_at_s": [], "slow": [], "delivery_ms_max": 0.0, "lease_events": [],
+                      "page_faults_max": 0, "class_changes": []}
+        self._sent_ns = 0                            # sent_steady_ns of the newest command of the armed epoch
+        self._late_now = 0.0                         # how late the current plant frame started (s)
         self.t_sim = 0.0
         self.obs = self.env.reset(0.0, 0.0, 0.0)
         self.ex = SingleThreadedExecutor()
@@ -250,7 +253,19 @@ class DynPlatform:
     def _on_cmd(self, m) -> None:
         from driver import Command
         now = time.monotonic()
+        arr = time.perf_counter_ns()                 # the sender's sent_steady_ns is perf_counter_ns too (same PC)
         with self.mu:
+            if m.epoch == self.epoch and m.sent_steady_ns:
+                d = (arr - int(m.sent_steady_ns)) * 1e-6
+                self.stats["delivery_ms_max"] = max(self.stats["delivery_ms_max"], round(d, 1))
+                ev = self.stats["lease_events"][-1] if self.stats["lease_events"] else None
+                if ev is not None and ev["epoch"] == m.epoch and "next_sent_gap_ms" not in ev and self._sent_ns:
+                    # the first command after a lost lease: sent within the lease of the one before (the platform or
+                    # the delivery was late) or not (the sender was)
+                    ev["next_sent_gap_ms"] = round((int(m.sent_steady_ns) - self._sent_ns) * 1e-6, 1)
+                    ev["next_delivery_ms"] = round(d, 1)
+                if m.epoch != self.lost_epoch:
+                    self._sent_ns = int(m.sent_steady_ns)
             if not self.requested or m.epoch != self.epoch or m.epoch == self.lost_epoch or m.sequence <= self.last_seq:
                 self.stats["dropped_commands"] += 1
                 return
@@ -288,6 +303,10 @@ class DynPlatform:
             if self.armed and now - self.t_cmd > self.lease_s:
                 self.armed, self.disarm_reason, self.lost_epoch = False, 1, self.epoch     # DISARM_TIMEOUT
                 self.stats["lease_timeouts"] += 1
+                if len(self.stats["lease_events"]) < 20:
+                    self.stats["lease_events"].append({"t": round(self.t_sim, 2), "epoch": self.epoch,
+                                                       "since_cmd_ms": round((now - self.t_cmd) * 1e3, 1),
+                                                       "frame_late_ms": round(self._late_now * 1e3, 1)})
             tp, self.teleport = self.teleport, None
             cmd = self.cmd if self.armed and self.cmd is not None else Command(steer=0.0, throttle=0.0, brake=1.0, gear=-2)
         if tp is not None:
@@ -377,15 +396,25 @@ class DynPlatform:
             arr.cones.append(c)
         self.pub["cones"].publish(arr)
 
-    def run(self, seconds: float = 0.0) -> None:
+    def run(self, seconds: float = 0.0, stop_file: str = "") -> None:
         self._publish(self._input(time.monotonic()))     # loads every message type before the clock starts
         self._publish_cones()
         self.spin_thread.start()
+        from lowprio import ControlThreads, process_counters
+        # the car_bridge's frame clock and drive lease: its plant loop and ROS executor at real-time thread priority,
+        # the class kept (lowprio.ControlThreads; the relay stand-in must not stall a frame or a command's arrival)
+        self.threads = ControlThreads()
+        self.threads.tick()
+        pc_prev = process_counters()
         t0 = t_next = time.perf_counter()
         next_cone = 0.0
         cone_dt = 1.0 / max(self.det.rate_hz, 1e-3)
+        stop = Path(stop_file) if stop_file else None
         while seconds <= 0.0 or time.perf_counter() - t0 < seconds:
+            if stop is not None and self.stats["frames"] % 30 == 0 and stop.exists():
+                break
             w0 = time.perf_counter()
+            self._late_now = w0 - t_next
             cmd = self._input(time.monotonic())
             w1 = time.perf_counter()
             self.obs = self.env.step(cmd)
@@ -398,6 +427,14 @@ class DynPlatform:
                 next_cone = self.t_sim + cone_dt
                 self._publish_cones()
             w4 = time.perf_counter()
+            self.threads.tick()
+            pc = process_counters()
+            if pc is not None:              # page faults of this frame (a trimmed working set), a changed class
+                if pc_prev is not None:
+                    self.stats["page_faults_max"] = max(self.stats["page_faults_max"], pc[0] - pc_prev[0])
+                if pc[2] != (pc_prev or pc)[2]:
+                    self.stats["class_changes"].append({"t": round(self.t_sim, 2), "class": hex(pc[2])})
+                pc_prev = pc
             self.stats["step_ms_max"] = max(self.stats["step_ms_max"], (w4 - w0) * 1e3)
             if w4 - w0 > 0.05 and len(self.stats["slow"]) < 20:    # where a slow frame went (input, plant, out, cones)
                 self.stats["slow"].append({"t": round(self.t_sim, 2), "armed": self.armed,
@@ -428,6 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0, help="cone detector noise")
     ap.add_argument("--seconds", type=float, default=0.0, help="stop after this long (0: until Ctrl+C)")
     ap.add_argument("--stats", default="", help="write the timing / lease statistics here on exit")
+    ap.add_argument("--stop-file", default="", help="stop (cleanly, as Ctrl+C) once this file exists")
     ap.add_argument("--tracks-dir", default=str(REPO / "tracks"))
     a = ap.parse_args(argv)
     if a.domain:
@@ -435,6 +473,9 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("ROS_DOMAIN_ID", "") == str(GAME_DOMAIN):
         print("dyn_platform: ROS_DOMAIN_ID 43 is the game's: refusing", file=sys.stderr)
         return 2
+    from lowprio import above_normal, keep_class
+    above_normal()                                   # the platform's process class, kept from here on (also while
+    keep_class()                                     # it starts up: lowprio.keep_class)
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.winmm.timeBeginPeriod(1)       # 1 ms waits for the executor and the frame pacing
@@ -442,13 +483,16 @@ def main(argv: list[str] | None = None) -> int:
     print(f"dyn_platform: {a.track} on {a.model}, dt {plat.dt:.4f} s, domain {plat.domain}", flush=True)
     code = 0
     try:
-        plat.run(a.seconds)
+        plat.run(a.seconds, a.stop_file)
     except KeyboardInterrupt:
         pass
     finally:
         plat.close()
         if a.stats:
             st = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in plat.stats.items()}
+            th = getattr(plat, "threads", None)
+            if th is not None:
+                st["class_restores"], st["control_threads"] = th.class_restores, dict(th.raised)
             Path(a.stats).write_text(json.dumps(st, indent=1), encoding="utf-8")
         if plat.rclpy.ok():
             plat.rclpy.shutdown()
