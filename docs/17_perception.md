@@ -440,11 +440,12 @@ AC의 시뮬레이션 명령(`SimCommand`: 텔레포트, 리셋, 세션 재시�
   - 입력: `/ac/perception/cones`(ConeArray, base_link, 캡처 시각), GT odom(자기 위치), `/ac/perception/course_cmd`.
   - 하는 일: GhostAwareMapper로 지도를 쌓고, 정지 적합(`static_frac`)과 재적합(1 s마다, 한 번에 3 cm 변화 제한)을 합니다.
   - 출력: `/ac/perception/course`와 `/ac/perception/map`.
-- 새 메시지 타입은 만들지 않았습니다.
-  - 코스: `std_msgs/String` JSON, TRANSIENT_LOCAL. 필드는 episode, seq, phase(static/online), stamp(자세 시각), geo(코스 매개변수와 콘), fit, quality{rms_m, n, map_cones, scans}, limited, pose0.
+- 메시지(계약 v1, docs/16 §2; 처음에는 `std_msgs/String` JSON이었고 2026-12-04에 타입 메시지로 바꿈):
+  - 코스: `ac_msgs/CourseEstimate`, RELIABLE + TRANSIENT_LOCAL. header(자세 시각), contract_version, episode, seq, phase(STATIC/ONLINE/FAILED), kind(SKIDPAD/ACCEL), reason, limited, pose0, track_id, skidpad(`SkidpadGeometry`: 원 중심 2개, 안·바깥 반지름, 출발·결승, 입구 반폭) 또는 accel(`AccelGeometry`), 맞춤 콘, 중심선·좌우 경계(1 m 간격, 소비자가 경로를 다시 만들지 않고도 볼 수 있게), fit_rms_m, fit_cones, map_cones, scans, fit_gate, diag_json(진단용 나머지).
   - 지도: ConeArray, odom 좌표, 2 Hz. confidence는 리셋 뒤 스캔 대비 관측 비율입니다.
-  - 명령: `std_msgs/String` JSON `{"cmd": "reset", "episode", "stamp"}`.
-  - 실차 배포에서는 JSON 대신 `ac_msgs/SkidpadCourse`(또는 일반 `CourseEstimate`: 헤더, kind, 원 중심 2개, 반지름 2개, 출발·결승 선, fit rms, 콘 수, seq) 같은 전용 메시지가 낫습니다. ros2/ 패키지는 건드리지 않았고, 필요한 정의만 보고합니다.
+  - 명령: `ac_msgs/CourseCommand` `{cmd: CMD_RESET, episode, header.stamp}`.
+  - 옛 설치(메시지가 빌드되지 않은 ac_msgs)에서는 노드와 드라이버가 `--transport auto`로 JSON에 머뭅니다. 한 릴리스 뒤 JSON 경로를 지웁니다.
+  - 콘 입력은 BEST_EFFORT로 구독합니다(relay의 `/ac/sensing/cones`가 best-effort라 RELIABLE 구독은 연결되지 않음).
 - 절차: 드라이버가 출발점에 세우고 reset(관측 시각)을 보냅니다. 노드는 그 뒤 look_s(2 s) 동안 쌓은 스캔으로 정지 코스를 냅니다(seq 1). 그다음에는 재적합으로 코스 매개변수가 5 mm 이상 움직였을 때만 냅니다. 그래서 드라이버는 실제로 바뀐 경우에만 경로를 다시 만듭니다.
 - 드라이버: `drive.py --perception "ros:/ac/perception/cones,protocol=online,remote=1"`.
   - `look_remote`: 출발점에서 브레이크를 잡고 이번 에피소드의 정지 코스를 기다립니다.

@@ -30,6 +30,13 @@ sending to new subscribers), the ROS node is recreated and the wait retried (--r
 clock that stops advancing while frames keep arriving (or no frame for --stale-s) aborts the episode
 (Interrupted 'stale...'), the env is recreated and the episode retried. A human takeover stops everything (exit 2).
 
+The real car (--platform realcar, docs/16 section 2, realcar_bringup.py): only the contract topics (contract.py).
+No game lock, no teleport (each episode waits until the car stands still where people put it, then arms), no
+automatic re-arm after an unexpected disarm (--retries 0), the vehicle from --vehicle (spec or sensor fragment)
+unless the platform publishes /ac/sensors/config, the course from the course node (--perception ...,remote=1
+required; the event's track is only the layout prior, e.g. skidpad:skidpad_std:ksae / accel:accel_std) and the
+timer / cone count on that estimated course. --odom: the pose input on either platform (default the game's GT).
+
 Recording (--record NAME, frames.py): bridge/recordings/frames/NAME/ (meta.json + ep*.npz, 60 Hz).
 Results: one line per episode on stdout and in meta.json (with the shadow agreement: steer/pedal RMSE).
 """
@@ -395,13 +402,22 @@ def main(argv: list[str] | None = None) -> int:
                     "(perception_live.py): ros:<topic>[,protocol=online|static,look_s=2,refit_s=1,mapper=ghost|plain,"
                     "min_conf=0]; timer and cone hits stay on the GT course")
     ap.add_argument("--traj-hz", type=float, default=0.0, help="trajectory samples kept in the results (0 = none)")
+    ap.add_argument("--platform", default="ac", choices=["ac", "realcar"],
+                    help="ros: the game / mock relay (ac) or the real car's car_bridge (realcar: contract topics only)")
+    ap.add_argument("--odom", default="/ac/ground_truth/ego/odom", help="ros: odometry topic (pose input)")
+    ap.add_argument("--vehicle", default="", help="ros: vehicle spec or sensor fragment JSON instead of "
+                                                  "/ac/sensors/config")
     args = ap.parse_args(argv)
 
     import bench
     cands = [bench.Candidate.from_spec(args.cand)] + [bench.Candidate.from_spec(s) for s in args.shadow]
     ros = args.env == "ros"
     lock = None
-    if ros:
+    if args.platform == "realcar":
+        if not ros or not args.perception or "remote=1" not in args.perception or not args.event:
+            print("--platform realcar needs --env ros, --event and --perception ros:...,remote=1", file=sys.stderr)
+            return 2
+    if ros and args.platform == "ac":
         from gamelock import GameLock, GameLockHeld
         lock = GameLock(args.agent or f"drive.py {cands[0].name}")
         try:
@@ -428,14 +444,20 @@ def _run(args, cands, ros: bool) -> int:
         from ros_env import AcRosEnv
         from tune import find_track_file
         from track import TRACKS_DIR
-        session = RosSession(lambda: AcRosEnv(owner="drive", stale_s=args.stale_s), retries=args.retries,
-                             stale_frames=args.stale_frames)
+        realcar = args.platform == "realcar"
+        pcfg = None
+        if args.vehicle:
+            from vehicle_spec import platform_config
+            pcfg = platform_config(args.vehicle)
+        session = RosSession(lambda: AcRosEnv(owner="drive", stale_s=args.stale_s, odom_topic=args.odom,
+                                              platform=args.platform, config=pcfg),
+                             retries=args.retries, stale_frames=args.stale_frames)
         try:
             env = session.open()
         except TimeoutError as e:
             print(f"relay not ready: {e}", file=sys.stderr)
             return EXIT_NOT_READY
-        game_track = find_track_file(session.info.get("track_id", ""), TRACKS_DIR) or ""
+        game_track = "" if realcar else (find_track_file(session.info.get("track_id", ""), TRACKS_DIR) or "")
         ev = bench.parse_event(args.event) if args.event else None
         if ev is None:
             if not game_track:
@@ -473,7 +495,8 @@ def _run(args, cands, ros: bool) -> int:
             "shadows": [asdict(c) for c in cands[1:]], "env": envd, "event": ev, "condition": args.cond if not ros
             else "game", "condition_def": cond, "seed0": args.seed, "contract": args.contract or None,
             "car_id": session.info.get("car_id") if session else None,
-            "perception": perc.describe() if perc is not None else None}
+            "perception": perc.describe() if perc is not None else None,
+            "platform": args.platform if ros else None, "odom": args.odom if ros else None}
     if cands[0].act_profile:
         from actuator import profile_meta
         meta["act_profile"] = profile_meta(cands[0].act_profile)
@@ -503,6 +526,7 @@ def _run(args, cands, ros: bool) -> int:
 
             def run(e, sd=sd, course=course, path=path, start=start):
                 feed = None
+                timer = course.make_timer(path)
                 if perc is not None:
                     # --perception: stand at the start and map, fit the course, drive it (refits: OnlineRefit)
                     from perception_live import (ClientEnv, FeedEnv, LeaseKeeper, RosCourseClient, find_refit, look,
@@ -536,11 +560,13 @@ def _run(args, cands, ros: bool) -> int:
                     sd, _, _ = build_drivers(cands[0], cands[1:], ev["kind"], ev["track"], ev["scoring"],
                                              e.vehicle, est_model, est_course=est_course, wrap=wrap)
                     holder["sd"] = sd
+                    if args.platform == "realcar":   # no GT course on the car: time and count on the estimate
+                        timer = est_course.make_timer(est_course.path(params0))
                 sd.shadow_errors = {n: 0 for n in sd.shadows}
                 fs0 = getattr(e, "frames_skipped", 0)
                 try:
                     with after_send(e, sd.flush_shadows):     # shadows run once the primary's command is out
-                        res = run_episode(e, sd, course.make_timer(path), start,
+                        res = run_episode(e, sd, timer, start,
                                           EpisodeConfig(traj_hz=args.traj_hz), recorder=rec)
                 finally:
                     if feed is not None:
@@ -563,7 +589,8 @@ def _run(args, cands, ros: bool) -> int:
                 return res
 
             try:
-                res = run_with_retries(session if ros else env, run, retries=args.retries if ros else 0)
+                res = run_with_retries(session if ros else env, run,
+                                       retries=args.retries if ros and args.platform == "ac" else 0)
                 sd = holder["sd"]
             except Interrupted as e:
                 if e.human:

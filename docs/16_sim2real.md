@@ -22,22 +22,74 @@
 
 B가 D의 예행입니다. AC 차의 데이터 시트(평문 INI)는 "팀이 CAD·데이터 시트로 아는 값"의 대역이고, 게임은 "실차"의 대역입니다. B에서 갭을 가장 많이 설명한 항목(docs/15 §5: 타이어 마찰)이 실차에서도 먼저 잴 것입니다.
 
-## 2. 실차가 내야 할 ROS 인터페이스 (모든 도구 재사용 조건)
+## 2. 실차가 내야 할 ROS 인터페이스 (계약 v1, `apps/laplab/contract.py`)
 
-도구(bagdata → dynfit/realcar, actuator ident, campaign, gapeval, drive.py, 추정기, MPC, 정책)는 아래 토픽 이름과 메시지 형식만 봅니다. 실차 쪽 `car_bridge` 노드(CAN·INS·인버터 → ROS)가 같은 이름·형식으로 내면 코드 변경 없이 씁니다. 실차에서 측정할 수 없는 특권 채널은 **NaN**으로 채웁니다(realcar 모드는 NaN을 쓰면 바로 실패하도록 되어 있음).
+도구(bagdata → dynfit/realcar, actuator ident, campaign, gapeval, drive.py, 추정기, MPC, 정책)와 스택 노드는 아래 토픽 이름과 메시지 형식만 봅니다. 실차 쪽 `car_bridge` 노드(CAN·INS·인버터 → ROS)가 "platform" 줄을 같은 이름·형식으로 내면 코드 변경 없이 씁니다. 실차에서 잴 수 없는 특권 채널은 **NaN**으로 채웁니다(스택은 NaN 채널을 None으로 읽고, realcar 적합은 NaN을 쓰면 바로 실패). 표의 원본은 `contract.TOPICS`이고 아래는 `contract.markdown_table()` 출력입니다. "AC only" 줄은 실차 스택이 쓰면 안 되는 것이고, `realcar_bringup`이 실행 중인 스택 노드의 그래프를 이 표와 대조합니다(§2.2).
 
-| 토픽 | 형식 | 실차 출처 | 쓰는 곳 |
-|---|---|---|---|
-| `/ac/ground_truth/ego/odom` | `nav_msgs/Odometry` | GNSS/INS 융합 자세·속도(base_link). bag 프레임 시계(이 토픽 기준으로 정렬) | bagdata(프레임 축), dynfit, gapeval 궤적 |
-| `/ac/vehicle/state` | `ac_msgs/VehicleState` | `steering_deg_applied`(조향 엔코더), `throttle_applied`·`brake_applied`(인버터 토크 요청/최대, 브레이크 압력/최대), `acceleration_base_mps2`·`angular_velocity_base_radps`(IMU, base_link로 옮김), `velocity_base_mps`(INS), `drivetrain_torque_nm`(인버터 추정 토크), `gear`=1, `paused`=false | bagdata, realcar fit, 추정기 |
-| `/ac/wheels/state` | `ac_msgs/WheelState` | `angular_velocity_radps`(휠 속도 센서 4개), `steering_angle_rad`(엔코더 + 조향 지도로 바퀴별). `load_n`, `slip_*`, `fx/fy/mz`, `surface_grip`, `suspension_travel_m`(댐퍼 포텐셔미터가 있으면 채움)은 NaN | bagdata, realcar fit, actuator ident |
-| `/ac/imu/data_raw` | `sensor_msgs/Imu` | IMU 원시값(장착점) | 추정기(docs/07) |
-| `/ac/gnss/fix`, `/ac/gnss/vel` | `NavSatFix`, `TwistWithCovarianceStamped` | RTK GNSS | 추정기, 맵 정렬 |
-| `/ac/sensing/cones` | `ac_msgs/ConeArray` | 실제 콘 검출기(카메라+LiDAR, P1) 출력. stamp = 촬영 시각 | SLAM/코스 맞춤, 정책 관측 |
-| `/ac/camera/<name>/image_raw`, `/ac/lidar/<name>/points` | `Image`, `PointCloud2` | 실제 센서 (이름은 사양의 sensors와 같게) | P1 인식, 기록 |
-| `/ac/drive/command` | `ac_msgs/DriveCommand` | 우리 제어기 출력(정규화 조향·스로틀·브레이크) → car_bridge가 EPS·인버터·브레이크 명령으로 | 모든 드라이버, bag 명령 열 |
-| `/ac/drive/control`, `/ac/drive/state` | `DriveControl.srv`, `DriveState` | 단일 소유권, arm/epoch, 워치독 200 ms, RES/사람 개입 해제(docs/01 §5와 같은 의미) | ros_env, campaign, bagdata(`armed`, `epoch`) |
-| `/tf_static` | | 사양의 장착 위치(`vehicle_spec.sensor_fragment`) | 모두 |
+| topic | type | from | real car | note |
+|---|---|---|---|---|
+| `/ac/ground_truth/ego/odom` | `nav_msgs/msg/Odometry` | platform | required | pose + twist of base_link (game: GT; car: INS). Stack nodes take the odom topic as a parameter (--odom), so an estimated odom can replace it |
+| `/ac/vehicle/state` | `ac_msgs/msg/VehicleState` | platform | nan | applied steering (hand-wheel deg, + right) / pedals, IMU accel + rates in base_link, speed; rpm, lap fields NaN/0 on the car |
+| `/ac/wheels/state` | `ac_msgs/msg/WheelState` | platform | nan | wheel speeds + road-wheel angles; loads, slips, forces NaN on the car |
+| `/ac/imu/data_raw` | `sensor_msgs/msg/Imu` | platform | required |  |
+| `/ac/gnss/fix` | `sensor_msgs/msg/NavSatFix` | platform | required |  |
+| `/ac/gnss/vel` | `geometry_msgs/msg/TwistWithCovarianceStamped` | platform | required |  |
+| `/ac/sensing/cones` | `ac_msgs/msg/ConeArray` | platform | optional | game: the relay's virtual detector; car: a cone detector on the car computer, if any |
+| `/ac/camera/<name>/image_raw` | `sensor_msgs/msg/Image` | platform | required |  |
+| `/ac/camera/<name>/camera_info` | `sensor_msgs/msg/CameraInfo` | platform | required |  |
+| `/ac/lidar/<name>/points` | `sensor_msgs/msg/PointCloud2` | platform | required |  |
+| `/tf_static` | `tf2_msgs/msg/TFMessage` | platform | required | sensor mounts (vehicle_spec sensor fragment) |
+| `/ac/sensors/config` | `std_msgs/msg/String` | platform | required | latched JSON: vehicle block (wheelbase_m, max_wheel_steer_deg, steer_lock_deg, ...) and sensors, = vehicle_spec sensor fragment; camera_stamp 'capture'. Stack nodes can read it from a file instead (--vehicle) |
+| `/ac/drive/state` | `ac_msgs/msg/DriveState` | platform | required | armed / epoch / disarm_reason (DISARM_* incl. RES 9, FAULT 10) |
+| `/ac/drive/control` | `ac_msgs/srv/DriveControl` | platform | required | arm / disarm, single owner, new epoch per arm |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | platform | required | platform health (EPS, inverter, INS, RES / AS state as key values) and the stack's heartbeats |
+| `/ac/drive/command` | `ac_msgs/msg/DriveCommand` | stack | required | normalized steer [-1, 1] + left, throttle / brake [0, 1]; the lease (200 ms) is the driver's heartbeat |
+| `/ac/perception/cones` | `ac_msgs/msg/ConeArray` | stack | required | perception node: base_link, capture stamp |
+| `/ac/perception/map` | `ac_msgs/msg/ConeArray` | stack | required | course node: map cones, odom frame, 2 Hz |
+| `/ac/perception/course` | `ac_msgs/msg/CourseEstimate` | stack | required | course node -> driver, latched |
+| `/ac/perception/course_cmd` | `ac_msgs/msg/CourseCommand` | stack | required | driver -> course node (reset) |
+| `/ac/perception/stats` | `std_msgs/msg/String` | stack | optional | perception node timing JSON (information) |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | stack | required | course node heartbeat (contract.Heartbeat, 1 Hz; stale when odom stops); the driver's heartbeat is the command lease |
+| `/ac/sim/command` | `ac_msgs/srv/SimCommand` | platform | AC only | teleport / reset: the car is placed by people (drive.py --platform realcar does not call it) |
+| `/ac/sim/command_result` | `ac_msgs/msg/SimCommandResult` | platform | AC only |  |
+| `/ac/ground_truth/ego/pose` | `geometry_msgs/msg/PoseStamped` | platform | AC only |  |
+| `/ac/ground_truth/cones` | `ac_msgs/msg/ConeArray` | platform | AC only |  |
+| `/ac/ground_truth/track_centerline` | `nav_msgs/msg/Path` | platform | AC only |  |
+| `/ac/ground_truth/cone_markers` | `visualization_msgs/msg/MarkerArray` | platform | AC only |  |
+| `/ac/debug/cone_detection_truth` | `ac_msgs/msg/ConeArray` | platform | AC only |  |
+| `/ac/camera/<name>/depth/image_raw` | `sensor_msgs/msg/Image` | platform | AC only | the game's depth render (perception_node --source front); the car uses --source lidar |
+| `/ac/overlay/path` | `nav_msgs/msg/Path` | stack | AC only |  |
+| `/clock` | `rosgraph_msgs/msg/Clock` | platform | AC only |  |
+
+조향 의미: `VehicleState.steering_deg_applied`는 **핸들 각도(deg, + 오른쪽)**, 정규화 명령 1.0 = `vehicle.steer_lock_deg`(= 최대 바퀴각 × 조향비, `vehicle_spec.sensor_fragment`가 씀). `DriveCommand.steer`는 [-1, 1], + 왼쪽(스택 내부 규약, car_bridge가 부호를 바꿔 EPS로).
+
+### 2.1 계약 버전
+
+`contract.CONTRACT_VERSION`과 `CourseEstimate.contract_version`·`CourseCommand.contract_version`이 같은 값을 실어 나릅니다. 메시지 필드를 바꾸거나 토픽을 더하고 빼면 버전을 올리고 아래 표와 `contract.HISTORY`에 한 줄을 씁니다.
+
+| 버전 | 날짜 | 바뀐 것 |
+|---|---|---|
+| 1 | 2026-12-04 | 첫 고정. 코스 토픽을 타입 메시지로(`ac_msgs/CourseEstimate`·`CourseCommand`, 전에는 `std_msgs/String` JSON. 소비자는 `--transport auto`로 옛 설치에서도 JSON으로 동작, 한 릴리스 뒤 제거). `DriveState.DISARM_*` 상수(RES 9, FAULT 10 추가: 스택은 이 둘로 해제되면 스스로 다시 arm하지 않음). `/diagnostics`(플랫폼 상태와 코스 노드 heartbeat). 스택 노드의 odom 입력 토픽은 파라미터(`--odom`, L1의 추정 odom으로 바꿀 수 있음). |
+
+### 2.2 AC 없는 bringup (`pixi run realcar`)
+
+`apps/laplab/realcar_bringup.py`가 실차 스택을 한 번에 띄웁니다: (LiDAR 인식 노드) + 코스 노드(`perception_course.py`, CourseEstimate) + `drive.py --platform realcar`(MPC + st 추정기, 그립 저장소, 사양에서 만든 모델). 재매핑 인자: `--odom`, `--cones`, `--lidar`, `--camera`, `--vehicle`(사양 또는 센서 조각; 사양이면 DynEnv 모델·MPC 설정을 여기서 빌드). realcar 모드의 drive는 텔레포트·sim command·게임 락을 쓰지 않고, 정지 상태를 기다렸다가 arm합니다(사람이 차를 출발점에 둠).
+
+`--mock <track>`은 같은 스택을 mock_ac + ac_relay(ROS_DOMAIN_ID 52(프로세스 안에서 설정: pixi 활성화가 게임의 43을 넣으므로), 공유 메모리 이름공간 `realcar_mock`, 게임과 분리) 위에서 돌립니다. relay의 가상 콘 검출기가 차의 검출기 자리에 서고, 차를 출발점에 두는 일만 bringup이 sim command로 대신합니다. 끝나면 판정을 냅니다: 모든 프로세스가 drive가 끝날 때까지 살아 있음, drive 종료 코드 0, 에피소드 완주(콘 0, 코스 이탈 없음), 코스 노드의 CourseEstimate를 받아 달림, 명령이 범위 안, 폐루프로 실제로 움직임(20 m 이상, 3 m/s 이상), 스택 노드가 계약 토픽만 씀. 이 판정은 `tests/python/test_realcar_bringup.py`가 기능 시험으로 돌립니다.
+
+결과(2026-12-04, FSK-2026-Skidpad mock, 대리 사양, 기능 시험 실행): 합격. KSAE 스키드패드 완주(콘 0, 241 m, 원 2바퀴 12.96 s / 12.94 s). MPC가 발진 뒤 프레임의 98 %를 몰았습니다(나머지는 넘겨받는 순간의 trim). 코스 노드의 정지 맞춤은 트랙 배치와 원 중심 0.08–0.13 m, 반지름 0.01–0.12 m 차이였습니다(허용 0.4 m, 같은 날 다른 실행). 드라이버는 CourseEstimate를 매 초 받아 재적합을 반영했습니다. 명령은 범위 안이었고, 스택 노드는 `laplab`·`perception_course` 둘이며 계약 위반 0입니다. 노드 안에서 본 도메인은 52였습니다. 판정에는 "MPC가 발진 뒤 프레임의 절반 이상을 몰았음"도 들어 있습니다.
+
+이 과정에서 찾아 고친 것:
+- MPC 감시 시간(`mpc_deadline_s` 기본 0.25 s)이 명령 lease(200 ms)보다 깁니다. 풀이가 멈추면 차가 해제됩니다. 실차 bringup은 0.15 s로 두고, 재무장(`mpc_rearm_max`)은 0으로 둡니다(멈추면 다음 정지까지 trim 드라이버). 재무장을 켠 실행 하나에서 제어 스레드가 0.86 s 멈춰 lease가 끊겼는데, 원인은 아직 모릅니다(예비 solver 로드 자체는 30 ms로 무관).
+- 부하가 큰 기계(게임 + 다른 일괄 작업으로 CPU 100 %)에서는 drive가 보통 우선순위일 때 MPC 풀이가 150–250 ms까지 늘었습니다. bringup은 drive와 플랫폼(mock_ac, relay)을 보통 이상 우선순위로 띄웁니다(차의 컴퓨터에서는 제어기가 첫 작업).
+
+남은 것: mock_ac는 운동학 모델(미끄럼 없음, 조향 즉시, 가속 7.5 m/s² 고정)이라 동역학 MPC의 모델과 다릅니다. 넘겨받는 순간의 제약 slack이 20 이상이고, 부하가 큰 실행 하나에서는 첫 풀이가 멈췄습니다. 그 실행은 trim 대체 드라이버가 끝까지 달려 완주했지만 MPC 주행 비율이 0이었습니다(지금 판정이면 불합격). 판정을 안정적으로 하려면 DynEnv를 플랫폼 쪽 토픽으로 내는 mock(car_bridge 흉내)이 필요합니다. MPC가 사양 차를 모는지는 DynEnv의 `spec-stack` 수락 시험이 봅니다.
+
+스택에서 찾은 AC 전용 의존과 처리:
+- `ros_env`의 `/ac/sim/command`·`/ac/sim/command_result`(텔레포트 리셋): `--platform ac`에서만. realcar는 정지 대기 후 arm.
+- `perception_node --source front`의 깊이 영상(`/ac/camera/<name>/depth/image_raw`): 게임 렌더. 실차는 `--source lidar`.
+- `/ac/sensors/config`(차량 블록·센서 장착): 계약 표에 넣음. 실차 car_bridge가 내거나, 스택 노드에 `--vehicle <파일>`.
+- 남은 것: MPC의 TC는 `slip_ratio`를 읽는데 실차는 NaN이라 꺼집니다(휠 속도 기반 슬립 추정 필요, 미해결).
 
 - 시간: 모든 stamp는 하나의 시계(PTP 또는 차량 컴퓨터 시계). 센서 stamp는 측정 시각, 명령은 발행 시각. `latency.py`와 같은 방식으로 명령 → 바퀴각 응답 지연을 잽니다.
 - 녹화: MCAP + zstd_fast(기존 녹화기 설정 그대로).

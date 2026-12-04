@@ -1,0 +1,256 @@
+{
+ "format": "laplab-vehicle-spec/1",
+ "name": "our_car",
+ "notes": "TEMPLATE (docs/15 section 9): copy to data/specs/<car>.json (git-ignored), fill every null (add unc where you know it: {\"abs\": x} | {\"rel\": r} | {\"range\": [lo, hi]}), delete what you cannot measure (the default and its wider uncertainty are then used and listed in _build.json), then: pixi run spec-stack data/specs/<car>.json. Never commit a filled copy.",
+ "source": "",
+ "chassis": {
+  "mass_kg": {
+   "value": null,
+   "source": ""
+  },
+  "front_weight_fraction": {
+   "value": null,
+   "source": ""
+  },
+  "cg_height_m": {
+   "value": null,
+   "source": ""
+  },
+  "iz_kgm2": {
+   "value": null,
+   "source": ""
+  },
+  "ix_kgm2": {
+   "value": null,
+   "source": ""
+  },
+  "wheelbase_m": null,
+  "track_front_m": null,
+  "track_rear_m": null
+ },
+ "dimensions": {
+  "width_m": null,
+  "front_overhang_m": null,
+  "rear_overhang_m": null,
+  "height_m": null
+ },
+ "suspension": {
+  "roll_stiffness_front_share": {
+   "value": null,
+   "source": ""
+  },
+  "load_tau_s": null
+ },
+ "tyres": {
+  "front": {
+   "name": "",
+   "mf": {
+    "FNOMIN": null,
+    "PCY1": null,
+    "PDY1": null,
+    "PDY2": null,
+    "PEY1": null,
+    "PKY1": null,
+    "PKY2": null,
+    "PCX1": null,
+    "PDX1": null,
+    "PDX2": null,
+    "PEX1": null,
+    "PKX1": null,
+    "LMUY": null,
+    "LMUX": null,
+    "unc_rel": null
+   },
+   "surface_mu_scale": {
+    "value": null,
+    "source": ""
+   },
+   "relax_length_m": {
+    "value": null,
+    "source": ""
+   },
+   "radius_m": null,
+   "wheel_inertia_kgm2": null
+  },
+  "rear": {
+   "name": "",
+   "mu_y_peak": {
+    "value": null,
+    "source": ""
+   },
+   "mu_x_peak": {
+    "value": null,
+    "source": ""
+   },
+   "fz_ref_n": null,
+   "load_sens_exp_y": null,
+   "load_sens_exp_x": null,
+   "cornering_stiffness_n_per_rad": {
+    "value": null,
+    "source": ""
+   },
+   "kappa_peak": null,
+   "relax_length_m": null,
+   "radius_m": null,
+   "wheel_inertia_kgm2": null
+  }
+ },
+ "aero": {
+  "cla_m2": {
+   "value": null,
+   "source": ""
+  },
+  "cda_m2": {
+   "value": null,
+   "source": ""
+  },
+  "balance_front": {
+   "value": null,
+   "source": ""
+  },
+  "air_density_kg_m3": null,
+  "rolling_resistance_coeff": null
+ },
+ "powertrain": {
+  "front": {
+   "motors": null,
+   "motor_on": "wheel",
+   "gear_ratio": null,
+   "efficiency": null,
+   "torque_curve_rpm": [],
+   "torque_curve_nm": [],
+   "rotor_inertia_kgm2": null,
+   "coast_regen_nm": null
+  },
+  "rear": {
+   "motors": null,
+   "motor_on": "wheel",
+   "gear_ratio": null,
+   "efficiency": null,
+   "torque_curve_rpm": [],
+   "torque_curve_nm": [],
+   "rotor_inertia_kgm2": null,
+   "coast_regen_nm": null
+  },
+  "power_limit_kw": null,
+  "power_efficiency": null,
+  "rear_coupling": "independent",
+  "pedal_map": ""
+ },
+ "brakes": {
+  "front_nm": {
+   "value": null,
+   "source": ""
+  },
+  "rear_nm": {
+   "value": null,
+   "source": ""
+  }
+ },
+ "steering": {
+  "max_wheel_angle_deg": null,
+  "ratio": null,
+  "ackermann_pct": {
+   "value": null,
+   "source": ""
+  },
+  "compliance_tau_s": null
+ },
+ "actuator": {
+  "steer": {
+   "delay_s": null,
+   "model": "second_order",
+   "wn_rad_s": null,
+   "zeta": null,
+   "rate_max_deg_s": null,
+   "rate_derate": {
+    "k_v": null,
+    "k_ay": null,
+    "min_frac": null,
+    "v_knots": [],
+    "v_scale": []
+   },
+   "backlash_deg": null,
+   "deadzone_deg": null
+  },
+  "throttle": {
+   "delay_s": null,
+   "tau_s": null,
+   "rate_up": null,
+   "rate_down": null
+  },
+  "brake": {
+   "delay_s": null,
+   "tau_s": null,
+   "rate_up": null,
+   "rate_down": null
+  },
+  "dr": {
+   "steer.delay_s": {
+    "add": []
+   },
+   "steer.rate_max_deg_s": {
+    "range": []
+   },
+   "steer.zeta": {
+    "range": []
+   },
+   "throttle.tau_s": {
+    "scale": [],
+    "log": true
+   }
+  }
+ },
+ "sensors": {
+  "mount_unc_m": null,
+  "mount_unc_deg": null,
+  "imu": {
+   "frame_id": "imu_link",
+   "mount_pos_base_m": [],
+   "mount_rpy_deg": [],
+   "accel_noise_std_mps2": null,
+   "gyro_noise_std_radps": null
+  },
+  "gnss": {
+   "frame_id": "gnss_link",
+   "mount_pos_base_m": [],
+   "rate_hz": null,
+   "rtk_sigma_xy_m": null
+  },
+  "cameras": [
+   {
+    "name": "",
+    "frame_id": "camera_front_optical_frame",
+    "enabled": true,
+    "width": null,
+    "height": null,
+    "fov_deg": null,
+    "near_m": null,
+    "far_m": null,
+    "target_hz": null,
+    "mount_pos_base_m": [],
+    "mount_rpy_deg": []
+   }
+  ],
+  "lidars": [
+   {
+    "name": "",
+    "frame_id": "lidar_nose_link",
+    "enabled": true,
+    "rings": null,
+    "min_elev_deg": null,
+    "max_elev_deg": null,
+    "horiz_fov_deg": null,
+    "horiz_samples": null,
+    "min_range_m": null,
+    "max_range_m": null,
+    "mount_pos_base_m": [],
+    "mount_rpy_deg": []
+   }
+  ]
+ },
+ "simulator": {
+  "frame_dt_s": null,
+  "transport_delay_frames": null
+ }
+}

@@ -78,7 +78,7 @@ TOPICS: tuple[Topic, ...] = (
     Topic("/ac/perception/course_cmd", "ac_msgs/msg/CourseCommand", "stack", note="driver -> course node (reset)"),
     Topic("/ac/perception/stats", "std_msgs/msg/String", "stack", realcar="optional",
           note="perception node timing JSON (information)"),
-    Topic("/diagnostics", "diagnostic_msgs/msg/DiagnosticArray", "stack", note="per-node heartbeat (1 Hz)"),
+    Topic("/diagnostics", "diagnostic_msgs/msg/DiagnosticArray", "stack", note="course node heartbeat (contract.Heartbeat, 1 Hz; stale when odom stops); the driver's heartbeat is the command lease"),
     # ------------------------------------------------------------------ the game / mock only
     Topic("/ac/sim/command", "ac_msgs/srv/SimCommand", "platform", kind="service", ac_only=True, realcar="none",
           note="teleport / reset: the car is placed by people (drive.py --platform realcar does not call it)"),
@@ -154,13 +154,14 @@ def check_graph(graph: dict, platform: str = "realcar") -> list[dict]:
 
 
 def node_graph(node, names: list[tuple[str, str]]) -> dict:
-    """{name: {"sub", "pub", "cli", "srv"}} of the given (node name, namespace) pairs, seen from an rclpy node."""
+    """{name: {"sub", "pub", "cli"}} of the given (node name, namespace) pairs, seen from an rclpy node. The servers
+    are left out: rclpy's get_service_names_and_types_by_node crashes (access violation) on Windows / Fast DDS, and
+    the stack nodes serve nothing but their parameter services (no create_service in apps/laplab)."""
     out = {}
     for name, ns in names:
         out[name] = {"sub": node.get_subscriber_names_and_types_by_node(name, ns),
                      "pub": node.get_publisher_names_and_types_by_node(name, ns),
-                     "cli": node.get_client_names_and_types_by_node(name, ns),
-                     "srv": node.get_service_names_and_types_by_node(name, ns)}
+                     "cli": node.get_client_names_and_types_by_node(name, ns)}
     return out
 
 

@@ -2,8 +2,15 @@
 
 reset(): teleport (sim command) -> settle at standstill -> arm (DriveControl, new epoch).
 step():  publish one DriveCommand, block until the next ground-truth frame (sim clock).
-A human takeover (USER_BRAKE / USER_STEER / PANIC_F11) raises Interrupted(human=True); the caller must not
-re-arm on its own. Everything else (game paused, lease timeout, stale frames) raises Interrupted(human=False).
+A human takeover (USER_BRAKE / USER_STEER / PANIC_F11) and the real car's RES / FAULT raise
+Interrupted(human=True); the caller must not re-arm on its own. Everything else (game paused, lease timeout, stale
+frames) raises Interrupted(human=False).
+
+platform="realcar" (docs/16 section 2, contract.py): only the contract topics. No sim command: reset() waits until
+the car stands still where people put it, then arms. The vehicle comes from `config` (the /ac/sensors/config-shaped
+dict of vehicle_spec.platform_config) when the platform does not publish /ac/sensors/config. odom_topic: the pose
+input (an INS or an estimated odom instead of the game's GT). Privileged channels the car reports as NaN (wheel
+slips, loads) reach the drivers as None.
 """
 from __future__ import annotations
 
@@ -23,9 +30,11 @@ from driver import Command, Obs, VehicleInfo
 from envs import Interrupted
 
 AXES_ALL = 0b111
-HUMAN_REASONS = {2: "USER_BRAKE", 3: "USER_STEER", 4: "PANIC_F11"}
+# DriveState.DISARM_*: after these the driver must not re-arm on its own (people / the car's safety took over)
+HUMAN_REASONS = {2: "USER_BRAKE", 3: "USER_STEER", 4: "PANIC_F11", 9: "RES", 10: "FAULT"}
 DISARM_NAMES = {0: "NONE", 1: "TIMEOUT", 2: "USER_BRAKE", 3: "USER_STEER", 4: "PANIC_F11", 5: "PAUSED",
-                6: "HOST", 7: "REPLAY", 8: "SIM_COMMAND"}
+                6: "HOST", 7: "REPLAY", 8: "SIM_COMMAND", 9: "RES", 10: "FAULT"}
+GT_ODOM = "/ac/ground_truth/ego/odom"
 SIM_OK, SIM_NOT_VERIFIED, SIM_PENDING = 1, 4, 0
 
 
@@ -37,8 +46,18 @@ def _stamp(h) -> float:
     return h.stamp.sec + h.stamp.nanosec * 1e-9
 
 
+def _finite(v) -> tuple | None:
+    """A wheel channel as a tuple, or None when the platform does not measure it (NaN)."""
+    t = tuple(float(x) for x in v)
+    return t if all(math.isfinite(x) for x in t) else None
+
+
 class AcRosEnv:
-    def __init__(self, owner: str = "laplab", stale_s: float = 1.0):
+    def __init__(self, owner: str = "laplab", stale_s: float = 1.0, odom_topic: str = GT_ODOM, platform: str = "ac",
+                 config: dict | None = None, still_timeout_s: float = 30.0):
+        if platform not in ("ac", "realcar"):
+            raise ValueError(f"platform {platform}: ac or realcar")
+        self.platform, self.odom_topic, self.still_timeout_s = platform, odom_topic, still_timeout_s
         if not rclpy.ok():
             rclpy.init()
         self.node = rclpy.create_node("laplab")
@@ -50,7 +69,7 @@ class AcRosEnv:
         self.pub = n.create_publisher(DriveCommand, "/ac/drive/command",
                                       QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.cli_drive = n.create_client(DriveControl, "/ac/drive/control")
-        self.cli_sim = n.create_client(SimCommand, "/ac/sim/command")
+        self.cli_sim = n.create_client(SimCommand, "/ac/sim/command") if platform == "ac" else None
         self.odom: Odometry | None = None
         self.odom_count = 0
         self.vs: VehicleState | None = None
@@ -58,13 +77,14 @@ class AcRosEnv:
         self.ds: DriveState | None = None
         self.config: dict | None = None
         self.sim_results: dict[int, SimCommandResult] = {}
-        n.create_subscription(Odometry, "/ac/ground_truth/ego/odom", self._on_odom, rel)
+        n.create_subscription(Odometry, odom_topic, self._on_odom, rel)
         n.create_subscription(VehicleState, "/ac/vehicle/state", lambda m: self._store("vs", m), rel)
         n.create_subscription(DriveState, "/ac/drive/state", lambda m: self._store("ds", m), rel)
         n.create_subscription(WheelState, "/ac/wheels/state", lambda m: self._store("wheels", m), rel)
-        n.create_subscription(SimCommandResult, "/ac/sim/command_result",
-                              lambda m: self.sim_results.__setitem__(m.command_id, m),
-                              QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE))
+        if platform == "ac":
+            n.create_subscription(SimCommandResult, "/ac/sim/command_result",
+                                  lambda m: self.sim_results.__setitem__(m.command_id, m),
+                                  QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE))
         n.create_subscription(String, "/ac/sensors/config", self._on_config, tl)
         self.epoch = 0
         self.seq = 0
@@ -73,6 +93,9 @@ class AcRosEnv:
         self.last_odom_wall = 0.0
         self.cb_count = 0
         self.frames_skipped = 0   # frames older than the newest when step() returned (controller slower than the game)
+        self.static_config = config
+        if config is not None:
+            self._apply_config(config)
 
     # ------------------------------------------------------------ plumbing
     def _store(self, name: str, m) -> None:
@@ -95,11 +118,20 @@ class AcRosEnv:
                 return
 
     def _on_config(self, m: String) -> None:
+        if self.static_config is not None:      # --vehicle given: the file is the vehicle
+            return
         try:
-            self.config = json.loads(m.data)
-            self.vehicle = VehicleInfo.from_config(self.config.get("vehicle", {}))
+            self._apply_config(json.loads(m.data))
         except (ValueError, TypeError):
             pass
+
+    def _apply_config(self, cfg: dict) -> None:
+        self.config = cfg
+        if self.static_config is not None:
+            from vehicle_spec import vehicle_from_config
+            self.vehicle = vehicle_from_config(cfg.get("vehicle", {}))
+        else:
+            self.vehicle = VehicleInfo.from_config(cfg.get("vehicle", {}))
 
     def spin_for(self, seconds: float) -> None:
         end = time.monotonic() + seconds
@@ -129,7 +161,7 @@ class AcRosEnv:
     def wait_ready(self, timeout: float = 20.0) -> dict:
         """Waits for the relay: config (track/car/vehicle), ground truth and vehicle state."""
         self._wait(lambda: self.config is not None and self.odom is not None and self.vs is not None,
-                   timeout, "/ac/sensors/config, /ac/ground_truth/ego/odom and /ac/vehicle/state")
+                   timeout, f"/ac/sensors/config (or --vehicle), {self.odom_topic} and /ac/vehicle/state")
         return {"track_id": self.vs.track_id or self.config.get("track_id", ""),
                 "car_id": self.vs.car_id or self.config.get("car_id", "")}
 
@@ -139,9 +171,9 @@ class AcRosEnv:
         return Obs(t=_stamp(m.header), x=m.pose.pose.position.x, y=m.pose.pose.position.y,
                    yaw=_yaw(m.pose.pose.orientation), vx=tw.linear.x, vy=tw.linear.y, yaw_rate=tw.angular.z,
                    gear=int(vs.gear) if vs else 1, rpm=float(vs.rpm) if vs else 0.0,
-                   slip_ratio=tuple(float(v) for v in w.slip_ratio) if w else None,
-                   slip_angle_deg=tuple(float(v) for v in w.slip_angle_deg) if w else None,
-                   wheel_load_n=tuple(float(v) for v in w.load_n) if w else None,
+                   slip_ratio=_finite(w.slip_ratio) if w else None,
+                   slip_angle_deg=_finite(w.slip_angle_deg) if w else None,
+                   wheel_load_n=_finite(w.load_n) if w else None,
                    steer_meas=self._steer_meas(vs))
 
     def _steer_meas(self, vs) -> float | None:
@@ -180,8 +212,13 @@ class AcRosEnv:
         if self.armed:
             self.release()
         self._wait(lambda: self.vs is not None and not self.vs.paused, 3600.0, "the game to be unpaused")
-        self._teleport(x, y, yaw)
-        self._settle()
+        if self.platform == "realcar":
+            # people put the car at the start; the stack only waits for it to stand still
+            if not self._settle(self.still_timeout_s):
+                raise Interrupted("not_standing_still")
+        else:
+            self._teleport(x, y, yaw)
+            self._settle()
         self._arm()
         return self.obs()
 
@@ -207,7 +244,7 @@ class AcRosEnv:
             last = f"teleport {r.result_name}: {r.message}"
         raise Interrupted(f"reset_failed: {last}")
 
-    def _settle(self, timeout: float = 4.0) -> None:
+    def _settle(self, timeout: float = 4.0) -> bool:
         end = time.monotonic() + timeout
         still_since = None
         while time.monotonic() < end:
@@ -217,9 +254,10 @@ class AcRosEnv:
             if self.obs().speed < 0.15:
                 still_since = still_since or time.monotonic()
                 if time.monotonic() - still_since > 0.4:
-                    return
+                    return True
             else:
                 still_since = None
+        return False
 
     def _arm(self) -> None:
         # The relay must have matched our command publisher first, or the lease runs out before command 1.

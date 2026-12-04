@@ -61,6 +61,11 @@ tune = { cmd = "python apps/laplab/tune.py" }
 tune-dry = { cmd = "python apps/laplab/tune.py --env kinematic" }
 # Common benchmark with GT noise (docs/04_benchmark_and_noise.md); offline only
 bench = { cmd = "python apps/laplab/bench.py" }
+# Real-car bringup on the contract topics (docs/16 section 2): perception + course node + drive.py --platform realcar
+# (MPC); --mock <track> runs it AC-free on mock_ac + ac_relay (ROS_DOMAIN_ID 52, isolated shared memory)
+realcar = { cmd = "python apps/laplab/realcar_bringup.py" }
+# One command from a vehicle spec to the stack's files + the DynEnv acceptance over the spec DR (docs/15 section 9)
+spec-stack = { cmd = "python apps/laplab/spec_stack.py" }
 # Smoke test of torch CUDA + ONNX + acados (README, Python env section)
 check-env = { cmd = "python tools/check_env.py" }
 night-mock = { cmd = "python apps/supervisor/supervisor.py --mock --plan ros2/src/ac_experiments/test/e2e_tiny_plan.json" }

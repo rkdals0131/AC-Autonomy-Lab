@@ -215,3 +215,41 @@ pixi run python apps/laplab/spec_eval.py --spec <spec.json> --ref <식별 모델
 3. **센서 프리셋.** `vehicle_spec.sensor_fragment`가 프리셋의 `vehicle`·`sensors`를 사양에서 씁니다. 실제 렌즈의 FOV·해상도는 맞추고, 왜곡은 지금 relay에서 모델링하지 않음(필요하면 후처리).
 4. **도구.** Blender, CAD 내보내기, Kunos ksEditor, Content Manager(우리 모드의 패킹만; 다른 모드의 data.acd는 읽거나 풀지 않음), CSP.
 5. **데이터 정책.** 모드의 물리 파일과 메시는 팀 자산이므로 팀이 승인하기 전에는 공개 저장소에 넣지 않습니다(`bridge/recordings/` 또는 별도 비공개 저장소). 다른 차 모드의 값을 가져다 쓰지 않습니다.
+
+## 9. 팀용 사양 양식과 한 번에 스택 만들기 (`pixi run spec-stack`)
+
+양식: [`docs/profiles/fs_spec_template.json`](profiles/fs_spec_template.json)(구조는 대리 사양과 같고 값이 모두 비어 있음). 채운 사본은 팀 데이터입니다. `data/specs/<차>.json`(git 제외)에 두고 커밋하지 않습니다.
+
+```powershell
+copy docs\profiles\fs_spec_template.json data\specs\our_car.json   # 채우기: 빈 값(null)을 넣거나, 모르면 키를 지움
+pixi run spec-stack data\specs\our_car.json                        # -> data\spec_stack\our_car\report.md
+```
+
+- 빈 값은 검증에서 `<항목>: empty [단위]`로 다 나옵니다. 모르는 선택 항목은 키를 지우면 스키마 기본값과 더 넓은 기본 불확실성이 쓰이고 `_build.json`의 `defaults_used`에 남습니다.
+- 숫자마다 `{"value": x, "unc": {"abs": a} | {"rel": r} | {"range": [lo, hi]}, "source": "cad|datasheet|measured|estimate"}`로 불확실성과 출처를 적습니다. 불확실성이 DR 범위가 되므로, 모르는 값을 좁게 적으면 DR이 실제를 덮지 못합니다(§7).
+- `spec-stack`이 만드는 것: DynEnv 모델, 사양 DR 모델 집합(`--dr`, 기본 8개), MPC 설정(`make(model=)`, 액추에이터 변화율 한계), 액추에이터 프로필, 센서 프리셋 조각(`steer_lock_deg` 포함). 그다음 DynEnv에서 명목 + DR 모델마다 Accel(`accel_std`)과 Skidpad(`skidpad_std`, KSAE)를 MPC(그립 저장소, 여유 k = 1.5)로 `--runs`회(기본 2) 돌려 DNF·콘·기록 분산을 보고합니다. 합격 기준은 DNF 0, 콘 0입니다. 학습된 정책은 차마다 다시 배워야 하므로 재학습 절차와 예상 시간만 보고서에 씁니다(학습은 하지 않음).
+- 작업자: `--workers`(최대 8, 게임 락이 있으면 4), 낮은 우선순위.
+
+우선순위는 §6의 민감도 순서입니다. "높음" 항목은 범위를 좁히는 것이 값어치가 큽니다(측정 시간을 먼저 씀).
+
+| 우선 | 항목 (키) | 단위 | 재는 방법 |
+|---|---|---|---|
+| 높음 1 | 앞 타이어 마찰 `tyres.front.mu_y_peak`·`mu_x_peak`(또는 `mf`의 PDY1/PDX1) + `surface_mu_scale` | - | TTC 등 시험대 자료 × 노면 배율(0.6–0.7에서 시작, ±0.15). 가능하면 실제 노면에서 일정 반경 원선회 한계 횡가속으로 확인 |
+| 높음 2 | 앞 피크 슬립각 `alpha_peak_deg` 또는 코너링 강성 `cornering_stiffness_n_per_rad` | deg / N/rad | 타이어 자료(기준 하중 `fz_ref_n`에서). 없으면 ±20 % |
+| 높음 3 | 롤 강성 앞 배분 `suspension.roll_stiffness_front_share` | - | CAD의 스프링·ARB 강성, 모션비, 롤 센터에서 계산(±0.05 안으로) |
+| 높음 4 | 뒤 타이어 마찰, 하중 감도 `load_sens_exp_y/x` | - | 앞과 같은 자료. 하중 감도는 두 하중 이상에서의 마찰로 |
+| 높음 5 | CG 높이 `chassis.cg_height_m` | m | 기울임 시험(한 축을 들어 올려 축중 변화) 또는 CAD |
+| 중간 | 모터 토크 곡선 `powertrain.<축>.torque_curve_rpm/nm`, `power_limit_kw`, 인버터 감액 | rpm, N m, kW | 인버터 설정값(최대 토크·전류·출력 한계)과 다이노. 곡선은 모터 축 기준, 감액까지 넣음(§7) |
+| 중간 | 조향 지도 `steering.max_wheel_angle_deg`, `ackermann_pct`, `cubic_share`, `ratio` | deg, %, -, - | 정적 점검: 명령 −1, −0.5, 0, 0.5, 1에서 좌우 바퀴각(5점) |
+| 중간 | 조향 액추에이터 `actuator.steer.delay_s`, `rate_max_deg_s`, `wn_rad_s`/`zeta`, `backlash_deg` | s, deg/s | 정지·저속에서 계단·사인 명령에 대한 바퀴각 응답(docs/14 식별 절차) |
+| 중간 | 요 관성 `chassis.iz_kgm2` | kg m² | CAD(질량 분포 포함). 없으면 상자 공식 ±25 % |
+| 중간 | 공력 `aero.cla_m2`, `cda_m2`, `balance_front` | m², - | CFD·풍동. 배분을 모르면 ±0.1 이상 |
+| 낮음 | 질량·하중 배분 `chassis.mass_kg`, `front_weight_fraction` | kg, - | 코너 저울(운전자 대신 실을 장비·밸러스트 포함) |
+| 낮음 | 휠베이스·트랙·치수 `chassis.*_m`, `dimensions.*` | m | 줄자·CAD (치수는 콘 충돌 판정에 씀) |
+| 낮음 | 브레이크 `brakes.front_nm`, `rear_nm` | N m | 캘리퍼 피스톤 면적 × 최대 압력 × 패드 마찰 × 유효 반경 |
+| 낮음 | 타이어 반경·관성 `radius_m`, `wheel_inertia_kgm2` | m, kg m² | 하중 상태 구름 반경(한 바퀴 거리 / 2π), CAD |
+| 낮음 | 스로틀·브레이크 액추에이터 `actuator.throttle/brake.*` | s | 명령 → 토크 요청·브레이크 압력 응답 |
+| 센서 | `sensors.imu/gnss/cameras/lidars`의 `mount_pos_base_m`·`mount_rpy_deg`, 해상도·FOV·주기 | m, deg | CAD 장착 위치(base_link = 뒤 차축 중심 아래 지면점, FLU). 장착 불확실성 `mount_unc_m`·`mount_unc_deg`는 콘 검출기 외부 파라미터 DR |
+
+- 단위 실수(질량을 g로, 각도를 rad로, 비율을 %로)는 검증기가 범위로 잡습니다.
+- 계측 순서 권장: 정적 점검 하루(저울·치수·조향 5점·CG 기울임) → 액추에이터 식별 → 원선회 한계(마찰 수준) → 나머지. 실차 첫 주의 식별 캠페인(docs/16 §5)이 사양 모델을 대신합니다.

@@ -478,7 +478,8 @@ def main(argv: list[str] | None = None) -> int:
             srv.reset(c.get("episode", ""), float(c["stamp"]))
             node.get_logger().info(f"reset: episode {c.get('episode')} at {c['stamp']:.2f}")
 
-    node.create_subscription(ConeArray, a.cones, on_cones, rel)
+    # best effort matches both a reliable detector (perception_node) and the relay's best-effort /ac/sensing/cones
+    node.create_subscription(ConeArray, a.cones, on_cones, QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT))
     node.create_subscription(Odometry, a.odom, on_odom, QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
     node.create_subscription(M.CourseCommand if M else String, "/ac/perception/course_cmd", on_cmd, rel)
     logf = open(a.log, "a") if a.log else None

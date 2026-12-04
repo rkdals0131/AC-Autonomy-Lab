@@ -53,6 +53,14 @@ ac_relay (Windows C++20, ROS 2 Jazzy / pixi, ROS_DOMAIN_ID=43)
 | `/ac/lidar/<name>/{points,preview/points}` | `sensor_msgs/PointCloud2` | `x, y, z, range, ring` 3D LiDAR 점군 |
 | `/ac/drive/{control,command,state}` | `DriveControl.srv` / `DriveCommand` / `DriveState` | 단일 소유권·200 ms 워치독·F11 패닉 Drive-by-Wire |
 | `/ac/overlay/path` | `nav_msgs/Path` | 인게임 AC 노면 3D 궤적 오버레이 입력 |
+| `/ac/sensors/config` | `std_msgs/String` (latched JSON) | 차량 블록(`steer_lock_deg` 등)과 센서 장착 = 프리셋 / `vehicle_spec` 센서 조각 |
+| `/ac/sim/{command,command_result}` | `SimCommand.srv` / `SimCommandResult` | 텔레포트·리셋 (AC 전용, 실차 스택은 쓰지 않음) |
+| `/ac/perception/{cones,map}` | `ConeArray` | 인식 노드의 콘(base_link), 코스 노드의 지도 콘(odom) |
+| `/ac/perception/course` | `ac_msgs/CourseEstimate` | 코스 노드 → 드라이버: 종류(skidpad/accel), 기하, 중심선·좌우 경계, 맞춤 품질. RELIABLE + TRANSIENT_LOCAL |
+| `/ac/perception/course_cmd` | `ac_msgs/CourseCommand` | 드라이버 → 코스 노드 (에피소드 리셋) |
+| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | 플랫폼 상태와 스택 노드 heartbeat |
+
+ROS 계약 버전은 `apps/laplab/contract.py`의 `CONTRACT_VERSION`(현재 1)이고, 실차가 내야 할 것과 AC 전용인 것의 구분, 버전 이력은 [docs/16 §2](16_sim2real.md)에 있습니다.
 
 ## 4. 가상 콘 센서 현실성 모델
 

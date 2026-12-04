@@ -251,6 +251,7 @@ def _check_leaf(path: str, leaf, errors: list[str]) -> None:
                 errors.append(f"{path}: negative uncertainty")
     v = leaf_value(leaf)
     if v is None:
+        errors.append(f"{path}: empty [{f.unit}] (fill it in, or delete the key to use the default)")
         return
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
         errors.append(f"{path}: not a finite number ({v!r})")
@@ -646,6 +647,32 @@ def vehicle_info(spec: dict):
                        rear_m=val(spec, "dimensions.rear_overhang_m"), half_width_m=val(spec, "dimensions.width_m") / 2.0)
 
 
+def platform_config(path: str | Path) -> dict:
+    """The /ac/sensors/config-shaped dict ("vehicle" + "sensors") of a vehicle spec (laplab-vehicle-spec/1: its sensor
+    fragment) or of a sensor fragment / preset file: what the stack uses on a platform that does not publish
+    /ac/sensors/config (drive.py / perception_course.py --vehicle)."""
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    if "chassis" in d:
+        validate(d)
+        return sensor_fragment(d)
+    return d if "vehicle" in d else {"vehicle": d}
+
+
+def vehicle_from_config(v: dict):
+    """VehicleInfo from a config "vehicle" block, with the footprint keys (front_m, rear_m, half_width_m) when given."""
+    from driver import VehicleInfo
+    vi = VehicleInfo.from_config(v)
+    for k in ("front_m", "rear_m", "half_width_m"):
+        if k in v:
+            setattr(vi, k, float(v[k]))
+    return vi
+
+
+def vehicle_info_file(path: str | Path):
+    """VehicleInfo of a vehicle spec or a sensor fragment / preset file (platform_config)."""
+    return vehicle_from_config(platform_config(path).get("vehicle", {}))
+
+
 def mpc_config(spec: dict, model: dict, profile: dict | None, model_path: str = "", profile_path: str = "",
                fit_st: bool = False) -> dict:
     """What the MPC needs from a car: the DynEnv model it distils (LAPLAB_MPC_MODEL), the footprint (corridor margin
@@ -692,6 +719,9 @@ def sensor_fragment(spec: dict) -> dict:
            "rear_m": val(spec, "dimensions.rear_overhang_m")}
     if has(spec, "steering.ratio"):
         veh["steer_ratio"] = val(spec, "steering.ratio")
+    # VehicleState.steering_deg_applied at full command (+ right): the hand-wheel angle with a steering ratio, else
+    # the road-wheel angle (the car_bridge reports the same quantity; ros_env turns it into Obs.steer_meas)
+    veh["steer_lock_deg"] = veh["max_wheel_steer_deg"] * (veh.get("steer_ratio") or 1.0)
     return {"format": SENSOR_FORMAT, "name": spec.get("name"), "vehicle": veh, "sensors": sens,
             "dr": {"cone_detector.extrinsic_pos_bias_m": {"range": [-mu_m, mu_m]},
                    "cone_detector.extrinsic_yaw_bias_deg": {"range": [-mu_deg, mu_deg]}}}
