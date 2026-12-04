@@ -2,6 +2,9 @@
 
     pixi run python apps/laplab/recovery.py run --ctrl mpc_old,mpc_new,trim --seeds 3 --workers 4 --out r1_rec
     pixi run python apps/laplab/recovery.py report bridge/recordings/bench/r1_rec/results.json
+    # the game (relay running, Practice on a track with the KSAE layouts; takes the game lock):
+    pixi run python apps/laplab/recovery.py game --scenarios ring_beta-10,ring_beta+15,straight_beta10 \
+        --ctrl mpc_old,mpc_new --seeds 1 --out g2_game --agent g2
 
 A scenario drives one event (synthetic KSAE geometry: courses 'skidpad_std' / 'accel_std') with the candidate's full
 stack (estimated state, est=st) and disturbs the PLANT once at a point of the path (the GT state; the controller
@@ -16,6 +19,12 @@ only sees it through its estimator):
              whether that is oversteer: the axle torque split is reported);
 - launch:    a standing Accel start without traction control on a low-grip surface (wheelspin), no injection.
 Seeds move the injection point along the path (0-10 m).
+
+The game (`game`, docs/10 section 15): only the beta scenarios. The car drives the event on the game's track with the
+candidate's full stack (drive.py's live loop) and, at the injection point, the relay's SET_VELOCITY sim command sets
+its body velocity to the current one rotated by beta (speed kept; position, yaw rate and wheel speeds stay, the drive
+override stays armed) - the same disturbance as here, applied by the game ~1-3 frames after the request. The trace
+is the game's GT (/ac/ground_truth/ego/odom: the velocity at the point the game reports, the CG), the metrics the same.
 
 Metrics (GT, from the injection on; thresholds are physics or rule values, not tuned):
 - t_rec: first time from which, for HOLD_S, |beta - beta_ref| < BETA_OK_DEG and |r - vx kappa| < R_BAND_G g / vx
@@ -175,6 +184,70 @@ class PerturbEnv:
         return o
 
 
+class GameInject:
+    """Game env wrapper (AcRosEnv, through drive.StaleGuard): the beta disturbance as a SET_VELOCITY kick at the
+    injection point, and the GT trace per frame in PerturbEnv's format (metrics())."""
+
+    def __init__(self, env, path, sc: Scenario, s_inj: float):
+        if sc.kind != "beta":
+            raise ValueError(f"{sc.name}: the game runs the beta scenarios only (a velocity kick)")
+        self.env, self.path, self.sc, self.s_inj = env, path, sc, s_inj
+        self.vehicle = env.vehicle
+        self.hint, self.t_inj, self.trace, self.kick = None, None, [], None
+
+    def __getattr__(self, k):
+        if k == "env":
+            raise AttributeError(k)
+        return getattr(self.env, k)
+
+    def reset(self, x, y, yaw):
+        self.hint, self.t_inj, self.trace, self.kick = None, None, [], None
+        return self._log(self.env.reset(x, y, yaw))
+
+    def step(self, cmd):
+        o = self.env.step(cmd)
+        pr = self.trace[-1]["proj"] if self.trace else None
+        if self.t_inj is None and pr is not None and pr.s >= self.s_inj and o.vx > 3.0:
+            turn = math.copysign(1.0, float(self.path.interp(self.path.curvature, pr.s)) or 1.0)
+            v, b0 = math.hypot(o.vx, o.vy), math.atan2(o.vy, o.vx)
+            b = b0 - turn * math.radians(self.sc.beta_deg)
+            self.t_inj = o.t
+            self.kick = {"t": o.t, "s": round(pr.s, 2), "beta0_deg": round(math.degrees(b0), 2),
+                         "v": round(v, 3), "vx": v * math.cos(b), "vy": v * math.sin(b),
+                         "future": self.env.set_velocity(v * math.cos(b), v * math.sin(b))}
+        return self._log(o)
+
+    def release(self):
+        self.env.release()
+
+    def kick_result(self) -> dict | None:
+        """The kick as sent and the game's SimCommandResult for it (None: no injection)."""
+        if self.kick is None:
+            return None
+        k = {x: v for x, v in self.kick.items() if x != "future"}
+        fut = self.kick["future"]
+        res = fut.result() if fut.done() else None
+        if res is None or not res.accepted:
+            k["result"] = "not_accepted" if res is not None else "no_response"
+            k["message"] = res.message if res is not None else ""
+            return k
+        r = self.env.sim_results.get(res.command_id)
+        k["result"] = r.result_name if r is not None else "no_result"
+        k["message"] = r.message if r is not None else ""
+        return k
+
+    def _log(self, o):
+        pr = self.path.project(o.x, o.y, self.hint)
+        self.hint = pr.index
+        k = float(self.path.interp(self.path.curvature, pr.s))
+        sr = o.slip_ratio
+        self.trace.append({"t": o.t, "proj": pr, "vx": o.vx, "beta": math.atan2(o.vy, max(abs(o.vx), 0.1)),
+                           "r": o.yaw_rate, "r_ref": o.vx * k, "kappa": k, "n": pr.d,
+                           "head": math.atan2(math.sin(o.yaw - pr.heading), math.cos(o.yaw - pr.heading)),
+                           "sr": float(max(abs(x) for x in sr)) if sr else 0.0})
+        return o
+
+
 # ----------------------------------------------------------------------------------------------- metrics
 def metrics(trace: list[dict], t_inj: float | None, frames: list[dict] | None) -> dict:
     t = np.array([f["t"] for f in trace])
@@ -328,6 +401,146 @@ def cmd_run(a) -> int:
     return 1 if any(r.get("status") == "crash" for r in rows) else 0
 
 
+def cmd_game(a) -> int:
+    """The beta scenarios in the game (GameInject) for each controller x seed, one game lock for all. The lock
+    guards the game's graph (ROS domain 43, pixi's default): a stand-in platform on another domain (dyn_platform.py,
+    mock_ac + relay) runs without it."""
+    if os.environ.get("ROS_DOMAIN_ID", "0") != "43":
+        return _game(a)
+    from gamelock import GameLock, GameLockHeld
+    lock = GameLock(a.agent or "recovery.py game")
+    try:
+        lock.acquire()
+    except GameLockHeld as e:
+        print(f"{e}; not starting", file=sys.stderr)
+        return 3
+    try:
+        return _game(a)
+    finally:
+        lock.release()
+
+
+def _game(a) -> int:
+    import bench
+    import drive
+    from dynenv import load_params
+    from episode import EpisodeConfig, run_episode
+    from envs import Interrupted
+    from lowprio import ControlThreads, LoopGC, above_normal
+    from ros_env import AcRosEnv
+    from track import TRACKS_DIR
+    from tune import find_track_file
+    above_normal()                     # the live loop as drive.py runs it (docs/16 section 2.2)
+    sys.setswitchinterval(0.001)
+    threads = ControlThreads()
+    threads.tick()
+    model = a.model if a.model is not None else _default_model()
+    if model:
+        os.environ["LAPLAB_MPC_MODEL"] = model
+    est_model = load_params(model) if model and Path(model).exists() else None
+    scs = [scenarios()[s] for s in a.scenarios.split(",")]
+    bad = [sc.name for sc in scs if sc.kind != "beta"]
+    if bad:
+        print(f"the game runs the beta scenarios only: {bad}", file=sys.stderr)
+        return 2
+    session = drive.RosSession(lambda: AcRosEnv(owner="recovery", stale_s=1.0), retries=a.retries, ready_timeout=60.0)
+    try:
+        session.open()
+    except TimeoutError as e:
+        print(f"relay not ready: {e}", file=sys.stderr)
+        return 3
+    track = find_track_file(session.info.get("track_id", ""), TRACKS_DIR)
+    if not track:
+        print(f"game track '{session.info.get('track_id')}' has no tracks/<id>.json", file=sys.stderr)
+        session.close()
+        return 3
+    out_dir = OUT_DIR / a.out
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows, code = [], 0
+
+    def save():                        # after every run, aborted ones included (a cut slot keeps what it got)
+        (out_dir / "results.json").write_text(json.dumps(
+            {"meta": {"env": "game", "track": track, "car_id": session.info.get("car_id"),
+                      "model": model, "ctrls": {k: CTRLS[k] for k in a.ctrl.split(",")}},
+             "rows": rows}, indent=1, default=str), encoding="utf-8")
+    t_end = time.monotonic() + 60.0 * a.max_min if getattr(a, "max_min", 0) else float("inf")
+    try:
+        for sc in scs:
+            ev = bench.parse_event(f"{sc.event}:{track}:ksae" if sc.event == "skidpad" else f"{sc.event}:{track}")
+            for ctrl in a.ctrl.split(","):
+                drv_name, cparams = CTRLS[ctrl]
+                params = {**cparams, **sc.params}
+                cand = bench.Candidate(name=ctrl, driver=drv_name, params=params, estimator="st",
+                                       transitions="clothoid" if sc.event == "skidpad" else "tangent")
+                for seed in range(a.seeds):
+                    if time.monotonic() > t_end:        # the game slot's time is up: no new run
+                        rows.append({"scenario": sc.name, "ctrl": ctrl, "seed": seed, "status": "skipped",
+                                     "reason": "max_min"})
+                        continue
+                    s_inj = sc.s_inj + float(np.random.default_rng(seed).uniform(0.0, 10.0))
+                    env = session.env
+                    sd, course, path = drive.build_drivers(cand, [], ev["kind"], ev["track"], ev["scoring"],
+                                                           env.vehicle, est_model)
+                    holder = {"gaps": []}
+
+                    def run(e, sd=sd, course=course, path=path, s_inj=s_inj, sc=sc):
+                        ge = GameInject(e, path, sc, s_inj)
+                        holder["ge"] = ge
+                        prep = drive.prepare_drivers(sd)     # solvers warm before the arm
+                        threads.tick()
+                        gcl = LoopGC()
+
+                        def sent(sd=sd, gcl=gcl):
+                            sd.flush_shadows()
+                            threads.tick()
+                            gcl.tick()
+                        try:
+                            with drive.after_send(e, sent), gcl:
+                                res = run_episode(ge, sd, course.make_timer(path), course.start_pose(path),
+                                                  EpisodeConfig(traj_hz=0.0))
+                        except Interrupted as ex:    # the lease's margin of the cut attempt (cmd gaps, GC)
+                            if hasattr(e, "cmd_gap_summary"):
+                                holder["gaps"].append({"reason": ex.reason, **e.cmd_gap_summary()})
+                            raise
+                        res["prepare"] = prep
+                        if hasattr(e, "cmd_gap_summary"):
+                            res["cmd_gaps"] = e.cmd_gap_summary()
+                        return res
+                    w0 = time.time()
+                    try:
+                        res = drive.run_with_retries(session, run, retries=a.retries)
+                    except Interrupted as e:
+                        if e.human:
+                            print(f"human takeover ({e.reason}): stopping", flush=True)
+                            return 2
+                        rows.append({"scenario": sc.name, "ctrl": ctrl, "seed": seed, "status": "aborted",
+                                     "reason": e.reason, "attempt_gaps": holder["gaps"]})
+                        code = 1
+                        save()
+                        continue
+                    ge = holder["ge"]
+                    frames = getattr(inner_driver(sd.primary), "frames", None)
+                    r = {"scenario": sc.name, "ctrl": ctrl, "seed": seed, "s_inj": round(s_inj, 2),
+                         "t_inj": ge.t_inj, "status": res.get("status"), "reason": res.get("reason"),
+                         "cones": len(res.get("cones_hit", []) or []), "record_s": res.get("record_s"),
+                         "cost": res.get("cost"), "wall_s": round(time.time() - w0, 1), "kick": ge.kick_result(),
+                         "attempts": res.get("attempts"), "cmd_gaps": res.get("cmd_gaps"),
+                         "attempt_gaps": holder["gaps"]}
+                    r.update(metrics(ge.trace, ge.t_inj, frames))
+                    if a.keep_trace:
+                        r["trace"] = [{k: v for k, v in f.items() if k != "proj"} for f in ge.trace]
+                    rows.append(r)
+                    print(f"{r['scenario']:20s} {ctrl:8s} s{seed} {r.get('status')} t_rec={r.get('t_rec')} "
+                          f"bmax={r.get('beta_max_deg')} dev={r.get('dev_max_m')} spin={r.get('spin')} "
+                          f"cones={r.get('cones')} drove={r.get('drove')} kick={(r['kick'] or {}).get('result')}",
+                          flush=True)
+                    save()
+    finally:
+        session.close()
+    print(report(rows))
+    return code
+
+
 def report(rows: list[dict]) -> str:
     """Per scenario x controller: recovered n/N, median t_rec, max beta, max deviation, spins, cones, DNF, trim share."""
     by: dict = {}
@@ -361,11 +574,27 @@ def main(argv=None) -> int:
     r.add_argument("--out", default="recovery")
     r.add_argument("--model", default=None, help="MPC nominal model JSON (default: mpc.driver's; '' synthetic)")
     r.add_argument("--plant", default=None, help="plant model JSON (default: the MPC's nominal; '' synthetic)")
+    g = sub.add_parser("game", help="the beta scenarios in the game (relay running; takes the game lock)")
+    g.add_argument("--ctrl", default="mpc_old,mpc_new")
+    g.add_argument("--scenarios", default="ring_beta-10,ring_beta+15,straight_beta10")
+    g.add_argument("--seeds", type=int, default=1)
+    g.add_argument("--out", default="recovery_game", help="results under bridge/recordings/bench/ (or a path)")
+    g.add_argument("--model", default=None, help="MPC nominal model JSON (default: mpc.driver's)")
+    g.add_argument("--agent", default="", help="name in the game lock file")
+    g.add_argument("--retries", type=int, default=2)
+    g.add_argument("--max-min", type=float, default=0.0, help="start no new run after this many minutes (0: no cap)")
+    g.add_argument("--keep-trace", action="store_true", help="keep the GT trace per run in results.json")
+    g.add_argument("--domain", default="", help="ROS_DOMAIN_ID (set in-process; default the environment's, the "
+                   "game's 43 under pixi)")
     p = sub.add_parser("report")
     p.add_argument("results")
     a = ap.parse_args(argv)
     if a.cmd == "run":
         return cmd_run(a)
+    if a.cmd == "game":
+        if a.domain:
+            os.environ["ROS_DOMAIN_ID"] = a.domain      # before rclpy starts
+        return cmd_game(a)
     rows = json.loads(Path(a.results).read_text(encoding="utf-8"))["rows"]
     print(report(rows))
     return 0

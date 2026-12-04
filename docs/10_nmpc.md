@@ -1226,7 +1226,7 @@ pixi run python apps/laplab/recovery.py report bridge/recordings/bench/r1_full/r
 
 **기능 시험:** `tests/python/test_recovery.py`(slow, 합성 플랜트·모델): β −10°에서 기존은 코스 이탈, 새 MPC는 1 s 안 회복·콘 0·편차 0.75 m 미만·MPC가 95 % 이상 몲; β +15°에서 기존은 코스 이탈, 새 MPC는 완주하고 3 s 안 회복; 교란 없는 Skidpad 기록 차이 0.5 % 안.
 
-**게임 확인은 하지 못했습니다.** relay의 TELEPORT는 위치·방향만 받고 속도는 0으로 둡니다(`SimCommand.srv`에 속도 필드가 없고, `sim_commands.lua`가 `setCarVelocity(0)`). 속도 벡터를 돌린 텔레포트로 sideslip을 주려면 SimCommand에 속도 필드와 Lua 쪽 처리가 필요합니다(ac_msgs 변경, 이 작업 범위 밖).
+**게임 확인**은 15.9에 있습니다. SimCommand에 초기 속도(`vx`, `vy`)와 `SET_VELOCITY` 킥이 생긴 뒤(G2, docs/02 "초기 속도")에 했습니다.
 
 ### 15.5 이 절에서 쓰지 않은 것
 
@@ -1245,7 +1245,7 @@ pixi run python apps/laplab/recovery.py report bridge/recordings/bench/r1_full/r
 - `ring_throttle` 회귀(15.4): 15.8에 R2의 분석이 있습니다. 아직 고치지 못했습니다.
 - `mpc_recover`는 아직 기본값이 아닙니다(0). `ring_throttle`을 고친 뒤 실차 설정(`spec_stack.mpc_params`)에 넣고 realcar_bringup·spec_stack 시험을 다시 돌립니다.
 - 그립 사후분포는 교란 뒤 다시 배우기 전까지(깔때기가 닫힌 뒤) 교란 전 값을 씁니다. 실제로 노면이 바뀐 경우(패치)에는 늦습니다.
-- 게임 확인(15.4 끝): SimCommand에 초기 속도를 넣는 것부터 필요합니다.
+- 게임 확인은 조건마다 1회씩입니다(15.9). 같은 슬롯 방식으로 seed를 늘리고 β −5°, +10°도 돌려 볼 일이 남았습니다. 뒷바퀴 구동 모델(D1)이 들어오면 차를 바꿔 다시 돌립니다.
 
 ### 15.8 R2: `ring_throttle` 분석 (고치지 못함, 기본값 그대로 0)
 
@@ -1281,3 +1281,23 @@ pixi run python apps/laplab/recovery.py report bridge/recordings/bench/r1_full/r
 - `summary()`(drive.py가 에피소드마다 부름)가 스레드를 기다립니다. 그 뒤에 다음 드라이버가 저장소를 읽습니다.
 - 데몬 스레드가 아니므로 바로 종료해도 파일이 써집니다.
 - `test_grip_start`가 정지 → summary → 다음 드라이버가 읽는 흐름을 확인합니다.
+
+### 15.9 게임 확인 (G2, 2026-12-04 23:11–23:14, ACL Proving Ground All, KSAE, 한 슬롯)
+
+- 교란 방법: 주행 중 `SET_VELOCITY` 킥입니다. 15.2와 같은 위치(seed 0의 s_inj)에서 속도 벡터를 차 방향에서 β만큼 돌립니다(크기 유지). 킥은 drive override를 놓지 않으므로 MPC가 계속 몹니다. TELEPORT는 override를 놓고 요레이트를 0으로 만들기 때문에 쓰지 않았습니다. CSP에는 차체 각속도 setter가 없어 요레이트는 킥 전 그대로입니다(`ring_yawkick`은 게임에서 못 함). Lua 앱은 다음 프레임에 킥을 확인합니다(세계 속도 오차 0.01–0.20 m/s).
+- 실행: `recovery.py game --ctrl mpc_old,mpc_new --scenarios ring_beta-10,ring_beta+15,straight_beta10 --seeds 1 --keep-trace`. 라이브 루프는 drive.py와 같습니다(AcRosEnv, `RosSession`, `prepare_drivers`, `after_send`, ControlThreads, LoopGC). 지표는 GT 관측(`/ac/vehicle/state` 등)으로 15.2와 같은 문턱을 씁니다. 결과 파일은 `bridge/recordings/bench/g2_game_recovery/results.json`(git 밖)입니다.
+- 차와 모델: 게임 차는 지금 그대로(네 바퀴 구동)이고, MPC 모델은 기본 v2입니다. 뒷바퀴 구동 모델(D1)은 아직 없습니다.
+
+| 시나리오 | 기존 MPC(`mpc_recover` 0): t_rec / 최대 β / 최대 편차 / 콘 / trim 비율 / 기록 | 새 MPC(`mpc_recover` 1) |
+|---|---|---|
+| ring_beta-10 | 1.50 s, 8.9°, 2.22 m, **16**, 0.16, 12.09 s | **0.47 s**, 8.9°, **0.25 m**, **0**, 0, **9.65 s** |
+| ring_beta+15 | 2.32 s, 14.9°, 1.77 m, 3, 0.19, 10.83 s | 1.82 s, 14.9°, 1.42 m, 3, 0.04, 10.48 s |
+| straight_beta10 | 0.87 s, 9.3°, 0.22 m, 0, 0 | 1.20 s, 9.3°, 0.24 m, 0, 0 |
+
+- **DynEnv 벤치마크(15.4)와 방향이 같습니다.**
+  - 앞 자세(β −10°): 기존은 콘 16에 편차 2.22 m입니다(DynEnv에서 콘 18, 편차 2.57 m). 새 MPC는 콘 0, 편차 0.25 m이고, t_rec는 기존의 약 1/3입니다(DynEnv 0.57 s 대 1.67 s). 새 MPC는 끝까지 혼자 몰았습니다(trim 0 %). 기존은 슬랙 폴백으로 16 %를 trim에 넘겼습니다.
+  - 꼬리 자세(β +15°): 새 MPC의 회복이 22 % 빠르고 편차가 20 % 작습니다. 콘은 같습니다(DynEnv에서도 같았음). 기존 MPC는 STATUS_SLIDE(풀이 생략)가 11프레임 있었고, 새 MPC는 없었습니다.
+  - 직선(β 10°): 둘 다 편차 0.24 m 안, 콘 0입니다. 새 MPC가 0.33 s 늦게 회복합니다. DynEnv에서도 새 MPC가 0.32 s 늦었습니다(1.12 s 대 0.80 s).
+- 조건마다 1회라 크기는 참고용입니다. 방향(앞 자세의 콘·편차, 꼬리 자세의 폴백)은 DynEnv의 seed 3개와 같습니다.
+- 풀이 시간(교란 창 p99): 기존 13–14 ms(링), 새 MPC 2.4–9.5 ms. 명령 간격 p99는 21–23 ms이고 최대 94 ms로, lease의 절반을 넘은 적은 없습니다.
+- 첫 시도 한 번(ring_beta-10, 기존)은 출발 전 한 번의 344 ms 명령 공백으로 lease TIMEOUT이 나서 재시도했습니다. GC는 아니었습니다(그 프레임의 act는 7.8 ms). 슬롯 끝에 acados `ACADOS_NAN_DETECTED`가 두 줄 찍혔는데, 기존 MPC의 β +15° 회차에서 STATUS_SLIDE·status 폴백이 난 것과 같은 때로 보입니다.
