@@ -26,6 +26,7 @@ Formula Student의 Acceleration과 Skidpad를 대상으로, relay가 게임에�
 | `apps/laplab/lidar_shadow.py` | 콘 소스들을 GT와 실시간 비교(거리별 재현율·FP, 위치 오차, 마지막 열→콘 지연), `/ac/viz/lidar/gt_cones` (§11) |
 | `bridge/config/foxglove-fsk-dashboard.json` | Foxglove 대시보드 레이아웃(탭: LiDAR, Vehicle; 이후 제어·판단 탭을 붙일 바탕, §11.5) |
 | `tests/python/test_lidar20.py` | 회전 스윕 → deskew 노드 → 콘 노드 연쇄의 기능 테스트(Accel 20 m/s, Skidpad 원) |
+| `bridge/common/depth_frame_tag.hpp` | 깊이 프레임 픽셀에 새긴 렌더 stamp(앱 셰이더가 쓰고 relay가 읽음)와 relay의 stamp 결정(`DepthStampTracker`) (§12) |
 
 ## 2. 합성 센서 감사 (실제 FS 하드웨어 대비)
 
@@ -577,7 +578,7 @@ deskew된 점군에서 기존 검출기(RANSAC 지면 → 높이 필터 → 격�
 - **deskew 방법 사이 차이는 작습니다.** 20 Hz 한 바퀴의 앞 반쪽은 25 ms라, 자세 이력·GT·상수 twist가 cm 단위로만 다릅니다. Skidpad 원에서는 자세 이력이 상수 twist보다 p50으로 1–2 cm 낫습니다. 오프라인에서도 차이는 같은 크기였습니다(Accel 20 m/s 2.2/6.9 cm, Skidpad 원 0.8–1.0/3.0 cm, 이상적 회전 센서).
 - 상수 twist가 지연이 짧은 이유는 odom을 기다리지 않기 때문입니다(deskew 노드 단계가 없음).
 - 0–4 m 재현율이 낮은 원인은 두 가지입니다. 수직 시야의 아래 끝(−22.5°)이 콘 꼭대기를 약 1.9 m 밖에서야 잡습니다. 그리고 ±90° 밖의 옆 콘은 내지 않습니다.
-- **풀지 못한 것: 한 세션의 시각 편향.** 첫 shadow 세션에서 L20 계열 모든 소스(GT odom 포함)의 진행 방향 오차가 −14 ms × 속도였습니다. 콘이 실제보다 가까이 보였고, 그래서 Accel 고속 오차 p50이 20 cm입니다. virtual은 0이었습니다.
+- **한 세션의 시각 편향(§12에서 원인을 찾고 고침).** 첫 shadow 세션에서 L20 계열 모든 소스(GT odom 포함)의 진행 방향 오차가 −14 ms × 속도였습니다. 콘이 실제보다 가까이 보였고, 그래서 Accel 고속 오차 p50이 20 cm입니다. virtual은 0이었습니다.
   - 같은 relay로 이어서 돌린 세 세션(연결 주행, L_NOSE 비교, 같은 노드 부하의 L_NOSE 비교)에서는 L20·L_NOSE 모두 0 ± 0.5 ms였습니다.
   - 의심하는 원인은 기존 GPU 읽기 경로입니다. relay가 `slot.frame_id`가 바뀐 것을 본 뒤 공유 텍스처 한 장을 읽는데, 읽기가 늦으면 다음 프레임의 렌더가 이미 덮어써서 내용은 새 프레임, stamp는 이전 프레임이 됩니다. 앞선 FPS 측정 중 212 ms 멈칫이 그 위상으로 바꿨을 수 있습니다.
   - 고치려면 Lua에서 이중 버퍼와 프레임 번호를 쓰거나, relay가 읽은 뒤 `frame_id`를 다시 보고 바뀌었으면 버려야 합니다. 재현 시험이 먼저입니다.
@@ -592,8 +593,8 @@ shadow 결과는 virtual과 비교해 재현율이 높고(0.67 대 0.52), FP가 
 
 권고:
 - **Skidpad에는 꽂아도 됩니다.** `perception_node.py --cloud-topic /ac/lidar/L20/deskewed --deskew none`을 `lidar_deskew.py` 뒤에 두면 됩니다.
-- **Accel 고속은 §11.4의 시각 편향이 다시 나오는지 확인한 뒤에 꽂습니다.** 편향이 나오면 27 m/s에서 40 cm입니다. 코스 적합은 정지 지도라 영향이 작을 수 있지만 확인하지 않았습니다.
-- 실차 구성(`realcar_bringup.py`)에 넣는 일은 G1 파일이라 손대지 않았습니다. 넣을 때는 L20 대신 실제 센서 이름을 쓰고, deskew 노드를 앞에 둡니다.
+- **Accel은 §11.4의 시각 편향을 고친 뒤 꽂았습니다(§12).**
+- 실차 스택(`realcar_bringup.py --cones /ac/perception/cones`)에는 런처가 deskew 노드와 콘 노드를 앞에 두고 넣습니다(§12.4). 실차에서는 L20 대신 실제 센서 이름을 씁니다.
 
 ### 11.6 Foxglove 대시보드
 
@@ -621,7 +622,113 @@ shadow 결과는 virtual과 비교해 재현율이 높고(0.67 대 0.52), FP가 
 # relay: 설정에 "sensor_mount_variant": "lidar20" (프리셋 fsk_e_ucm2016, auto-match 그대로)
 pixi run python apps/laplab/localization.py node --package gnss --est-model <model.json> --wheel-cal <cal.json>
 pixi run python apps/laplab/lidar_deskew.py --lidar L20 --imu /ac/imu/data_raw
-pixi run python apps/laplab/perception_node.py --source lidar --lidar L20 --no-camera --cloud-topic /ac/lidar/L20/deskewed --deskew none --markers --topic /ac/perception/lidar_cones
-pixi run python apps/laplab/lidar_shadow.py live --sources deskew=/ac/perception/lidar_cones,virtual=/ac/sensing/cones --out <rows.jsonl>
+pixi run python apps/laplab/perception_node.py --source lidar --lidar L20 --no-camera --cloud-topic /ac/lidar/L20/deskewed --deskew none --markers --topic /ac/perception/cones
+pixi run python apps/laplab/lidar_shadow.py live --sources deskew=/ac/perception/cones,virtual=/ac/sensing/cones --out <rows.jsonl>
 pixi run python apps/laplab/lidar_shadow.py summarize <rows.jsonl>
+```
+
+## 12. LiDAR 시각 편향의 원인과 수정, Accel 연결 (L3)
+
+§11.4의 "첫 세션만 −14 ms × 속도" 편향을 재현하고 원인을 찾아 고친 뒤, L20 콘 입력을 Accel에도 연결했습니다.
+
+### 12.1 원인: 동기화 없는 GPU 읽기
+
+- Lua 앱은 깊이 카메라마다 공유 텍스처 한 장에 렌더합니다. relay는 상태(`AcStateShm`)에서 `frame_id`가 바뀐 것을 보고 그 텍스처를 복사해 읽습니다. 두 프로세스 사이에 GPU 동기화가 없습니다.
+- 그래서 relay가 읽은 픽셀이 공표된 프레임이 아니라 **다음 렌더**(드물게 이전 렌더)일 수 있습니다. stamp는 공표된 프레임의 렌더 시각(`capture_age_us`)이라, 내용보다 한 프레임(16.7 ms) 이릅니다.
+- 내용이 더 늦은 자세에서 찍혔으므로 콘이 그만큼 가까이 보입니다. 부호와 크기가 §11.4의 −14 ms와 맞습니다.
+- 비율은 relay 폴링과 게임 프레임의 위상에 달려 세션마다 다릅니다. 이번 슬롯들에서 relay가 센 값:
+
+| 세션 | 다음 렌더를 읽은 비율 (왼쪽 / 오른쪽 카메라) | 평균 (읽은 픽셀의 렌더 시각 − 공표 시각) |
+| --- | --- | --- |
+| 1 | 58% / 90% | +10.0 / +15.4 ms |
+| 3 | 14% / 47% | +2.5 / +8.1 ms |
+
+  예전 stamp라면 세션 1의 Accel(27 m/s) 콘은 27–42 cm 앞당겨 보였을 것입니다. 다른 날 편향이 0이었던 것은 위상이 "같은 프레임" 쪽이었기 때문입니다. 고정 지연이 아니라서 상수로 빼면 안 됩니다.
+
+### 12.2 수정: 렌더 시각을 픽셀에 새김 (`bridge/common/depth_frame_tag.hpp`)
+
+실제 LiDAR가 하드웨어 stamp를 점과 함께 보내듯, 렌더 시각이 픽셀과 함께 갑니다.
+
+- **Lua 앱** (`DEPTH_LINEARIZE_SHADER`): 깊이 캔버스의 0행 0–3열과 마지막 행 끝 4열에 같은 태그를 씁니다. 태그는 magic, `frame_id mod 2^24`, 렌더 시각(paused-sim µs) 상·하위 두 조각입니다. 모두 2^24 아래의 정수라 float32로 정확하고, 모두 음수라 태그를 모르는 reader는 "반환 없음"으로 버립니다. 그래서 이전 relay와 호환됩니다.
+- **relay** (`DepthStampTracker`): 태그를 읽고, 그 픽셀을 한 줄 안쪽 값으로 되돌린 뒤, stamp를 **읽은 픽셀의 렌더 시각**으로 정합니다. 깊이 영상, L_NOSE, L20 모두에 적용됩니다.
+  - 두 태그가 다르면 복사가 렌더와 겹친 것(찢어짐)이라 버립니다.
+  - 이미 쓴 렌더를 다시 읽으면(“다음 렌더”를 읽은 직후에 흔함) 버립니다.
+  - 태그가 없으면(이전 앱) 상태의 `capture_age_us`를 씁니다.
+  - 세는 값은 relay 로그 `depth <cam>: read = announced frame …, next …, previous …, repeats …, torn …`로 나옵니다.
+- RGB 영상은 태그를 넣지 않았습니다. 같은 경쟁이 있으니 카메라 검출을 시각에 민감하게 쓸 때 다시 봐야 합니다.
+- 반복 읽기를 버리므로 스캔당 깊이 프레임이 2.5장에서 약 1.8장으로 줄었습니다. 남은 시차(열 시각 − 렌더 시각)는 최대 53 ms이고, 기존 1차 twist 보정이 처리합니다.
+
+시험(`test_core` `test_rotating_lidar_racy_readback_stamp`):
+- 27 m/s로 벽을 향해 달립니다. relay의 읽기는 "공표 프레임 → 다음 렌더 15회 → 찢어진 복사 1회 → 이전 렌더"로 바뀝니다. 모든 깊이 프레임이 relay와 같은 `DepthStampTracker`와 `RotatingLidar`를 거칩니다.
+- 참 자세로 되돌린 앞벽의 스캔별 진행 방향 오차(최악 스캔)는 다음과 같습니다.
+  - 픽셀 stamp: 5.5 mm (기준 < 3 cm).
+  - 공표 stamp: 0.48 m (기준 > 0.3 m, 한 프레임 이동 = 27 × 16.7 ms = 0.45 m).
+- 찢어진 복사 1회와 반복 읽기도 정확히 걸러야 합니다.
+
+### 12.3 Shadow 비교 (게임, ACL Proving Ground)
+
+편향(직선, |r| < 0.2, 매칭된 콘의 종방향 오차 중앙값 ÷ 속도):
+
+| 속도 (m/s) | 수정 전 (§11.4 첫 세션) | 수정 후 (세션 1, 추정 odom + 자이로 deskew) | 수정 후 (GT 자세 deskew) |
+| --- | --- | --- | --- |
+| 8–14 | −13.8 ms | +0.2 ms | +0.3 ms |
+| 14–20 | −1.7 ms | +0.1 ms | +0.2 ms |
+| 20–26 | −15.5 ms (−34 cm) | +0.1 ms (+0.3 cm) | +0.1 ms |
+| 26–35 | — | +0.1 ms (+0.2 cm) | +0.1 ms |
+
+세션 1의 relay는 다음 렌더를 58–90% 읽었습니다(§12.1). 그런데도 편향은 virtual 검출기(±0.5 ms)와 같은 수준입니다.
+
+지표:
+- 재현율, 스캔당 FP, 매칭 오차를 종(차량 x)·횡(차량 y)으로 나눈 p50 / p95, 마지막 열(virtual은 stamp)에서 콘 도착까지 지연.
+- 구간 정의는 §11.4와 같습니다.
+
+| 구간 · 소스 | 재현율 | FP/스캔 | 종 p50 / p95 (cm) | 횡 p50 / p95 (cm) | 지연 p50 / p95 (ms) |
+| --- | --- | --- | --- | --- | --- |
+| Accel 고속, path 주행기 27 m/s까지 (세션 1) · L20 deskew | 0.62 | 0.00 | 1.1 / 4.4 | 1.0 / 5.4 | 61 / 96 |
+| 같은 구간 · virtual | 0.45 | 0.59 | 7.6 / 35.7 | 3.2 / 13.0 | 67 / 67 |
+| Accel 고속, 실차 스택 15 m/s까지 (세션 3, GT 자세 deskew) · L20 | 0.66 | 0.00 | 1.2 / 4.5 | 1.1 / 6.3 | 66 / 84 |
+| 같은 구간 · virtual | 0.45 | 0.52 | 6.2 / 35.9 | 3.2 / 13.3 | 67 / 67 |
+| Skidpad 원 (세션 3, 회귀 확인) · L20 | 0.75 | 0.02 | 1.3 / 5.9 | 1.6 / 6.8 | 62 / 87 |
+| 같은 구간 · virtual | 0.54 | 0.81 | 7.7 / 30.7 | 5.0 / 22.5 | 67 / 67 |
+
+- L20을 virtual과 비교하면 이렇습니다.
+  - 재현율이 1.4배입니다.
+  - FP는 거의 0입니다.
+  - 종방향 오차는 p50이 1/6, p95가 1/8입니다.
+  - 지연 p50은 비슷하고, p95는 20–30 ms 깁니다.
+- Skidpad는 §11.4(재현율 0.69, FP 0.88)보다 나빠지지 않았습니다. FP는 크게 줄었습니다. 경쟁 읽기로 두 카메라 프레임의 시차가 틀려 생기던 번진 군집이 원인이었을 수 있지만, 확인하지는 않았습니다.
+- 지연 p50이 §11.4의 48 ms보다 15 ms 깁니다. 반복 읽기를 버려서 열을 채울 프레임을 더 기다리는 몫과 슬롯 부하가 섞여 있습니다.
+
+### 12.4 연결 결정과 실차 스택 주행
+
+결정: **L20을 Accel 콘 입력으로도 고를 수 있게 둡니다.** 재현율, FP, 위치 오차가 모두 virtual보다 낫고, 편향이 사라졌습니다.
+
+런처 "콘 입력"의 LiDAR L20은 이미 두 종목에 같은 노드 구성(`lidar_deskew.py` → `perception_node.py`)을 띄웁니다. 바꾼 것은 두 가지입니다.
+- **콘 토픽:** 런처가 L20 콘을 `/ac/perception/cones`(계약의 스택 인지 토픽)로 냅니다. 이전 `/ac/perception/lidar_cones`는 계약에 없어서 `realcar_bringup`의 그래프 검사가 실패로 판정했습니다.
+- **course 명령 매칭 대기** (`perception_live.RosCourseClient.send`): 3 s에서 30 s로 늘렸습니다.
+  - 실차 스택은 course 노드(below-normal)와 주행기를 함께 띄웁니다. L20 처리가 도는 게임에서는 course 노드가 뜨는 데 15–17 s가 걸렸습니다(LiDAR 없을 때 5.5 s).
+  - 3 s만 기다린 reset 명령은 6회 모두 유실됐고, 주행은 출발 전 `no_course`로 끝났습니다.
+
+실차 스택 주행 (`realcar_bringup --game acl_proving_ground-all --mission acceleration|skidpad --cones /ac/perception/cones`, GT 자세, 판정 `judge.py --runs 1`):
+
+| 주행 | 판정 기록 | 콘 | 정지 | 비고 |
+| --- | --- | --- | --- | --- |
+| Accel 1 | DNF (출발 전) | — | — | 첫 정적 코스가 reset 뒤 10.3 s에 나옴(주행기 한도 8 s). relay 시작 직후 첫 주행이라 콘 스캔이 적었음(첫 적합 `skipped_small`) |
+| Accel 2 | 6.258 s | 0 | 정지, 차선 안 | 10/20/40/60 m 1.58 / 2.52 / 3.94 / 5.26 s, 결승 15.0 m/s(스택 속도 한도) |
+| Skidpad | 9.990 s (R2 4.858 + L2 5.006 + 콘 1 × 0.125) | 1 | 출구 구역 안, 마지막 콘 0.79 m 뒤 | 정적 코스 오차: 원 중심 3–4 cm, 반경 2–4 cm |
+
+- 실차 스택의 Accel은 15 m/s에서 멈추는 설정이라, 27 m/s 연결 주행은 하지 않았습니다. 고속 지표는 path 주행기 shadow(위 표)에서 왔습니다.
+- `realcar_bringup` 판정이 FAIL로 찍힌 이유는 위의 계약 토픽뿐입니다(이후 수정). AS 순서(OFF→CHECK→READY→DRIVING→FINISHED)는 통과했습니다.
+
+남은 것:
+- 첫 주행의 정적 코스 지연(8 s 한도)은 아직 남아 있습니다.
+- relay 시작 직후 `judge.py`와 course 노드가 각각 한 번씩 rclpy `take_message`의 "Unable to convert call argument" 오류로 죽었습니다. 재현 조건은 모릅니다.
+
+### 12.5 다시 돌리기
+
+```
+# relay: 이 브랜치로 빌드, 설정에 "sensor_mount_variant": "lidar20"; Lua 앱 설치(scripts/install_ac_app.py)
+# 런처: 콘 입력 "LiDAR L20", 종목 Acceleration 또는 Skidpad, 실차 스택
+# relay 로그의 depth <cam>: ... 줄: 다음 렌더를 읽은 비율과 버린 반복·찢어진 읽기
+pixi run python apps/laplab/lidar_shadow.py live --sources deskew=/ac/perception/cones,virtual=/ac/sensing/cones --out <rows.jsonl>
 ```
