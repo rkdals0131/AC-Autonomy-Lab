@@ -285,6 +285,11 @@ class DriveViz:
         m.status = int(st) if math.isfinite(st) else -1
         m.qp_iter = int(qi) if math.isfinite(qi) else 0
         m.fallback = bool(log.get(pre + "fallback", 0))
+        m.slack_at = str(log.get(pre + "slack_at", ""))
+        fu = log.get(pre + "funnel")             # mpc_recover: [ellipse, alpha_f deg, alpha_r deg] beyond the limits
+        m.funnel_open = isinstance(fu, (list, tuple)) and len(fu) == 3
+        m.funnel_ell, m.funnel_alpha_f_deg, m.funnel_alpha_r_deg = (_f(v) for v in fu) if m.funnel_open else (NAN,) * 3
+        m.funnel_onset = bool(log.get(pre + "funnel_onset", 0))
         m.tc_cut = g("tc")
         m.shadow_ms = _f(log.get("shadow_ms", NAN))
         m.est_vx, m.est_vy, m.est_yaw_rate = (_f(log.get(k, NAN)) for k in ("est_vx", "est_vy", "est_yaw_rate"))

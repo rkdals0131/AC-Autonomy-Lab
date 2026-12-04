@@ -23,7 +23,7 @@ AC 설치 폴더는 Steam 라이브러리에서 자동으로 찾고, 못 찾으�
    - 인게임 CSP Lua 브리지(`apps/lua/ac_autonomy_bridge`)는 `LAZY = NONE`으로 설정되어 주행 시작과 동시에 자동 실행됩니다. (앱 바의 **AC Autonomy Lab** 창으로 상태 확인 및 F5 궤도 카메라에서 3D 센서 배치 확인 가능)
 2. 런처를 띄웁니다: `pixi run launcher`(또는 [apps/launch.cmd](apps/launch.cmd)). 아래 [런처](#런처) 절을 보세요.
    - relay가 꺼져 있으면 런처 위쪽 상태 줄의 **Relay → 시작**으로 띄울 수 있습니다. 게임 없이 스택만 시험하려면 `pixi run realcar --mock FSK-2026-Skidpad ...`(docs/16 §2)을 씁니다.
-3. Foxglove: 상태 줄의 **Foxglove → 시작**, **Foxglove에서 열기**(`ws://127.0.0.1:8765`). 레이아웃은 [bridge/config/foxglove-fsk-dashboard.json](bridge/config/foxglove-fsk-dashboard.json)을 Import합니다.
+3. Foxglove: 상태 줄의 **Foxglove → 시작**, **Foxglove에서 열기**(`ws://127.0.0.1:8765`). 레이아웃은 [bridge/config/foxglove-fsk-dashboard.json](bridge/config/foxglove-fsk-dashboard.json)을 Import합니다. 탭(Overview·Controller·Estimation·LiDAR·Vehicle)과 토픽은 [docs/20](docs/20_foxglove_dashboard.md)에 있습니다.
 
 ## 런처
 
@@ -70,6 +70,7 @@ AC 설치 폴더는 Steam 라이브러리에서 자동으로 찾고, 못 찾으�
 | [docs/07_state_estimation.md](docs/07_state_estimation.md) | 상태 추정과 지연 보상: 예측 모델, 예측 오차, 추정기 유무 벤치마크, 노이즈 강건 튜닝 |
 | [docs/05_vehicles_and_tracks.md](docs/05_vehicles_and_tracks.md) | 설치된 FSK 차량 10종 제원 및 트랙 요약 |
 | [docs/06_vehicle_plant_parameters.md](docs/06_vehicle_plant_parameters.md) | MPC·제어용 차량 플랜트 파라미터 상세(질량·관성모멘트·조향·기어비·타이어·브레이크·공력) |
+| [docs/20_foxglove_dashboard.md](docs/20_foxglove_dashboard.md) | Foxglove 대시보드: 여는 법, 탭, 제어기 내부 상태(`DriveDebug`)·MPC 계획·참조 경로·콘 지도 토픽, 드라이브 루프 비용 |
 | [research/README.md](research/README.md) | 플랜트 파라미터 추출 도구([extract_plant_params.py](research/extract_plant_params.py)), 전체 플랜트 JSON([plant_summary.json](research/vehicles/plant_summary.json)), 데이터 정책 |
 | [SOURCES.md](SOURCES.md) | 게임·CSP·차량 모드·트랙 데이터의 출처와 라이선스, 저장소에 넣지 않는 것 |
 

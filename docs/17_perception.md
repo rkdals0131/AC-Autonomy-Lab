@@ -604,7 +604,7 @@ shadow 결과는 virtual과 비교해 재현율이 높고(0.67 대 0.52), FP가 
 | LiDAR | 3D raw(`/ac/lidar/L20/points`, `time`으로 색칠, GT 콘 마커), 3D deskewed(`/ac/lidar/L20/deskewed`, 높이로 색칠, `/ac/viz/lidar/clusters`, `/ac/viz/lidar/gt_cones`), 아래에 `/ac/viz/lidar/deskew_stats`와 `/ac/perception/stats` 원문 |
 | Vehicle | 속도·요레이트 그래프(GT, 추정, 자이로) |
 
-제어·판단 탭은 같은 `Tab!dashboard`의 `tabs`에 붙이면 됩니다.
+제어·판단 탭(Overview·Controller·Estimation)은 같은 `Tab!dashboard`에 붙었습니다. 탭 전체와 새 토픽은 docs/20에 있고, LiDAR 탭은 "Perception (LiDAR)"라는 이름으로 그대로 있습니다.
 
 여는 법:
 1. 런처(`pixi run launcher`) 상태 줄의 Foxglove **시작**으로 `foxglove_bridge`를 띄웁니다(이미 돌고 있으면 상태만 보임). 주소는 `ws://127.0.0.1:8765`이고, 설정은 `bridge/config/foxglove.yaml`입니다. **Foxglove에서 열기**가 그 주소로 Foxglove를 엽니다.

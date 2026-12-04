@@ -197,6 +197,9 @@ class DriveVizOnTheMock(unittest.TestCase):
                 want = np.where(np.isnan(want), -1 if f == "status" else 0, want)
             np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-12, equal_nan=True, err_msg=f)
         np.testing.assert_allclose([m.fallback for m in dbg], np.nan_to_num(z["log__fallback"][rows]) > 0, err_msg="fb")
+        onset = z.get("log__funnel_onset", np.full(len(t_log), math.nan))[rows]
+        np.testing.assert_array_equal([m.funnel_onset for m in dbg], np.nan_to_num(onset) > 0)
+        self.assertTrue(all(m.funnel_open == np.isfinite(m.funnel_ell) for m in dbg))
         cmd = np.array([(m.steer, m.throttle, m.brake) for m in dbg], np.float32)
         np.testing.assert_allclose(cmd, z["cmd"][rows], atol=1e-6)
         self.assertTrue(all(m.source == "primary" and m.driver == "MpcDriver" for m in dbg))

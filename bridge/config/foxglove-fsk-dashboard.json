@@ -167,9 +167,14 @@
             "second": {
               "first": {
                 "first": "Plot!ct_tc",
-                "second": "Plot!ct_alpha",
+                "second": {
+                  "first": "Plot!ct_alpha",
+                  "second": "Plot!ct_funnel",
+                  "direction": "row",
+                  "splitPercentage": 50
+                },
                 "direction": "row",
-                "splitPercentage": 50
+                "splitPercentage": 34
               },
               "second": {
                 "first": "StateTransitions!ct_mode",
@@ -635,6 +640,16 @@
           "value": "/ac/viz/drive/debug.why",
           "timestampMethod": "receiveTime",
           "label": "fallback why"
+        },
+        {
+          "value": "/ac/viz/drive/debug.slack_at",
+          "timestampMethod": "receiveTime",
+          "label": "largest slack at"
+        },
+        {
+          "value": "/ac/viz/drive/debug.funnel_open",
+          "timestampMethod": "receiveTime",
+          "label": "recovery funnel"
         }
       ],
       "isSynced": true,
@@ -767,6 +782,37 @@
           "enabled": true,
           "timestampMethod": "receiveTime",
           "label": "yaw (deg)"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!ct_funnel": {
+      "title": "Recovery funnel: excess over the limits",
+      "paths": [
+        {
+          "value": "/ac/viz/drive/debug.funnel_alpha_f_deg",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "front slip angle (deg)"
+        },
+        {
+          "value": "/ac/viz/drive/debug.funnel_alpha_r_deg",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "rear slip angle (deg)"
+        },
+        {
+          "value": "/ac/viz/drive/debug.funnel_ell",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "friction ellipse"
         }
       ],
       "showXAxisLabels": true,

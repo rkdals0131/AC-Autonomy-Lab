@@ -34,7 +34,15 @@ float64 wall_ms              # the controller's whole act() (estimator + MPC + f
 int32 status                 # acados status (0 ok, 2 max iterations; -4 hung: the solve deadline was missed)
 int32 qp_iter
 bool fallback                # the MPC's command was not used this frame
+string slack_at              # where the largest slack sits: constraint@node, e.g. slip_r@3 ("" none)
 float64 shadow_ms            # the shadow drivers of this frame (they run after the command is out), ms
+
+# recovery funnel (mpc_recover, docs/10 section 15): the measured excess over the limits in a slide (NaN: no slide)
+bool funnel_open             # the funnel shaped this frame's limits
+bool funnel_onset            # the slide began this frame
+float64 funnel_ell           # friction-ellipse excess (lambda^2 units)
+float64 funnel_alpha_f_deg   # front slip angle beyond its planning limit (deg)
+float64 funnel_alpha_r_deg   # rear slip angle beyond its planning limit (deg)
 
 # traction control
 float64 tc_slip              # largest wheel slip ratio the traction control saw
