@@ -9,7 +9,7 @@ itself must hold the game lock and what it tells the judge (/ac/event/select).
   measure only    nothing: the judge is armed for a person driving; the launcher holds the game lock
 Position source: GT (/ac/ground_truth/ego/odom) or an estimate (localization.py node, package cones / gnss ->
 /ac/estimation/odom). Cone input: the relay's virtual detector (/ac/sensing/cones) or the L20 rotating LiDAR
-(lidar_deskew.py + perception_node.py -> /ac/perception/lidar_cones, docs/17 section 11.7), only when the relay
+(lidar_deskew.py + perception_node.py -> /ac/perception/cones), for Skidpad and Acceleration, only when the relay
 runs the lidar20 sensor variant.
 
 Processes (ManagedProc): each in its own hidden console (Ctrl+C reaches it alone), logged to a file, in a
@@ -43,7 +43,7 @@ for _p in (LAPLAB, SUPERVISOR):
 GT_ODOM = "/ac/ground_truth/ego/odom"
 EST_ODOM = "/ac/estimation/odom"
 VIRTUAL_CONES = "/ac/sensing/cones"
-LIDAR_CONES = "/ac/perception/lidar_cones"
+LIDAR_CONES = "/ac/perception/cones"
 COURSE_TOPIC = "/ac/perception/course"
 FOXGLOVE_PORT = 8765
 FOXGLOVE_URL = f"ws://127.0.0.1:{FOXGLOVE_PORT}"

@@ -526,9 +526,9 @@ class RosCourseClient(CourseClient):
             self.sub = node.create_subscription(String, course_topic, lambda m: self.on_payload(json.loads(m.data)),
                                                 latched)
 
-    def send(self, cmd: dict, match_s: float = 3.0) -> None:
-        # the command topic is volatile: a reset sent before the course node's subscription has matched this new
-        # publisher is lost (seen on the DynEnv platform: the look then times out). Wait for the match first.
+    def send(self, cmd: dict, match_s: float = 30.0) -> None:
+        # EXT(FastDDS): a volatile topic drops a sample published before the reader has matched. The course node
+        # starts beside the driver at below-normal priority and can take ~20 s to subscribe under sensor load.
         end = time.monotonic() + match_s
         while self.pub.get_subscription_count() == 0 and time.monotonic() < end:
             time.sleep(0.02)
