@@ -34,6 +34,7 @@ TOP_LEVEL = [
     ("AcControlShm", r"M\.CONTROL_LAYOUT\s*=\s*\[\[(.*?)\]\]"),
     ("AcOverlayShm", r"M\.OVERLAY_LAYOUT\s*=\s*\[\[(.*?)\]\]"),
     ("AcSimCmdShm", r"M\.SIMCMD_LAYOUT\s*=\s*\[\[(.*?)\]\]"),
+    ("AcSimCmdExtShm", r"M\.SIMCMD_EXT_LAYOUT\s*=\s*\[\[(.*?)\]\]"),
 ]
 
 # C++ constexpr name -> Lua M.<name>
@@ -55,6 +56,11 @@ CONST_PAIRS = {
     "kAxisGear": "AXIS_GEAR",
     "kCmdFlagStampProducerClock": "CMD_FLAG_STAMP_PRODUCER_CLOCK",
     "kSimReqFlagStampProducerClock": "SIMREQ_FLAG_STAMP_PRODUCER_CLOCK",
+    "kSimReqFlagExtension": "SIMREQ_FLAG_EXTENSION",
+    "kSimApiRequestExtension": "SIMAPI_REQUEST_EXTENSION",
+    "kMagicSimCmdExt": "MAGIC_SIMCMD_EXT",
+    "kSimCmdExtAbiVersion": "SIMCMD_EXT_ABI_VERSION",
+    "kSimExtFlagVelocity": "SIMEXT_FLAG_VELOCITY",
     "kMagicSimCmdRequest": "MAGIC_SIMCMD_REQUEST",
     "kMagicSimCmdAck": "MAGIC_SIMCMD_ACK",
     "kSimCmdAbiVersion": "SIMCMD_ABI_VERSION",
@@ -88,6 +94,7 @@ ENUM_PAIRS = {
     ("SimCommand", "ResetToTrack"): "SIMCMD_RESET_TO_TRACK",
     ("SimCommand", "RestartSession"): "SIMCMD_RESTART_SESSION",
     ("SimCommand", "TeleportToPits"): "SIMCMD_TELEPORT_TO_PITS",
+    ("SimCommand", "SetVelocity"): "SIMCMD_SET_VELOCITY",
     ("SimCommandResult", "Pending"): "SIMRES_PENDING",
     ("SimCommandResult", "Ok"): "SIMRES_OK",
     ("SimCommandResult", "NotAvailable"): "SIMRES_NOT_AVAILABLE",
@@ -101,6 +108,7 @@ SHM_NAME_PAIRS = {
     "kShmNameControl": "SHM_CONTROL_NAME",
     "kShmNameOverlay": "SHM_OVERLAY_NAME",
     "kShmNameSimCmd": "SHM_SIMCMD_NAME",
+    "kShmNameSimCmdExt": "SHM_SIMCMD_EXT_NAME",
 }
 
 CTYPE_MAP = {
@@ -222,6 +230,8 @@ class TestIpcLuaParity(unittest.TestCase):
         # The sim-command sections must keep each seqlock word 8-byte aligned.
         for field in ("req_seq_begin", "req_seq_end", "ack_seq_begin", "ack_seq_end"):
             self.assertEqual(getattr(structs["AcSimCmdShm"], field).offset % 8, 0, field)
+        for field in ("seq_begin", "seq_end"):
+            self.assertEqual(getattr(structs["AcSimCmdExtShm"], field).offset % 8, 0, field)
 
     def test_constants_and_enums_match(self) -> None:
         cpp_c = cpp_constants(self.cpp)

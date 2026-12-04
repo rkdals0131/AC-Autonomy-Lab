@@ -267,10 +267,11 @@ constexpr const wchar_t* kShmNameSimCmd = L"Local\\AC_Autonomy_SimCmd";
 
 enum class SimCommand : uint32_t {
     None = 0,            // request slot consumed / nothing to do
-    Teleport = 1,        // physics.setCarPosition + setCarVelocity(0) + resetCarState, verified
+    Teleport = 1,        // physics.setCarPosition + resetCarState + setCarVelocity (0, or the extension's), verified
     ResetToTrack = 2,    // ac.resetCar()
     RestartSession = 3,  // ac.tryToRestartSession()
     TeleportToPits = 4,  // ac.tryToTeleportToPits()
+    SetVelocity = 5,     // physics.setCarVelocity(extension velocity) where the car is; the drive override stays
 };
 
 enum class SimCommandResult : uint32_t {
@@ -285,6 +286,8 @@ enum class SimCommandResult : uint32_t {
 // Capability / API bitmask (capability_mask = function exists; api_used_mask = function was called)
 // AcSimCmdShm.req_flags: sent_qpc_ns is in the producer's clock (see kCmdFlagStampProducerClock).
 constexpr uint32_t kSimReqFlagStampProducerClock = 1u << 0;
+// AcSimCmdShm.req_flags: this request has an AcSimCmdExtShm block (same command_id) in Local\AC_Autonomy_SimCmdExt.
+constexpr uint32_t kSimReqFlagExtension = 1u << 1;
 
 constexpr uint32_t kSimApiSetCarPosition = 1u << 0;
 constexpr uint32_t kSimApiSetCarVelocity = 1u << 1;
@@ -297,6 +300,9 @@ constexpr uint32_t kSimApiPhysicsAllowed = 1u << 7;
 constexpr uint32_t kSimApiOnCarJumped = 1u << 8;
 constexpr uint32_t kSimApiOnSessionStart = 1u << 9;
 constexpr uint32_t kSimApiRestartAssettoCorsa = 1u << 10;
+// Not a CSP function: the app reads the request extension (initial velocity, SET_VELOCITY). An app without this
+// bit predates it and would ignore the velocity, so the host refuses velocity requests then.
+constexpr uint32_t kSimApiRequestExtension = 1u << 11;
 
 struct AcSimCmdShm {
     // Host -> Lua request section (seqlock, host-written)
@@ -348,5 +354,37 @@ static_assert(offsetof(AcSimCmdShm, final_pos_ac) == 192, "AcSimCmdShm.final_pos
 static_assert(offsetof(AcSimCmdShm, message) == 232, "AcSimCmdShm.message offset mismatch");
 static_assert(offsetof(AcSimCmdShm, ack_seq_end) == 328, "AcSimCmdShm.ack_seq_end offset mismatch");
 static_assert(sizeof(AcSimCmdShm) == 336, "AcSimCmdShm total size mismatch");
+
+// ---------------------------------------------------------------------------------------------
+// Sim-command request extension: Local\AC_Autonomy_SimCmdExt (own magic/ABI). Request fields that do not fit
+// into AcSimCmdShm without moving its ack section, so a relay and an app of different versions keep working
+// (the old ones never open this mapping). The host writes it BEFORE the request it belongs to (same command_id)
+// and sets kSimReqFlagExtension in that request; the app reads it only then and requires the same command_id.
+// One seqlock, host-written, Lua-read.
+// ---------------------------------------------------------------------------------------------
+
+constexpr uint32_t kMagicSimCmdExt = 0x41435358u;  // 'ACSX'
+constexpr uint32_t kSimCmdExtAbiVersion = 1u;
+constexpr const wchar_t* kShmNameSimCmdExt = L"Local\\AC_Autonomy_SimCmdExt";
+
+// AcSimCmdExtShm.ext_flags
+constexpr uint32_t kSimExtFlagVelocity = 1u << 0;  // velocity_base is set
+
+struct AcSimCmdExtShm {
+    uint64_t seq_begin;
+    uint32_t magic;
+    uint32_t abi_version;
+    uint64_t command_id;          // the AcSimCmdShm request this belongs to
+    uint32_t ext_flags;           // kSimExtFlag* bits
+    uint32_t ext_reserved;
+    double velocity_base[3];      // car-body velocity in the car's base_link axes (FLU, m/s; the frame of
+                                  // VehicleState.velocity_base_mps): TELEPORT at the target heading after the
+                                  // reset, SET_VELOCITY at the car's heading when executed; [2] unused (0)
+    uint64_t seq_end;
+};
+static_assert(offsetof(AcSimCmdExtShm, command_id) == 16, "AcSimCmdExtShm.command_id offset mismatch");
+static_assert(offsetof(AcSimCmdExtShm, velocity_base) == 32, "AcSimCmdExtShm.velocity_base offset mismatch");
+static_assert(offsetof(AcSimCmdExtShm, seq_end) == 56, "AcSimCmdExtShm.seq_end offset mismatch");
+static_assert(sizeof(AcSimCmdExtShm) == 64, "AcSimCmdExtShm total size mismatch");
 
 }  // namespace ac_ipc

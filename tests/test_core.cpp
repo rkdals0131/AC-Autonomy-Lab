@@ -4,6 +4,8 @@
 #include "path_follower.hpp"
 #include "producer_clock.hpp"
 #include "sensor_synthesizer.hpp"
+#include "sim_cmd_shm.hpp"
+#include "sim_command_util.hpp"
 #include "track_loader.hpp"
 
 #include <algorithm>
@@ -504,6 +506,54 @@ void test_producer_clock_and_stamp_age() {
 }
 
 
+// The sim command's velocity (Local\AC_Autonomy_SimCmdExt) as host and producer exchange it: a request flagged
+// with the extension carries the body velocity of exactly its command id; a request without the flag (an old relay,
+// or a teleport without vx / vy) is a standing one even while the block of an earlier command is still in the
+// mapping; and the extension never moves the main request / ack layout an older app or relay reads.
+void test_sim_command_velocity_extension() {
+    ac_ipc::AcSimCmdShm shm{};
+    ac_ipc::AcSimCmdExtShm ext_shm{};
+    uint64_t req_seq = 0, ext_seq = 0;
+
+    // TELEPORT with vx, vy: extension first, then the flagged request.
+    ac_ipc::AcSimCmdExtShm ext{};
+    ext.command_id = 7;
+    ext.ext_flags = ac_ipc::kSimExtFlagVelocity;
+    ext.velocity_base[0] = 7.88;
+    ext.velocity_base[1] = 1.39;
+    ac_win::write_simcmd_ext(&ext_shm, ext, ext_seq);
+    ac_ipc::AcSimCmdShm req{};
+    req.command_id = 7;
+    req.command = static_cast<uint32_t>(ac_ipc::SimCommand::Teleport);
+    req.req_flags = ac_ipc::kSimReqFlagStampProducerClock | ac_ipc::kSimReqFlagExtension;
+    ac_win::write_simcmd_request(&shm, req, req_seq);
+
+    ac_ipc::AcSimCmdShm got{};
+    CHECK(ac_win::read_simcmd_request(&shm, got));
+    CHECK(got.command_id == 7 && (got.req_flags & ac_ipc::kSimReqFlagExtension) != 0);
+    ac_ipc::AcSimCmdExtShm gext{};
+    CHECK(ac_win::read_simcmd_ext(&ext_shm, got.command_id, gext));
+    CHECK((gext.ext_flags & ac_ipc::kSimExtFlagVelocity) != 0);
+    CHECK_NEAR(gext.velocity_base[0], 7.88, 1e-12);
+    CHECK_NEAR(gext.velocity_base[1], 1.39, 1e-12);
+
+    // The next teleport without a velocity: no flag, and the old block (id 7) is not taken for id 8.
+    req.command_id = 8;
+    req.req_flags = ac_ipc::kSimReqFlagStampProducerClock;
+    ac_win::write_simcmd_request(&shm, req, req_seq);
+    CHECK(ac_win::read_simcmd_request(&shm, got));
+    CHECK(got.command_id == 8 && (got.req_flags & ac_ipc::kSimReqFlagExtension) == 0);
+    CHECK(!ac_win::read_simcmd_ext(&ext_shm, 8, gext));
+    // A torn extension write (odd sequence) is never read.
+    ext_shm.seq_begin += 1;
+    CHECK(!ac_win::read_simcmd_ext(&ext_shm, 7, gext));
+
+    // The main mapping is unchanged by the extension (old apps / relays keep reading it).
+    CHECK(sizeof(ac_ipc::AcSimCmdShm) == 336 && ac_ipc::kSimCmdAbiVersion == 1u);
+    CHECK(std::string(ac_core::sim_command_name(static_cast<uint32_t>(ac_ipc::SimCommand::SetVelocity))) ==
+          "SET_VELOCITY");
+}
+
 // The 20 Hz rotating LiDAR (RotatingLidar, the preset's lidar20 rig): a car at 20 m/s turning at 1.2 rad/s inside
 // a walled box, its two co-located depth cameras rendered every game frame (60 Hz with jitter and one dropped
 // frame). Every emitted point, moved into the world with the sensor's TRUE pose at its column time, must lie on a
@@ -630,6 +680,7 @@ int main() {
     test_rotating_lidar_sweep();
     test_path_follower_closed_loop_skidpad();
     test_producer_clock_and_stamp_age();
+    test_sim_command_velocity_extension();
     if (g_failures == 0) {
         std::cout << "[PASS] All portable C++ core tests passed.\n";
         return 0;

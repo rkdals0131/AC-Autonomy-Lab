@@ -14,7 +14,12 @@
 --   physics.resetCarState(carIndex, fuelMult?), physics.allowed() -> boolean,
 --   ac.resetCar(), ac.isCarResetAllowed() -> boolean, ac.tryToRestartSession() -> boolean,
 --   ac.tryToTeleportToPits() -> boolean, ac.onCarJumped(carIndex, cb), ac.onSessionStart(cb),
---   ac.restartAssettoCorsa(raceIni) (probed only, never called).
+--   ac.restartAssettoCorsa(raceIni) (probed only, never called),
+--   physics.setWheelAngularVelocity(carIndex, wheels, angularVelocity).
+-- Velocity (request extension, Local\AC_Autonomy_SimCmdExt, read only for a request flagged with it): the car-body
+-- velocity in the car's base_link axes. TELEPORT gives it after the reset at the target heading (and spins the
+-- wheels up to roll with it); SET_VELOCITY sets it once where the car is and keeps the drive override armed (a
+-- velocity kick while driving). CSP has no car angular-velocity setter, so the yaw rate is never set.
 
 local ffi = require('ffi')
 local bit = require('bit')
@@ -26,11 +31,12 @@ local STALE_REQUEST_MS = 2000
 local MIN_VERIFY_MS = 200
 local MAX_VERIFY_MS = 30000
 local VERIFY_STABLE_FRAMES = 3
-local ZERO_VELOCITY_FRAMES = 3
+local HOLD_VELOCITY_FRAMES = 3
 local JUMP_MOVE_THRESHOLD_M = 0.5
 local PROBE_PERIOD_S = 1.0
 
 local mm = nil
+local mmExt = nil
 local ctx = nil
 local ackSeq = 0
 local dirty = true
@@ -112,6 +118,7 @@ local function probe()
   if hasFn(A, 'tryToTeleportToPits') then mask = bit.bor(mask, ipc.SIMAPI_TRY_TO_TELEPORT_TO_PITS) end
   if hasFn(A, 'restartAssettoCorsa') then mask = bit.bor(mask, ipc.SIMAPI_RESTART_ASSETTO_CORSA) end
   if jumpHookOk then mask = bit.bor(mask, ipc.SIMAPI_ON_CAR_JUMPED) end
+  if mmExt then mask = bit.bor(mask, ipc.SIMAPI_REQUEST_EXTENSION) end
   if sessionHookOk then mask = bit.bor(mask, ipc.SIMAPI_ON_SESSION_START) end
 
   local pa = -1
@@ -196,10 +203,61 @@ local function readRequest()
   local s2 = tonumber(mm.req_seq_end)
   local s3 = tonumber(mm.req_seq_begin)
   if s1 ~= s2 or s1 ~= s3 then return nil end
+  r.hasExt = bit.band(r.reqFlags, ipc.SIMREQ_FLAG_EXTENSION) ~= 0
   if r.posTol <= 0 then r.posTol = 1.0 end
   if r.yawTolDeg <= 0 then r.yawTolDeg = 10.0 end
   r.verifyMs = math.min(math.max(r.verifyMs, MIN_VERIFY_MS), MAX_VERIFY_MS)
   return r
+end
+
+-- The extension block of request id (written by the host before the request): {vx, vy} or nil, message.
+local function readExtension(id)
+  if not mmExt then return nil, 'request extension mapping unavailable' end
+  for _ = 1, 4 do
+    local s1 = tonumber(mmExt.seq_begin)
+    AC.memoryBarrier()
+    if s1 ~= 0 and (s1 % 2) == 0 then
+      local magic, abi = mmExt.magic, mmExt.abi_version
+      local cid = tonumber(mmExt.command_id) or 0
+      local flags = tonumber(mmExt.ext_flags) or 0
+      local vx, vy = tonumber(mmExt.velocity_base[0]) or 0, tonumber(mmExt.velocity_base[1]) or 0
+      AC.memoryBarrier()
+      if s1 == tonumber(mmExt.seq_end) and s1 == tonumber(mmExt.seq_begin) then
+        if magic ~= ipc.MAGIC_SIMCMD_EXT or abi ~= ipc.SIMCMD_EXT_ABI_VERSION then return nil, 'bad extension block' end
+        if cid ~= id then return nil, 'extension block is for another command' end
+        if bit.band(flags, ipc.SIMEXT_FLAG_VELOCITY) == 0 then return nil, 'extension without velocity' end
+        if vx ~= vx or vy ~= vy or math.abs(vx) > 100 or math.abs(vy) > 100 then return nil, 'bad extension velocity' end
+        return { vx = vx, vy = vy }, nil
+      end
+    end
+  end
+  return nil, 'extension block not readable'
+end
+
+-- AC-world velocity of base_link-frame (vx forward, vy left) at the horizontal heading `fwd` (AC world:
+-- X=East, Y=Up, Z=South; left of (fx, 0, fz) is (fz, 0, -fx)), plus a vertical component vUp.
+local function worldVelocity(fwd, vx, vy, vUp)
+  local f = VEC3(fwd.x, 0, fwd.z)
+  if f:length() < 1e-6 then return nil end
+  f:normalize()
+  return VEC3(f.x * vx + f.z * vy, vUp or 0, f.z * vx - f.x * vy)
+end
+
+-- Horizontal error between the car's velocity and v (m/s).
+local function velocityError(v)
+  local cv = ctx.car.velocity
+  local dx, dz = cv.x - v.x, cv.z - v.z
+  return math.sqrt(dx * dx + dz * dz)
+end
+
+-- The car's velocity in its own base_link axes (forward, left), for the result message.
+local function velocityBase()
+  local car = ctx.car
+  local f = VEC3(car.look.x, 0, car.look.z)
+  if f:length() < 1e-6 then return 0, 0 end
+  f:normalize()
+  local v = car.velocity
+  return v.x * f.x + v.z * f.z, v.x * f.z - v.z * f.x
 end
 
 local function finish(req, result, api, message, frames, elapsedMs, posErr, yawErr)
@@ -220,7 +278,21 @@ local function finish(req, result, api, message, frames, elapsedMs, posErr, yawE
     req.id, req.command, result, last.api, last.message))
 end
 
--- TELEPORT: setCarPosition, then setCarVelocity(0) and resetCarState; verified by position/heading.
+-- Spin all wheels up to roll at forward speed vx (after a reset they stand still: a car given a velocity would
+-- start on locked wheels).
+local function rollWheels(vx)
+  local P = libPhysics()
+  local car = ctx.car
+  if not hasFn(P, 'setWheelAngularVelocity') or not car.wheels then return false end
+  local w = car.wheels
+  local r = 0.25 * (w[0].tyreRadius + w[1].tyreRadius + w[2].tyreRadius + w[3].tyreRadius)
+  if not (r > 0.05) then return false end
+  local okW = pcall(P.setWheelAngularVelocity, 0, (AC.Wheel and AC.Wheel.All) or 60, vx / r)
+  return okW
+end
+
+-- TELEPORT: setCarPosition, then setCarVelocity (0, or the extension's at the target heading) and
+-- resetCarState; verified by position/heading (a moving car against the target advanced by its velocity).
 local function startTeleport(req)
   local P = libPhysics()
   if not hasFn(P, 'setCarPosition') then
@@ -231,6 +303,13 @@ local function startTeleport(req)
     return finish(req, ipc.SIMRES_REJECTED, 0, 'zero target direction')
   end
   dir:normalize()
+  local vel = VEC3(0, 0, 0)
+  if req.vel then
+    if not hasFn(P, 'setCarVelocity') then
+      return finish(req, ipc.SIMRES_NOT_AVAILABLE, 0, 'physics.setCarVelocity missing (velocity teleport)')
+    end
+    vel = worldVelocity(dir, req.vel.vx, req.vel.vy, 0)
+  end
 
   local api = ipc.SIMAPI_SET_CAR_POSITION
   -- Verified in-game (CSP 0.2.11): the car ends up facing opposite to the `dir` given to
@@ -247,6 +326,7 @@ local function startTeleport(req)
   else
     notes = notes .. 'setCarVelocity missing; '
   end
+  -- The velocity goes in after the reset (below and on the next frames), so the reset cannot clear it.
   if hasFn(P, 'resetCarState') then
     api = bit.bor(api, ipc.SIMAPI_RESET_CAR_STATE)
     local okR, errR
@@ -259,9 +339,34 @@ local function startTeleport(req)
   else
     notes = notes .. 'resetCarState missing; '
   end
+  local moving = req.vel ~= nil and (req.vel.vx ~= 0 or req.vel.vy ~= 0)
+  if moving then
+    local okV, errV = pcall(P.setCarVelocity, 0, vel)
+    if not okV then return finish(req, ipc.SIMRES_ERROR, api, 'setCarVelocity: ' .. shortErr(errV)) end
+    if not rollWheels(req.vel.vx) then notes = notes .. 'wheels not spun up; ' end
+  end
   active = {
     req = req, kind = 'teleport', api = api, frames = 0, stable = 0, elapsedMs = 0.0,
-    wallStart = os.preciseClock(), dir = dir, notes = notes,
+    wallStart = os.preciseClock(), dir = dir, notes = notes, vel = vel, moving = moving,
+  }
+end
+
+-- SET_VELOCITY: setCarVelocity once where the car is, at its current heading (vertical velocity kept); the
+-- drive override stays armed. Verified on the next frame against the commanded world velocity.
+local function startSetVelocity(req)
+  local P = libPhysics()
+  if not hasFn(P, 'setCarVelocity') then
+    return finish(req, ipc.SIMRES_NOT_AVAILABLE, 0, 'physics.setCarVelocity missing')
+  end
+  local car = ctx.car
+  local vel = worldVelocity(car.look, req.vel.vx, req.vel.vy, car.velocity.y)
+  if not vel then return finish(req, ipc.SIMRES_REJECTED, 0, 'car heading undefined') end
+  local api = ipc.SIMAPI_SET_CAR_VELOCITY
+  local okV, errV = pcall(P.setCarVelocity, 0, vel)
+  if not okV then return finish(req, ipc.SIMRES_ERROR, api, 'setCarVelocity: ' .. shortErr(errV)) end
+  active = {
+    req = req, kind = 'velocity', api = api, frames = 0, stable = 0, elapsedMs = 0.0,
+    wallStart = os.preciseClock(), vel = vel,
   }
 end
 
@@ -316,8 +421,18 @@ local function startCommand(req)
   end
   if sim.isPaused then return finish(req, ipc.SIMRES_REJECTED, 0, 'game paused') end
   if sim.isReplayActive then return finish(req, ipc.SIMRES_REJECTED, 0, 'replay active') end
-  if req.command < ipc.SIMCMD_TELEPORT or req.command > ipc.SIMCMD_TELEPORT_TO_PITS then
+  if req.command < ipc.SIMCMD_TELEPORT or req.command > ipc.SIMCMD_SET_VELOCITY then
     return finish(req, ipc.SIMRES_REJECTED, 0, 'unknown command ' .. tostring(req.command))
+  end
+  if req.hasExt then
+    local v, why = readExtension(req.id)
+    if not v then return finish(req, ipc.SIMRES_REJECTED, 0, why) end
+    req.vel = v
+  end
+  if req.command == ipc.SIMCMD_SET_VELOCITY then
+    -- a kick while driving: no reset, the drive override is not touched
+    if not req.vel then return finish(req, ipc.SIMRES_REJECTED, 0, 'SET_VELOCITY without a velocity') end
+    return startSetVelocity(req)
   end
 
   -- Release the drive override for the duration of the reset; the main script latches the epoch
@@ -347,23 +462,48 @@ local function stepActive(dt)
   local wallMs = (os.preciseClock() - a.wallStart) * 1000.0
   local timedOut = a.elapsedMs >= req.verifyMs or wallMs >= req.verifyMs * 4 + 5000
 
+  if a.kind == 'velocity' then
+    local vErr = velocityError(a.vel)
+    local vb, vl = velocityBase()
+    local tol = math.max(0.5, 0.1 * math.sqrt(a.vel.x * a.vel.x + a.vel.z * a.vel.z))
+    if vErr <= tol then
+      return finish(req, ipc.SIMRES_OK, a.api, string.format('verified: v_base (%.2f, %.2f) err %.2f m/s', vb, vl,
+        vErr), a.frames, a.elapsedMs)
+    end
+    if timedOut or a.frames >= 10 then
+      return finish(req, ipc.SIMRES_NOT_VERIFIED, a.api, string.format('velocity not reached: v_base (%.2f, %.2f) err %.2f m/s',
+        vb, vl, vErr), a.frames, a.elapsedMs)
+    end
+    return
+  end
+
   if a.kind == 'teleport' then
     local P = libPhysics()
-    if a.frames <= ZERO_VELOCITY_FRAMES and hasFn(P, 'setCarVelocity') then
-      pcall(P.setCarVelocity, 0, VEC3(0, 0, 0))
+    if a.frames <= HOLD_VELOCITY_FRAMES and hasFn(P, 'setCarVelocity') then
+      pcall(P.setCarVelocity, 0, a.vel)
+      if a.moving then rollWheels(req.vel.vx) end
     end
+    -- a moving car: the target advanced by its velocity over the time since the teleport
+    local t = a.elapsedMs * 1e-3
     local pos = car.position
-    local dx = pos.x - req.pos.x
-    local dz = pos.z - req.pos.z
+    local dx = pos.x - (req.pos.x + a.vel.x * t)
+    local dz = pos.z - (req.pos.z + a.vel.z * t)
     local posErr = math.sqrt(dx * dx + dz * dz)
     local yawErr = math.abs(math.deg(wrapPi(headingOf(car.look) - headingOf(a.dir))))
-    if posErr <= req.posTol and yawErr <= req.yawTolDeg then
+    local vErr = a.moving and velocityError(a.vel) or 0
+    local vOk = not a.moving or vErr <= math.max(0.5, 0.1 * math.sqrt(a.vel.x * a.vel.x + a.vel.z * a.vel.z))
+    if posErr <= req.posTol and yawErr <= req.yawTolDeg and vOk then
       a.stable = a.stable + 1
     else
       a.stable = 0
     end
     if a.stable >= VERIFY_STABLE_FRAMES then
-      return finish(req, ipc.SIMRES_OK, a.api, a.notes .. 'verified', a.frames, a.elapsedMs, posErr, yawErr)
+      local what = 'verified'
+      if a.moving then
+        local vb, vl = velocityBase()
+        what = string.format('verified: v_base (%.2f, %.2f)', vb, vl)
+      end
+      return finish(req, ipc.SIMRES_OK, a.api, a.notes .. what, a.frames, a.elapsedMs, posErr, yawErr)
     end
     if timedOut then
       local msg = string.format('%starget not reached (%.2f m, %.1f deg)', a.notes, posErr, yawErr)
@@ -413,6 +553,15 @@ function M.init(context)
     return false
   end
   mm = res
+  -- The request extension (velocity): optional; without it velocity requests are refused by the host
+  -- (the capability bit stays clear) and plain requests work as before.
+  local okExt, resExt = pcall(AC.writeMemoryMappedFile, ipc.SHM_SIMCMD_EXT_NAME, ipc.SIMCMD_EXT_LAYOUT, true)
+  if okExt and resExt ~= nil then
+    mmExt = resExt
+  else
+    mmExt = nil
+    pcall(AC.warn, '[ac_autonomy_bridge] sim-command extension unavailable: ' .. shortErr(resExt))
+  end
 
   -- The mapping outlives script reloads (persist=true, and the relay keeps it open): continue the
   -- ack sequence and remember which request ids were already taken.
@@ -477,8 +626,9 @@ function M.update(dt)
   if dirty then writeAck() end
 end
 
+-- A command that keeps the car from being driven (teleport/reset/restart); SET_VELOCITY does not.
 function M.isBusy()
-  return active ~= nil
+  return active ~= nil and active.kind ~= 'velocity'
 end
 
 function M.available()
@@ -494,6 +644,7 @@ function M.describe()
   add(ipc.SIMAPI_RESET_CAR, 'resetCar')
   add(ipc.SIMAPI_TRY_TO_RESTART_SESSION, 'restart')
   add(ipc.SIMAPI_TRY_TO_TELEPORT_TO_PITS, 'pits')
+  add(ipc.SIMAPI_REQUEST_EXTENSION, 'velocity')
   local line1 = string.format('SimCmd: %s | physics.allowed=%d resetAllowed=%d',
     table.concat(names, ','), physicsAllowed, resetAllowed)
   local status = active and ('executing #' .. tostring(active.req.id)) or

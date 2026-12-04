@@ -100,4 +100,42 @@ inline bool read_simcmd_ack(const ac_ipc::AcSimCmdShm* shm, ac_ipc::AcSimCmdShm&
     return false;
 }
 
+// Host: publish the request extension (fills magic/abi). Written BEFORE the request it belongs to.
+inline void write_simcmd_ext(ac_ipc::AcSimCmdExtShm* shm, const ac_ipc::AcSimCmdExtShm& src, uint64_t& seq) {
+    if (!shm) return;
+    ac_ipc::AcSimCmdExtShm tmp = src;
+    tmp.magic = ac_ipc::kMagicSimCmdExt;
+    tmp.abi_version = ac_ipc::kSimCmdExtAbiVersion;
+    constexpr size_t b = offsetof(ac_ipc::AcSimCmdExtShm, seq_begin) + sizeof(uint64_t);
+    constexpr size_t e = offsetof(ac_ipc::AcSimCmdExtShm, seq_end);
+    seq += 1;
+    shm->seq_begin = seq;
+    std::atomic_thread_fence(std::memory_order_release);
+    std::memcpy(reinterpret_cast<uint8_t*>(shm) + b, reinterpret_cast<const uint8_t*>(&tmp) + b, e - b);
+    std::atomic_thread_fence(std::memory_order_release);
+    seq += 1;
+    shm->seq_end = seq;
+    std::atomic_thread_fence(std::memory_order_release);
+    shm->seq_begin = seq;
+}
+
+// Producer: the extension of request command_id, if a consistent block for exactly that id is there.
+inline bool read_simcmd_ext(const ac_ipc::AcSimCmdExtShm* shm, uint64_t command_id, ac_ipc::AcSimCmdExtShm& out) {
+    if (!shm) return false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const uint64_t s1 = shm->seq_begin;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u) != 0) continue;
+        std::memcpy(&out, shm, sizeof(out));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s2 = shm->seq_end;
+        const uint64_t s3 = shm->seq_begin;
+        if (s1 == s2 && s1 == s3) {
+            return out.magic == ac_ipc::kMagicSimCmdExt && out.abi_version == ac_ipc::kSimCmdExtAbiVersion &&
+                   out.command_id == command_id;
+        }
+    }
+    return false;
+}
+
 }  // namespace ac_win

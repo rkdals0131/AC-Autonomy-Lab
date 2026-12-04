@@ -93,6 +93,7 @@ M.SHM_STATE_NAME = 'AC_Autonomy_State'
 M.SHM_CONTROL_NAME = 'AC_Autonomy_Control'
 M.SHM_OVERLAY_NAME = 'AC_Autonomy_Overlay'
 M.SHM_SIMCMD_NAME = 'AC_Autonomy_SimCmd'
+M.SHM_SIMCMD_EXT_NAME = 'AC_Autonomy_SimCmdExt'
 
 -- Sim-command channel (Local\AC_Autonomy_SimCmd), own magic/ABI: see AcSimCmdShm in ac_ipc_layout.hpp
 M.MAGIC_SIMCMD_REQUEST = 0x41435351
@@ -105,6 +106,7 @@ M.SIMCMD_TELEPORT = 1
 M.SIMCMD_RESET_TO_TRACK = 2
 M.SIMCMD_RESTART_SESSION = 3
 M.SIMCMD_TELEPORT_TO_PITS = 4
+M.SIMCMD_SET_VELOCITY = 5
 
 M.SIMRES_PENDING = 0
 M.SIMRES_OK = 1
@@ -115,6 +117,8 @@ M.SIMRES_REJECTED = 5
 
 -- simcmd req_flags: sent_qpc_ns is in this app's own clock (nowQpcNs)
 M.SIMREQ_FLAG_STAMP_PRODUCER_CLOCK = 1
+-- simcmd req_flags: the request has an extension block (same command_id) in Local\AC_Autonomy_SimCmdExt
+M.SIMREQ_FLAG_EXTENSION = 2
 
 M.SIMAPI_SET_CAR_POSITION = 1
 M.SIMAPI_SET_CAR_VELOCITY = 2
@@ -127,6 +131,13 @@ M.SIMAPI_PHYSICS_ALLOWED = 128
 M.SIMAPI_ON_CAR_JUMPED = 256
 M.SIMAPI_ON_SESSION_START = 512
 M.SIMAPI_RESTART_ASSETTO_CORSA = 1024
+-- not a CSP function: this app reads the request extension (initial velocity, SET_VELOCITY)
+M.SIMAPI_REQUEST_EXTENSION = 2048
+
+-- Sim-command request extension (Local\AC_Autonomy_SimCmdExt): see AcSimCmdExtShm in ac_ipc_layout.hpp
+M.MAGIC_SIMCMD_EXT = 0x41435358
+M.SIMCMD_EXT_ABI_VERSION = 1
+M.SIMEXT_FLAG_VELOCITY = 1
 
 M.STATE_LAYOUT = [[
   uint64_t seq_begin;
@@ -270,6 +281,17 @@ M.SIMCMD_LAYOUT = [[
   uint32_t ack_reserved;
   char message[96];
   uint64_t ack_seq_end;
+]]
+
+M.SIMCMD_EXT_LAYOUT = [[
+  uint64_t seq_begin;
+  uint32_t magic;
+  uint32_t abi_version;
+  uint64_t command_id;
+  uint32_t ext_flags;
+  uint32_t ext_reserved;
+  double velocity_base[3];
+  uint64_t seq_end;
 ]]
 
 return M

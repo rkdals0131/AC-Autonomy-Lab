@@ -5,6 +5,8 @@
 // Timing tests: relay publish latency (state write -> subscriber receive) against mock_ac at 60 Hz, and
 // the producer-clock command stamp (a stale command left in the control mapping is rejected by a
 // restarted producer that has no QPC, like the in-game Lua app; fresh commands are accepted).
+// Sim-command velocity: TELEPORT with vx / vy gives the car that body velocity (none by default), SET_VELOCITY
+// kicks it while the drive stays armed, and an app that predates the request extension is never sent one.
 // Executables come from this build's install prefix (AC_INSTALL_LIB), so an alternate
 // --install-base never runs (or needs) the binaries of the main install.
 
@@ -21,8 +23,10 @@
 #include <ac_msgs/msg/cone_array.hpp>
 #include <ac_msgs/msg/drive_command.hpp>
 #include <ac_msgs/msg/drive_state.hpp>
+#include <ac_msgs/msg/sim_command_result.hpp>
 #include <ac_msgs/msg/vehicle_state.hpp>
 #include <ac_msgs/srv/drive_control.hpp>
+#include <ac_msgs/srv/sim_command.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
@@ -36,6 +40,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -545,6 +550,216 @@ TEST(AcRelayE2E, RigFollowsAutoMatchedPreset) {
         EXPECT_NEAR(nose_x, want_x, 1e-6);
         EXPECT_TRUE(lidar_tf);
         EXPECT_EQ(camera_stamp, "capture");
+    }
+    rclcpp::shutdown();
+}
+
+// The velocity of a sim command reaches the producer (mock_ac, which executes it like sim_commands.lua) through the
+// relay: TELEPORT with vx / vy -> the first frames after the result move with it (the mock's lateral part decays,
+// tau 0.3 s), a TELEPORT without them stands still (the default, as before), SET_VELOCITY while armed changes the
+// velocity without a SIM_COMMAND disarm, and with an app that predates the extension the relay refuses a velocity
+// (it would be ignored) but still teleports.
+TEST(AcRelayE2E, SimCommandVelocity) {
+    if (!have_skidpad()) GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed";
+    if (!have_relay_config()) GTEST_SKIP() << "bridge/config/bridge.local.json missing (pixi run configure)";
+    use_shm_namespace("e2e72vel");
+
+    RelayPair pair;
+    ASSERT_TRUE(pair.start_mock("--hz 60"));
+    ASSERT_TRUE(pair.start_relay());
+
+    int argc = 0;
+    rclcpp::init(argc, nullptr);
+    {
+        using SimCommand = ac_msgs::srv::SimCommand;
+        auto node = std::make_shared<rclcpp::Node>("e2e_simvel");
+        std::mutex mtx;
+        struct Vel {
+            double t, vx, vy;
+        };
+        std::vector<Vel> vels;
+        std::vector<ac_msgs::msg::DriveState> drive_states;
+        std::map<uint64_t, ac_msgs::msg::SimCommandResult> results;
+        nav_msgs::msg::Odometry last_odom{};
+        bool have_odom = false;
+        auto stamp = [](const builtin_interfaces::msg::Time& t) { return t.sec + t.nanosec * 1e-9; };
+        auto sub_vs = node->create_subscription<ac_msgs::msg::VehicleState>(
+            "/ac/vehicle/state", rclcpp::QoS(50).reliable(), [&](const ac_msgs::msg::VehicleState::SharedPtr m) {
+                std::lock_guard<std::mutex> lk(mtx);
+                vels.push_back({stamp(m->header.stamp), m->velocity_base_mps[0], m->velocity_base_mps[1]});
+            });
+        auto sub_ds = node->create_subscription<ac_msgs::msg::DriveState>(
+            "/ac/drive/state", rclcpp::QoS(50).reliable(), [&](const ac_msgs::msg::DriveState::SharedPtr m) {
+                std::lock_guard<std::mutex> lk(mtx);
+                drive_states.push_back(*m);
+            });
+        auto sub_res = node->create_subscription<ac_msgs::msg::SimCommandResult>(
+            "/ac/sim/command_result", rclcpp::QoS(20).reliable(),
+            [&](const ac_msgs::msg::SimCommandResult::SharedPtr m) {
+                std::lock_guard<std::mutex> lk(mtx);
+                results[m->command_id] = *m;
+            });
+        auto sub_odom = node->create_subscription<nav_msgs::msg::Odometry>(
+            "/ac/ground_truth/ego/odom", rclcpp::QoS(10).reliable(), [&](const nav_msgs::msg::Odometry::SharedPtr m) {
+                std::lock_guard<std::mutex> lk(mtx);
+                last_odom = *m;
+                have_odom = true;
+            });
+        auto cli = node->create_client<SimCommand>("/ac/sim/command");
+        auto cli_drive = node->create_client<ac_msgs::srv::DriveControl>("/ac/drive/control");
+        auto pub = node->create_publisher<ac_msgs::msg::DriveCommand>("/ac/drive/command", rclcpp::QoS(1).best_effort());
+        rclcpp::executors::SingleThreadedExecutor exec;
+        exec.add_node(node);
+        std::thread spin([&]() { exec.spin(); });
+        auto wait_for = [&](auto pred, std::chrono::milliseconds timeout) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (std::chrono::steady_clock::now() - t0 < timeout) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (pred()) return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return false;
+        };
+        ASSERT_TRUE(cli->wait_for_service(std::chrono::seconds(10)));
+        ASSERT_TRUE(wait_for([&]() { return have_odom; }, std::chrono::milliseconds(8000)));
+        double x0, y0;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            x0 = last_odom.pose.pose.position.x;
+            y0 = last_odom.pose.pose.position.y;
+        }
+
+        // Sends a command until the relay accepts it (the sim channel is "alive" once the producer's ack changed
+        // while the relay watched it); the result and the first velocity sample stamped at or after it.
+        struct Outcome {
+            ac_msgs::msg::SimCommandResult res;
+            Vel first;
+            std::string message;
+            bool accepted = false;
+        };
+        auto send = [&](uint8_t command, double vx, double vy, bool retry_until_alive = true) {
+            Outcome o;
+            const auto t0 = std::chrono::steady_clock::now();
+            while (true) {
+                auto req = std::make_shared<SimCommand::Request>();
+                req->command = command;
+                req->x = x0 + 5.0;
+                req->y = y0;
+                req->yaw = 0.0;
+                req->vx = vx;
+                req->vy = vy;
+                auto fut = cli->async_send_request(req);
+                if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) return o;
+                const auto r = fut.get();
+                o.message = r->message;
+                o.accepted = r->accepted;
+                if (r->accepted) {
+                    const uint64_t id = r->command_id;
+                    if (!wait_for([&]() { return results.count(id) > 0; }, std::chrono::milliseconds(8000))) return o;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        o.res = results[id];
+                    }
+                    const double t_res = stamp(o.res.header.stamp);
+                    wait_for([&]() { return !vels.empty() && vels.back().t >= t_res; }, std::chrono::milliseconds(3000));
+                    std::lock_guard<std::mutex> lk(mtx);
+                    for (const auto& v : vels) {
+                        if (v.t >= t_res) {
+                            o.first = v;
+                            break;
+                        }
+                    }
+                    return o;
+                }
+                if (!retry_until_alive || r->message.find("not detected") == std::string::npos ||
+                    std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) {
+                    return o;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        };
+
+        // 1) TELEPORT with a velocity rotated 10 deg from the heading: the car moves with it after the result.
+        const double v = 6.0, beta = 10.0 * ac_core::kDegToRad;
+        auto o = send(SimCommand::Request::TELEPORT, v * std::cos(beta), v * std::sin(beta));
+        ASSERT_TRUE(o.accepted) << o.message;
+        EXPECT_EQ(o.res.result_name, "OK") << o.res.message;
+        EXPECT_NEAR(o.first.vx, v * std::cos(beta), 0.4);                  // coasting a few frames
+        EXPECT_GT(o.first.vy, 0.6 * v * std::sin(beta));                    // the lateral part decays (tau 0.3 s)
+        EXPECT_LE(o.first.vy, v * std::sin(beta) + 1e-6);
+
+        // 2) The same TELEPORT without vx / vy: standing, as before.
+        o = send(SimCommand::Request::TELEPORT, 0.0, 0.0);
+        ASSERT_TRUE(o.accepted) << o.message;
+        EXPECT_EQ(o.res.result_name, "OK");
+        EXPECT_LT(std::hypot(o.first.vx, o.first.vy), 0.05);
+
+        // 3) SET_VELOCITY while armed: the velocity changes, the drive stays armed (no SIM_COMMAND disarm).
+        auto areq = std::make_shared<ac_msgs::srv::DriveControl::Request>();
+        areq->owner = "e2e_simvel";
+        areq->arm = true;
+        areq->axes = 0b111;
+        auto afut = cli_drive->async_send_request(areq);
+        ASSERT_EQ(afut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        const auto ares = afut.get();
+        ASSERT_TRUE(ares->accepted);
+        std::atomic<bool> sending{true};
+        std::thread sender([&]() {
+            uint64_t seq = 0;
+            while (sending) {
+                ac_msgs::msg::DriveCommand c{};
+                c.owner = "e2e_simvel";
+                c.epoch = ares->epoch;
+                c.sequence = ++seq;
+                c.sent_steady_ns = ac_win::now_qpc_ns();
+                c.throttle = 0.0f;
+                c.clutch = 1.0f;
+                c.requested_gear = -2;
+                pub->publish(c);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        ASSERT_TRUE(wait_for([&]() { return !drive_states.empty() && drive_states.back().armed; },
+                             std::chrono::milliseconds(5000)));
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            drive_states.clear();
+        }
+        o = send(SimCommand::Request::SET_VELOCITY, 5.0, 0.8);
+        ASSERT_TRUE(o.accepted) << o.message;
+        EXPECT_EQ(o.res.result_name, "OK") << o.res.message;
+        EXPECT_NEAR(o.first.vx, 5.0, 0.3);
+        EXPECT_GT(o.first.vy, 0.5);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            ASSERT_FALSE(drive_states.empty());
+            for (const auto& d : drive_states) {
+                EXPECT_TRUE(d.armed) << "disarmed by the kick, reason " << d.disarm_reason;
+                if (!d.armed) break;
+            }
+        }
+        sending = false;
+        sender.join();
+
+        // 4) An app without the request extension: a velocity is refused (it would be ignored), a plain teleport
+        //    still works.
+        pair.mock.stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        ASSERT_TRUE(pair.start_mock("--hz 60 --no-simcmd-ext"));
+        ASSERT_TRUE(wait_for([&]() { return !vels.empty(); }, std::chrono::milliseconds(5000)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));      // the relay sees the new capabilities
+        o = send(SimCommand::Request::TELEPORT, 4.0, 0.0);
+        EXPECT_FALSE(o.accepted);
+        EXPECT_NE(o.message.find("predates the velocity extension"), std::string::npos) << o.message;
+        o = send(SimCommand::Request::TELEPORT, 0.0, 0.0);
+        EXPECT_TRUE(o.accepted) << o.message;
+        EXPECT_EQ(o.res.result_name, "OK");
+
+        exec.cancel();
+        spin.join();
     }
     rclcpp::shutdown();
 }

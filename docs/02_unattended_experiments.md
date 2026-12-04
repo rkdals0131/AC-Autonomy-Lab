@@ -207,6 +207,20 @@ WAIT_STATE → [RESET] → ARM → PREP → EXCITE → RECOVER → DISARM → �
 - **기어:** teleport 뒤(`physics.resetCarState`) 차는 중립입니다. CSP의 `requestedGearIndex`는 AC 내부 번호(0 = R, 1 = N, 2 = 1단)를 씁니다. 1을 보내면 중립 그대로였고 2를 보내자 1단이 들어갔습니다. 브리지 Lua는 ROS 규약(`-1` R, `0` N, `1..N`)에 1을 더해 넘깁니다. 후진(`-1`)은 아직 확인하지 않았습니다.
 - **브리지 PID와 QPC:** CSP에서는 `ffi.C`의 Win32 호출이 되지 않아 `producer_pid`가 0이고 QPC 시각 정렬도 꺼져 있습니다. mock의 게임 감지는 PID 대신 프레임 갱신을 봅니다.
 
+### 초기 속도: 속도를 준 teleport와 속도 킥 (G2, 2026-12-04)
+
+- `ac_msgs/srv/SimCommand`에 `vx`, `vy`가 있습니다(추가만 함, 기본 0). 차체 속도를 차의 base_link 축(x 앞, y 왼쪽, m/s)으로 줍니다. `VehicleState.velocity_base_mps`와 같은 틀입니다. 방향에서 β만큼 돌린 속도 벡터가 초기 sideslip입니다.
+  - `TELEPORT`: 리셋 뒤 목표 방향 기준으로 그 속도를 줍니다(처음 3프레임 다시 줌). 바퀴는 그 속도로 구르도록 돌려 둡니다(`physics.setWheelAngularVelocity`, 잠긴 바퀴로 시작하지 않게). 확인은 그 속도로 나아간 목표 위치와 속도 오차로 합니다. `vx`, `vy`가 0이면 예전과 똑같이 정지 상태입니다.
+  - `SET_VELOCITY`(새 명령 5): 차가 있는 자리에서 실행 순간의 차 방향 기준으로 속도를 한 번 바꿉니다(수직 속도 유지). 위치·요레이트·바퀴 속도는 그대로이고 **주행 override를 풀지 않습니다**(주행 중 킥). 다음 프레임에 속도가 맞는지 확인합니다.
+  - 요레이트는 줄 수 없습니다. CSP 0.2.11 앱 API에 차의 각속도를 정하는 함수가 없습니다(`physics.RigidBody:setAngularVelocity`는 스크립트로 만든 물체용). teleport는 리셋 때문에 요레이트가 거의 0이고, `SET_VELOCITY`는 차의 요레이트를 그대로 둡니다.
+- 속도는 별도 매핑 `Local\AC_Autonomy_SimCmdExt`(`AcSimCmdExtShm`, 같은 `command_id`, 요청의 `kSimReqFlagExtension` 비트)로 갑니다. `AcSimCmdShm`의 배치와 ABI는 그대로라 예전 relay와 새 앱, 새 relay와 예전 앱이 섞여도 됩니다.
+  - 새 앱은 능력 비트 `request_extension`(`/ac/sim/capabilities`)을 냅니다. 이 비트가 없는 앱(속도를 모르는 앱)에는 relay가 속도 요청을 거절합니다. 속도 없는 teleport는 그대로 보냅니다.
+  - 예전 relay는 확장을 쓰지 않으므로 새 앱에서도 teleport는 예전처럼 정지 상태입니다.
+- mock_ac와 `dyn_platform.py`도 같은 규칙으로 실행합니다(mock은 타이어가 없어 횡속도가 시상수 0.3 s로 줄어듦). 시험: `ros_relay_e2e_test` `SimCommandVelocity`, `test_core` `test_sim_command_velocity_extension`, `tests/python/test_sim_velocity.py`(slow, dyn_platform, 도메인 66).
+- 앱은 파일을 바꾸면 CSP가 다시 불러오므로(위 "Lua 로딩") 게임을 다시 시작할 필요가 없습니다. 설치 뒤 CSP 로그의 "Reloading Lua script [App: AC Autonomy Lab]"로 확인했습니다.
+- `dyn_platform.py`의 `/ac/sim/command_result` stamp는 명령이 처음 보이는 프레임(적용하고 한 스텝 뒤 발행하는 프레임)의 시각입니다. 그래서 "결과 stamp 이후 첫 프레임"이 명령 뒤 상태입니다. 그 첫 프레임은 이미 물리 한 스텝(1/60 s) 뒤입니다(게임도 같음).
+- 게임 확인(2026-12-04, ACL Proving Ground, ucm_2016): `TELEPORT`를 6 m/s, β 10°로 보내면 결과 stamp의 프레임에서 β 9.0°, 속도 5.94 m/s, 요레이트 −0.075 rad/s였습니다. 처음 두 프레임은 β를 유지하고, 그 뒤 타이어 힘으로 줄어듭니다(4프레임째 4.6°). `vx = vy = 0` teleport는 속도 0입니다. `SET_VELOCITY` 킥은 주행 중 다음 프레임에 확인됩니다(세계 속도 오차 0.01–0.20 m/s, docs/10 15.9).
+
 ### 게임에서 반드시 확인해야 함 (미검증)
 
 - **teleport 직후 바로 기동:** 움직이던 차, 경사·연석 위, 트랙 밖에서 돌아오는 teleport는 아직 시험하지 않았습니다.

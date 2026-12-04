@@ -20,7 +20,10 @@ latched), stamped with the platform clock (seconds since start, as the game's si
 Serves:
 - /ac/drive/control: arm = a new epoch for that owner; the car is armed by the first command of the epoch (as the
   relay + game). Disarm request -> DISARM_HOST.
-- /ac/sim/command: TELEPORT only, refused while armed (people put the car at the start); /ac/sim/command_result.
+- /ac/sim/command: TELEPORT (with the request's body velocity vx, vy: 0 = standing; refused while armed, people
+  put the car at the start) and SET_VELOCITY (the body velocity where the car is, armed or not, yaw rate and wheel
+  speeds kept: the game's velocity kick); /ac/sim/command_result. vx, vy as the game's: base_link axes, at the
+  point VehicleState.velocity_base_mps reports.
 Drive-by-wire as the car_bridge: a command lease of contract.COMMAND_LEASE_S from the arrival of the newest command
 of the epoch; a lost lease disarms (TIMEOUT) and stays disarmed for that epoch (the car never re-arms on its own).
 Disarmed, the plant gets no throttle, full brake and the wheel straight (the car's brakes hold it).
@@ -211,7 +214,7 @@ class DynPlatform:
         self.lost_epoch = 0                          # the epoch whose lease ran out: never re-armed
         self.t_cmd = 0.0
         self.cmd = None                              # driver.Command of the newest command of the epoch
-        self.teleport = None                         # (x, y, yaw, command_id) for the plant thread
+        self.teleport = None                         # (command, x, y, yaw, vx, vy, command_id) for the plant thread
         self.cmd_id = 0
         self.stats = {"frames": 0, "late_frames": 0, "late_max_ms": 0.0, "step_ms_max": 0.0, "commands": 0,
                       "dropped_commands": 0, "arms": 0, "lease_timeouts": 0, "teleports": 0, "domain": self.domain,
@@ -263,13 +266,18 @@ class DynPlatform:
         with self.mu:
             self.cmd_id += 1
             res.command_id = self.cmd_id
-            if req.command != SimCommand.Request.TELEPORT:
-                res.accepted, res.message = False, "dyn_platform: TELEPORT only"
-            elif self.armed:
+            vx, vy = float(req.vx), float(req.vy)
+            if req.command not in (SimCommand.Request.TELEPORT, SimCommand.Request.SET_VELOCITY):
+                res.accepted, res.message = False, "dyn_platform: TELEPORT / SET_VELOCITY only"
+            elif not (math.isfinite(vx) and math.isfinite(vy)) or math.hypot(vx, vy) > 80.0:
+                res.accepted, res.message = False, "velocity non-finite or above 80 m/s"
+            elif self.armed and req.command == SimCommand.Request.TELEPORT:
                 res.accepted, res.message = False, "dyn_platform: armed (people put the car at the start)"
+            elif self.teleport is not None:
+                res.accepted, res.message = False, "dyn_platform: busy"
             else:
-                self.teleport = (float(req.x), float(req.y), float(req.yaw), self.cmd_id)
-                res.accepted, res.message = True, "teleport queued"
+                self.teleport = (int(req.command), float(req.x), float(req.y), float(req.yaw), vx, vy, self.cmd_id)
+                res.accepted, res.message = True, "queued"
         return res
 
     # ------------------------------------------------------------ plant (main thread)
@@ -283,24 +291,34 @@ class DynPlatform:
             tp, self.teleport = self.teleport, None
             cmd = self.cmd if self.armed and self.cmd is not None else Command(steer=0.0, throttle=0.0, brake=1.0, gear=-2)
         if tp is not None:
-            self.obs = self.env.reset(tp[0], tp[1], tp[2])
-            self.stats["teleports"] += 1
-            self._sim_result(tp[3])
+            command, x, y, yaw, vx, vy, cid = tp
+            env, s, m = self.env, self.env.s, self.env.model
+            if command == 1:                         # TELEPORT: standing at the pose, then the velocity
+                self.obs = env.reset(x, y, yaw)
+                s = env.s
+                self.stats["teleports"] += 1
+            if command != 1 or vx != 0.0 or vy != 0.0:
+                s.vx[:] = vx
+                m.set_from_obs_vy(s, np.array([vy]), s.r.copy())   # the reported point's vy, yaw rate kept
+                if command == 1:
+                    m.settle_omega(s)                # the game's teleport spins the wheels up to roll
+                self.obs = env._obs()
+            self._sim_result(cid, command)
         return cmd
 
-    def _sim_result(self, cid: int) -> None:
+    def _sim_result(self, cid: int, command: int = 1) -> None:
         m = self.M["res"]()
-        m.header.stamp = self._stamp()
+        m.header.stamp = self._stamp(self.dt)      # the frame that first shows the command (stepped, then published)
         m.header.frame_id = "world"
-        m.command_id, m.command, m.command_name = cid, 1, "TELEPORT"
+        m.command_id, m.command, m.command_name = cid, command, "TELEPORT" if command == 1 else "SET_VELOCITY"
         m.result, m.result_name, m.api_used = 1, "OK", "dyn_platform"
         self.pub["res"].publish(m)
 
-    def _stamp(self):
+    def _stamp(self, ahead: float = 0.0):
         from builtin_interfaces.msg import Time
         # split the rounded nanoseconds, not the float: t_sim just below a whole second (k / 60 in floats) used to
         # give sec = n - 1 with nanosec 1e9 % 1e9 = 0, a stamp 1 s early once a second (laps off by up to 1 s)
-        sec, nanosec = divmod(int(round(self.t_sim * 1e9)), 1000000000)
+        sec, nanosec = divmod(int(round((self.t_sim + ahead) * 1e9)), 1000000000)
         return Time(sec=sec, nanosec=nanosec)
 
     def _publish(self, cmd) -> None:

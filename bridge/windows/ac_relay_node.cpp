@@ -210,6 +210,13 @@ public:
             RCLCPP_WARN(get_logger(), "Sim-command channel unavailable (%s); /ac/sim/command disabled", err.c_str());
         } else {
             seed_sim_command_ids();
+            // The request extension (initial velocity, SET_VELOCITY): without it those requests are refused.
+            if (!simcmd_ext_shm_.open_or_create(ac_win::shm_name(ac_ipc::kShmNameSimCmdExt).c_str(), &err)) {
+                RCLCPP_WARN(get_logger(), "Sim-command extension unavailable (%s); no velocity teleports", err.c_str());
+            } else {
+                sim_ext_seq_ = std::max(simcmd_ext_shm_.get()->seq_begin, simcmd_ext_shm_.get()->seq_end);
+                if (sim_ext_seq_ & 1u) ++sim_ext_seq_;
+            }
         }
 
         // Standard QoS profiles
@@ -1065,7 +1072,7 @@ private:
         const uint64_t now_ns = ac_win::now_qpc_ns();
         poll_sim_command(now_ns);
         if (req.command < ac_msgs::srv::SimCommand::Request::TELEPORT ||
-            req.command > ac_msgs::srv::SimCommand::Request::TELEPORT_TO_PITS) {
+            req.command > ac_msgs::srv::SimCommand::Request::SET_VELOCITY) {
             res.message = "unknown command " + std::to_string(req.command);
             return;
         }
@@ -1079,6 +1086,27 @@ private:
             res.message = "busy: command " + std::to_string(sim_pending_->id) + " (" +
                           ac_core::sim_command_name(sim_pending_->command) + ") still pending";
             return;
+        }
+
+        // Velocity: TELEPORT with a non-zero vx/vy, or SET_VELOCITY (any, 0 stops the car). It travels in the
+        // request extension, which an app without kSimApiRequestExtension would ignore: refused then.
+        const bool set_vel = req.command == ac_msgs::srv::SimCommand::Request::SET_VELOCITY;
+        const bool with_velocity =
+            set_vel || (req.command == ac_msgs::srv::SimCommand::Request::TELEPORT && (req.vx != 0.0 || req.vy != 0.0));
+        if (with_velocity) {
+            if (!std::isfinite(req.vx) || !std::isfinite(req.vy) || std::hypot(req.vx, req.vy) > 80.0) {
+                res.message = "velocity non-finite or above 80 m/s";
+                return;
+            }
+            if (!simcmd_ext_shm_.get()) {
+                res.message = "sim-command extension shared memory unavailable (velocity)";
+                return;
+            }
+            if ((std::get<0>(sim_caps_key_) & ac_ipc::kSimApiRequestExtension) == 0) {
+                res.message =
+                    "the installed ac_autonomy_bridge app predates the velocity extension: run scripts/install_ac_app.py";
+                return;
+            }
         }
 
         ac_ipc::AcSimCmdShm r{};
@@ -1116,6 +1144,15 @@ private:
             r.sent_qpc_ns = stamp_ns;
             r.req_flags = stamp_flags ? ac_ipc::kSimReqFlagStampProducerClock : 0u;
         }
+        if (with_velocity) {
+            ac_ipc::AcSimCmdExtShm ext{};
+            ext.command_id = id;
+            ext.ext_flags = ac_ipc::kSimExtFlagVelocity;
+            ext.velocity_base[0] = req.vx;
+            ext.velocity_base[1] = req.vy;
+            ac_win::write_simcmd_ext(simcmd_ext_shm_.get(), ext, sim_ext_seq_);  // before the request it belongs to
+            r.req_flags |= ac_ipc::kSimReqFlagExtension;
+        }
         ac_win::write_simcmd_request(shm, r, sim_req_seq_);
 
         const uint64_t grace_ms = restart ? 15000u : 5000u;
@@ -1123,9 +1160,10 @@ private:
         res.accepted = true;
         res.command_id = id;
         res.message = std::string("queued ") + ac_core::sim_command_name(r.command);
-        RCLCPP_INFO(get_logger(), "Sim command %llu %s queued (x=%.2f y=%.2f yaw=%.1fdeg)",
+        RCLCPP_INFO(get_logger(), "Sim command %llu %s queued (x=%.2f y=%.2f yaw=%.1fdeg vx=%.2f vy=%.2f)",
                     static_cast<unsigned long long>(id), ac_core::sim_command_name(r.command),
-                    req.x, req.y, req.yaw * ac_core::kRadToDeg);
+                    req.x, req.y, req.yaw * ac_core::kRadToDeg, with_velocity ? req.vx : 0.0,
+                    with_velocity ? req.vy : 0.0);
     }
 
     void clear_sim_request(uint64_t id) {
@@ -1560,6 +1598,7 @@ private:
     ac_win::SharedMemory<ac_ipc::AcControlShm> control_shm_;
     ac_win::SharedMemory<ac_ipc::AcOverlayShm> overlay_shm_;
     ac_win::SharedMemory<ac_ipc::AcSimCmdShm> simcmd_shm_;
+    ac_win::SharedMemory<ac_ipc::AcSimCmdExtShm> simcmd_ext_shm_;
     ac_win::GpuTextureReader gpu_reader_;
 
     ac_ipc::AcStateShm last_state_{};
@@ -1568,6 +1607,7 @@ private:
 
     uint64_t sim_next_id_ = 1;
     uint64_t sim_req_seq_ = 0;
+    uint64_t sim_ext_seq_ = 0;
     std::optional<PendingSimCommand> sim_pending_;
     bool sim_ack_initialized_ = false;
     bool sim_ack_alive_ = false;

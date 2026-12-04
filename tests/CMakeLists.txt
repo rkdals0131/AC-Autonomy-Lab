@@ -14,7 +14,8 @@ add_executable(test_core
   ${BRIDGE}/core/depth_lidar.cpp
 )
 target_compile_features(test_core PRIVATE cxx_std_20)
-target_include_directories(test_core PRIVATE ${BRIDGE}/common ${BRIDGE}/core)
+# bridge/windows: sim_cmd_shm.hpp (the sim-command seqlock helpers; header-only, no Windows API)
+target_include_directories(test_core PRIVATE ${BRIDGE}/common ${BRIDGE}/core ${BRIDGE}/windows)
 target_compile_definitions(test_core PRIVATE AC_LAB_ROOT="${REPO_ROOT}")
 target_compile_options(test_core PRIVATE /W4 /EHsc /utf-8 /permissive- /external:anglebrackets /external:W0)
 target_link_libraries(test_core PRIVATE nlohmann_json::nlohmann_json)

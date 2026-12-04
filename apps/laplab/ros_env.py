@@ -2,6 +2,8 @@
 
 reset(): teleport (sim command) -> settle at standstill -> arm (DriveControl, new epoch).
 step():  publish one DriveCommand, block until the next ground-truth frame (sim clock).
+set_velocity(vx, vy): the SET_VELOCITY sim command, not waited for (a velocity kick while driving: the car's body
+velocity in its base_link axes where it is; the drive override stays armed); the result lands in sim_results.
 A human takeover (USER_BRAKE / USER_STEER / PANIC_F11) and the real car's RES / FAULT raise
 Interrupted(human=True); the caller must not re-arm on its own. Everything else (game paused, lease timeout, stale
 frames) raises Interrupted(human=False).
@@ -444,12 +446,14 @@ class AcRosEnv:
         self._arm()
         return self.obs()
 
-    def _teleport(self, x: float, y: float, yaw: float, attempts: int = 2) -> None:
+    def _teleport(self, x: float, y: float, yaw: float, attempts: int = 2, vx: float = 0.0, vy: float = 0.0) -> None:
+        """TELEPORT to the base_link pose; vx, vy: the body velocity it is given (base_link axes, 0 = standing)."""
         last = ""
         for _ in range(attempts):
             req = SimCommand.Request()
             req.command = SimCommand.Request.TELEPORT
             req.x, req.y, req.yaw = float(x), float(y), float(yaw)
+            req.vx, req.vy = float(vx), float(vy)
             res = self._call(self.cli_sim, req)
             if not res.accepted:
                 last = f"teleport rejected: {res.message}"
@@ -465,6 +469,15 @@ class AcRosEnv:
                 return
             last = f"teleport {r.result_name}: {r.message}"
         raise Interrupted(f"reset_failed: {last}")
+
+    def set_velocity(self, vx: float, vy: float):
+        """SET_VELOCITY (not waited for): the future of the call; its command_id keys sim_results."""
+        if self.cli_sim is None:
+            raise RuntimeError("no sim command on this platform")
+        req = SimCommand.Request()
+        req.command = SimCommand.Request.SET_VELOCITY
+        req.vx, req.vy = float(vx), float(vy)
+        return self.cli_sim.call_async(req)
 
     def _settle(self, timeout: float = 4.0) -> bool:
         end = time.monotonic() + timeout

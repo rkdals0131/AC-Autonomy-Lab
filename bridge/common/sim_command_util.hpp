@@ -18,6 +18,7 @@ inline const char* sim_command_name(uint32_t cmd) {
         case ac_ipc::SimCommand::ResetToTrack: return "RESET_TO_TRACK";
         case ac_ipc::SimCommand::RestartSession: return "RESTART_SESSION";
         case ac_ipc::SimCommand::TeleportToPits: return "TELEPORT_TO_PITS";
+        case ac_ipc::SimCommand::SetVelocity: return "SET_VELOCITY";
     }
     return "UNKNOWN";
 }
@@ -54,6 +55,7 @@ inline std::string sim_api_names(uint32_t mask) {
         {ac_ipc::kSimApiOnCarJumped, "ac.onCarJumped"},
         {ac_ipc::kSimApiOnSessionStart, "ac.onSessionStart"},
         {ac_ipc::kSimApiRestartAssettoCorsa, "ac.restartAssettoCorsa"},
+        {ac_ipc::kSimApiRequestExtension, "request_extension"},
     };
     std::string out;
     for (const auto& n : kNames) {

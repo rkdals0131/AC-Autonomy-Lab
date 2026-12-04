@@ -6,7 +6,10 @@
 // takeover/sim-command disarms that only a new epoch clears. The sim-command channel
 // (Local\AC_Autonomy_SimCmd) is executed like the Lua app does it: TELEPORT sets the pose,
 // RESET_TO_TRACK snaps to the nearest centerline point, RESTART_SESSION / TELEPORT_TO_PITS go to the
-// start pose. Fault-injection flags let tests exercise the fallbacks the real game might need.
+// start pose. A request with the extension (Local\AC_Autonomy_SimCmdExt) gives the car a body velocity:
+// TELEPORT after the reset, SET_VELOCITY where it is without touching the drive override; the lateral part
+// decays (time constant 0.3 s, the mock has no tyres). Fault-injection flags let tests exercise the fallbacks the
+// real game might need.
 
 #include "ac_ipc_layout.hpp"
 #include "coord_frames.hpp"
@@ -46,6 +49,7 @@ struct Options {
     double takeover_after_armed_s = -1.0;  // inject it once the car has been armed this long (first arm)
     double freeze_after_s = -1.0; // stop publishing frames (simulated hang) after this wall time
     bool no_simcmd = false;       // behave like an old bridge without the sim-command channel
+    bool no_simcmd_ext = false;   // behave like an app that predates the request extension (no velocity)
     bool force_shared = false;    // run even if another live producer owns the mappings
     // Emulate the in-game Lua clock: CSP blocks ffi.C, so the app has no QPC and its nowQpcNs() is
     // os.preciseClock() * 1e9, whose origin is the AC process start. qpc_ns / heartbeats are then written
@@ -162,6 +166,7 @@ int main(int argc, char** argv) {
         else if (a == "--takeover-after-armed-s" && i + 1 < argc) opt.takeover_after_armed_s = std::stod(argv[++i]);
         else if (a == "--freeze-after-s" && i + 1 < argc) opt.freeze_after_s = std::stod(argv[++i]);
         else if (a == "--no-simcmd") opt.no_simcmd = true;
+        else if (a == "--no-simcmd-ext") opt.no_simcmd_ext = true;
         else if (a == "--force-shared") opt.force_shared = true;
         else if (a == "--lua-clock") opt.lua_clock = true;
         else if (a == "--precise-rate") opt.precise_rate = true;
@@ -225,6 +230,12 @@ int main(int argc, char** argv) {
         std::cerr << "[mock_ac] Sim-command shared memory error: " << err << "\n";
         return 1;
     }
+    ac_win::SharedMemory<ac_ipc::AcSimCmdExtShm> simcmd_ext_shm;
+    if (!opt.no_simcmd && !opt.no_simcmd_ext &&
+        !simcmd_ext_shm.open_or_create(ac_win::shm_name(ac_ipc::kShmNameSimCmdExt).c_str(), &err)) {
+        std::cerr << "[mock_ac] Sim-command extension shared memory error: " << err << "\n";
+        return 1;
+    }
 
     const double dt = 1.0 / std::max(20.0, opt.hz);
     const double wheelbase = 1.55;
@@ -235,6 +246,7 @@ int main(int argc, char** argv) {
     const double cg_up = 0.28;
 
     double v = 0.0;
+    double v_lat = 0.0;  // lateral body velocity (+left) from a velocity command, decays
     int32_t gear = 1;
     uint64_t sim_us = 0;
     uint64_t frame_idx = 0;
@@ -280,6 +292,7 @@ int main(int argc, char** argv) {
         ac_ipc::AcSimCmdShm req{};
         int frames = 0;
         uint32_t api = 0;
+        double vx = 0.0, vy = 0.0;  // velocity given with the teleport (ENU target advanced by it while verifying)
     };
     std::optional<ActiveCmd> active_cmd;
     if (auto* shm = simcmd_shm.get()) {
@@ -295,7 +308,8 @@ int main(int argc, char** argv) {
                              ac_ipc::kSimApiResetCarState | ac_ipc::kSimApiResetCar |
                              ac_ipc::kSimApiTryToRestartSession | ac_ipc::kSimApiTryToTeleportToPits |
                              ac_ipc::kSimApiIsCarResetAllowed | ac_ipc::kSimApiPhysicsAllowed |
-                             ac_ipc::kSimApiOnCarJumped | ac_ipc::kSimApiOnSessionStart;
+                             ac_ipc::kSimApiOnCarJumped | ac_ipc::kSimApiOnSessionStart |
+                             (simcmd_ext_shm.get() ? ac_ipc::kSimApiRequestExtension : 0u);
 
     auto finish_cmd = [&](const ac_ipc::AcSimCmdShm& req, uint32_t result, uint32_t api, int frames,
                           float pos_err, float yaw_err, const std::string& msg) {
@@ -323,6 +337,7 @@ int main(int argc, char** argv) {
         y = ny;
         yaw = nyaw;
         v = 0.0;
+        v_lat = 0.0;
         if (has_track) {
             double best = 1e18;
             for (const auto& cp : track.centerline) {
@@ -369,7 +384,11 @@ int main(int argc, char** argv) {
                     if (cmd == ac_ipc::SimCommand::Teleport) {
                         const ac_core::Vec3 cg = ac_core::Vec3{x, y, z} +
                                                  ac_core::Vec3{std::cos(yaw), std::sin(yaw), 0.0} * cg_fwd;
-                        const auto tgt = ac_core::ac_to_enu(rq.target_pos_ac);
+                        const double ty0 = ac_core::yaw_from_ac_dir(rq.target_dir_ac);
+                        const double t_cmd = ac.frames * dt;  // a moving car: the target advanced by its velocity
+                        const auto tgt = ac_core::ac_to_enu(rq.target_pos_ac) +
+                                         ac_core::Vec3{std::cos(ty0) * ac.vx - std::sin(ty0) * ac.vy,
+                                                       std::sin(ty0) * ac.vx + std::cos(ty0) * ac.vy, 0.0} * t_cmd;
                         const double pe = std::hypot(cg.x - tgt.x, cg.y - tgt.y);
                         const double ye = std::abs(wrap_pi(yaw - ac_core::yaw_from_ac_dir(rq.target_dir_ac))) *
                                           ac_core::kRadToDeg;
@@ -405,8 +424,35 @@ int main(int argc, char** argv) {
                     auto reject = [&](uint32_t res, uint32_t api, const std::string& msg) {
                         finish_cmd(rq, res, api, 0, 0.0f, 0.0f, msg);
                     };
+                    // The request extension, like sim_commands.lua readExtension.
+                    bool has_vel = false, ext_bad = false;
+                    double evx = 0.0, evy = 0.0;
+                    if (rq.req_flags & ac_ipc::kSimReqFlagExtension) {
+                        ac_ipc::AcSimCmdExtShm ext{};
+                        if (ac_win::read_simcmd_ext(simcmd_ext_shm.get(), rq.command_id, ext) &&
+                            (ext.ext_flags & ac_ipc::kSimExtFlagVelocity)) {
+                            has_vel = true;
+                            evx = ext.velocity_base[0];
+                            evy = ext.velocity_base[1];
+                        } else {
+                            ext_bad = true;
+                        }
+                    }
                     if (age_ms > 2000.0) {
                         reject(static_cast<uint32_t>(ac_ipc::SimCommandResult::Rejected), 0, "stale request");
+                    } else if (ext_bad) {
+                        reject(static_cast<uint32_t>(ac_ipc::SimCommandResult::Rejected), 0, "extension block missing");
+                    } else if (cmd == ac_ipc::SimCommand::SetVelocity) {
+                        // a kick while driving: the drive override is not touched; done at once
+                        if (!has_vel) {
+                            reject(static_cast<uint32_t>(ac_ipc::SimCommandResult::Rejected), 0,
+                                   "SET_VELOCITY without a velocity");
+                        } else {
+                            v = std::max(0.0, evx);
+                            v_lat = evy;
+                            finish_cmd(rq, static_cast<uint32_t>(ac_ipc::SimCommandResult::Ok),
+                                       ac_ipc::kSimApiSetCarVelocity, 1, 0.0f, 0.0f, "verified");
+                        }
                     } else {
                         // Release the drive override and require a new epoch afterwards.
                         const uint64_t he = host_epoch();
@@ -428,6 +474,10 @@ int main(int argc, char** argv) {
                                     const auto tgt = ac_core::ac_to_enu(rq.target_pos_ac);
                                     const double ty = ac_core::yaw_from_ac_dir(rq.target_dir_ac);
                                     set_pose(tgt.x - std::cos(ty) * cg_fwd, tgt.y - std::sin(ty) * cg_fwd, ty);
+                                    if (has_vel) {
+                                        v = std::max(0.0, evx);
+                                        v_lat = evy;
+                                    }
                                 }
                                 started = true;
                                 break;
@@ -483,7 +533,7 @@ int main(int argc, char** argv) {
                                 reject(static_cast<uint32_t>(ac_ipc::SimCommandResult::Rejected), 0, "unknown command");
                                 break;
                         }
-                        if (started) active_cmd = ActiveCmd{rq, 0, api};
+                        if (started) active_cmd = ActiveCmd{rq, 0, api, has_vel ? evx : 0.0, has_vel ? evy : 0.0};
                     }
                 }
             }
@@ -580,10 +630,11 @@ int main(int argc, char** argv) {
         const double delta = cmd_steer_norm * max_wheel_steer;
         const double a_lon = armed ? (7.5 * cmd_throttle - 11.0 * cmd_brake - 0.015 * v * v - 0.15 * v) : (-0.5 * v);
         v = std::max(0.0, v + a_lon * dt);
+        v_lat *= std::exp(-dt / 0.3);
         const double wz = (v / wheelbase) * std::tan(delta);
         const double mid_yaw = yaw + 0.5 * wz * dt;
-        x += v * std::cos(mid_yaw) * dt;
-        y += v * std::sin(mid_yaw) * dt;
+        x += (v * std::cos(mid_yaw) - v_lat * std::sin(mid_yaw)) * dt;
+        y += (v * std::sin(mid_yaw) + v_lat * std::cos(mid_yaw)) * dt;
         yaw = wrap_pi(yaw + wz * dt);
         sim_us += static_cast<uint64_t>(dt * 1e6);
         ++frame_idx;
@@ -593,7 +644,7 @@ int main(int argc, char** argv) {
         const ac_core::Vec3 up_enu{0.0, 0.0, 1.0};
         const ac_core::Vec3 base_enu{x, y, z};
         const ac_core::Vec3 cg_enu = base_enu + fwd_enu * cg_fwd + up_enu * cg_up;
-        const ac_core::Vec3 vel_enu = fwd_enu * v;
+        const ac_core::Vec3 vel_enu = fwd_enu * v + left_enu * v_lat;
 
         const auto cg_ac = ac_core::enu_to_ac(cg_enu);
         const auto vel_ac = ac_core::enu_to_ac(vel_enu);
@@ -628,6 +679,7 @@ int main(int argc, char** argv) {
         st.vel_ac[0] = vel_ac.x; st.vel_ac[1] = vel_ac.y; st.vel_ac[2] = vel_ac.z;
         st.look_ac[0] = look_ac.x; st.look_ac[1] = look_ac.y; st.look_ac[2] = look_ac.z;
         st.up_ac[0] = up_ac.x; st.up_ac[1] = up_ac.y; st.up_ac[2] = up_ac.z;
+        st.local_vel[0] = -v_lat;  // AC car-local: X right
         st.local_vel[2] = v;
         st.accel_g[2] = a_lon / ac_core::kGravity;
         st.angular_vel_ac[0] = omega_ac.x; st.angular_vel_ac[1] = omega_ac.y; st.angular_vel_ac[2] = omega_ac.z;
