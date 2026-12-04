@@ -438,11 +438,11 @@ def as_verdict(mon: Monitor, car: SimCarBridge | None, scenario: str, marks: dic
         want = "emergency_stop" if scenario == "res" else "heartbeat:perception_course"
         if scenario == "res":
             c["emergency_in_time"] = trig is not None and t_em[0] is not None and 0.0 <= t_em[0] - trig <= AS_RES_S
-        else:                   # from the course node's last heartbeat (it stops some time after the Ctrl+C)
+        else:   # from the course node's last heartbeat (0.2 s period: the last may come just before the Ctrl+C)
             hb = mon.hb_last.get("perception_course")
             out["last_heartbeat_s"] = rel(hb)
             out["heartbeat_to_emergency_s"] = None if hb is None or t_em[0] is None else round(t_em[0] - hb, 3)
-            c["emergency_in_time"] = trig is not None and hb is not None and t_em[0] is not None and hb >= trig and \
+            c["emergency_in_time"] = trig is not None and hb is not None and t_em[0] is not None and hb >= trig - 0.25 and \
                 0.0 <= t_em[0] - hb <= __import__("as_state").HEARTBEAT_TIMEOUT_S + 0.5
         c["emergency_reason"] = t_em[1] == want
         v_trig = [v for t, v in mon.speed if trig is not None and t <= trig]
