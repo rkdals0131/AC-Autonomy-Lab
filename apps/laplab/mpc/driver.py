@@ -683,6 +683,9 @@ class MpcDriver:
         slip = max((float(k) for k in (o.slip_ratio or ())), default=0.0)
         target = min(1.0, float(self.params["mpc_tc_gain"]) * max(0.0, slip - float(self.params["mpc_tc_slip"])))
         self.tc_cut = target if target > self.tc_cut else self.tc_cut + 0.3 * (target - self.tc_cut)
+        log["tc_slip"] = round(slip, 4)             # the largest wheel slip ratio the traction control saw
+        if target > 0.0:
+            log["tc_req"] = round(target, 3)        # this frame's request (the slip is past the target)
         if self.tc_cut <= 1e-3 or cmd.throttle <= 0.0:
             return cmd
         log["tc"] = round(self.tc_cut, 3)

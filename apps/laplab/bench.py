@@ -514,7 +514,7 @@ def run_job(job: dict) -> dict:
             fdet = P.ConeDetector(P.perc_noise("lidar"), cones, labels, r_det)
         env = FusionEnv(env, fus, _model(envd["model"]) if envd["kind"] == "dyn" else None, seed=r_env,
                         detector=fdet, mapping=mapping, landmarks=CourseLandmarks.from_course(course),
-                        privileged=cond.get("privileged", False))
+                        privileged=cond.get("privileged", False), slip=cond.get("slip"))
     elif noisy:
         # with an estimator, the estimator makes the slip-angle estimate (from its predicted state) instead of
         # noise.py's single-track estimate at the measurement time

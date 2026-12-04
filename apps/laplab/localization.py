@@ -69,6 +69,7 @@ import numpy as np  # noqa: E402
 from driver import Obs, VehicleInfo  # noqa: E402
 from estimator import KIN_BELOW_VX, SingleTrackModel, VehicleGeom, VState, wrap  # noqa: E402
 from realcar import NOISE  # noqa: E402
+from slipmeas import MeasuredSlip, SlipConfig, resolve_source  # noqa: E402
 
 PACKAGES = ("gnss", "cones", "dr")
 G = 9.81
@@ -330,6 +331,9 @@ class Localizer:
         self.N = scaled_noise(spec.noise)
         self.landmarks = landmarks
         self.buffer_s = buffer_s
+        # traction control's measured slip (slipmeas.py): this package's wheel noise and radius residual
+        self.slip = MeasuredSlip.from_geometry(geom, SlipConfig(sigma_wheel=self.N["wheel"],
+                                                                sigma_radius=self.N["wheel_radius"]))
         self.frames: list[_Frame] = []
         self._rerun = False
         self.stats = {k: 0 for k in ("frames", "wheel_used", "wheel_rejected", "gnss_used", "gnss_downweighted",
@@ -390,26 +394,29 @@ class Localizer:
         x = self.frames[k].x
         return float(x[IX]), float(x[IY]), float(wrap(x[IPSI]))
 
-    def to_obs(self, o: Obs, privileged: bool = False) -> Obs:
-        """The estimate as an Obs in the GT convention (base_link pose, Obs.vy at the model's reference point);
-        slip ratios from the measured wheel speeds and the estimated velocity (what a traction control has)."""
+    def to_obs(self, o: Obs, privileged: bool = False, slip: str = "measured") -> Obs:
+        """The estimate as an Obs in the GT convention (base_link pose, Obs.vy at the model's reference point).
+        Without privileged signals the slip angles and loads are None. slip: 'measured' = slip ratios from the
+        measured wheel speeds, the estimated velocity and the radius (slipmeas.py, what a traction control on the
+        car has), 'game' = o's own (the plant's channel)."""
         s = self.state()
         f = self.frames[-1]
         vy = s["v"] + s["r"] * self.g.p_ref
         kw = {}
         if not privileged:
-            kw = {"slip_angle_deg": None, "wheel_load_n": None, "slip_ratio": self.slip_ratios(f)}
+            kw = {"slip_angle_deg": None, "wheel_load_n": None}
+        if slip == "measured":
+            kw["slip_ratio"] = self.slip_ratios(f)
         return replace(o, x=s["x"], y=s["y"], yaw=s["yaw"], vx=s["u"], vy=vy, yaw_rate=s["r"], stamp=f.t, **kw)
 
     def slip_ratios(self, f: _Frame | None = None) -> tuple:
+        """Measured slip ratios of frame f (slipmeas.MeasuredSlip): the frame's wheel speeds and encoder angle, the
+        filter's velocity, yaw rate, radius scale and vx sigma, the IMU's ax."""
         f = f or self.frames[-1]
-        x, g = f.x, self.g
-        out = []
-        for i in range(4):
-            d = f.delta if i < 2 else 0.0
-            vl = (x[IU] - f.r * g.wy[i]) * math.cos(d) + (x[IV] + f.r * g.wx[i]) * math.sin(d)
-            out.append(float((f.omega[i] * g.R * (1.0 - x[IK]) - vl) / max(abs(vl), 1.0)))
-        return tuple(out)
+        x = f.x
+        ax = float(f.imu[0]) if f.imu is not None else 0.0
+        return self.slip.ratios(f.omega, float(x[IU]), float(x[IV]), float(f.r), f.delta, ax=ax,
+                                sigma_v=math.sqrt(max(float(f.P[IU, IU]), 0.0)), radius_scale=1.0 - float(x[IK]))
 
     # ------------------------------------------------------------------ internals
     def _index(self, t: float) -> int | None:
@@ -711,11 +718,15 @@ class FusionEnv:
     'cones' the localizer gets them after SENSORS['cones_latency_s']); mapping: perception.OnlineMapping of
     the perception course (its mapper gets the same scans, at the estimated pose of the capture time);
     landmarks: CourseLandmarks (package 'cones'; usually the static course fitted from perception).
+    slip: the slip ratios the driver sees (slipmeas.SLIP_SOURCES; default: 'measured' without privileged signals,
+    else 'game' = the plant's own channel).
     The truth for the emulator comes from the plant: DynEnv's wheel speeds and wheel angles."""
 
     def __init__(self, env, spec, params: dict | None, seed=0, detector=None, mapping=None,
-                 landmarks: CourseLandmarks | None = None, privileged: bool = False, standstill_s: float = 2.0):
+                 landmarks: CourseLandmarks | None = None, privileged: bool = False, standstill_s: float = 2.0,
+                 slip: str | None = None):
         self.env = env
+        self.slip = resolve_source(slip, estimated_state=not privileged)
         self.standstill_s = standstill_s
         self.vehicle = env.vehicle
         self.spec = fusion_spec(spec)
@@ -769,10 +780,11 @@ class FusionEnv:
     def observe(self, o: Obs) -> Obs:
         if o is self._last_true and self._seen is not None:
             return self._seen
-        return self.loc.to_obs(o, self.privileged)
+        return self.loc.to_obs(o, self.privileged, self.slip)
 
     def summary(self) -> dict:
         return {"fusion": self.spec.label, **self.err.summary(), **{k: v for k, v in self.loc.stats.items() if v},
+                "slip": self.slip, "slip_masked": self.loc.slip.stats["masked"],
                 "bg_true_dps": round(math.degrees(self.emu.b_gyro), 4),
                 "bg_est_dps": round(math.degrees(self.loc.state()["bg"]), 4)}
 
@@ -818,7 +830,7 @@ class FusionEnv:
                     self.loc.add_gnss(tm, z)
                 else:
                     self.loc.add_scan(tm, z)
-        seen = self.loc.to_obs(o, self.privileged)
+        seen = self.loc.to_obs(o, self.privileged, self.slip)
         self.err.add(seen, o)
         self._last_true, self._seen = o, seen
 
@@ -1018,6 +1030,9 @@ def node_main(a) -> int:
         cov[0], cov[1], cov[6], cov[7] = f.P[IX, IX], f.P[IX, IY], f.P[IY, IX], f.P[IY, IY]
         cov[35] = f.P[IPSI, IPSI]
         out.pose.covariance = cov
+        tcov = [0.0] * 36                       # body velocities (u, v): traction control's slip margin
+        tcov[0], tcov[1], tcov[6], tcov[7] = f.P[IU, IU], f.P[IU, IV], f.P[IV, IU], f.P[IV, IV]
+        out.twist.covariance = tcov
         pub.publish(out)
         st["frames"] += 1
         tru = Obs(t=t, x=x, y=y, yaw=yaw, vx=vx, vy=tw.linear.y, yaw_rate=tw.angular.z)

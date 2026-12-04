@@ -38,6 +38,9 @@ required; the event's track is only the layout prior, e.g. skidpad:skidpad_std:k
 timer / cone count on that estimated course. --odom: the pose input on either platform (default the game's GT); in
 the game an estimate (localization.py node, docs/07 section 8) is the driver's state while the timer and cone hits
 stay on the GT (--wheel-cal: the calibrated rolling radius for the slip ratios from the wheel speeds).
+--slip game|measured (slipmeas.py): the slip ratios the driver's traction control sees: the platform's channel
+(game; NaN on the car) or wheel speeds + odometry vx + calibrated radius (measured; with --est-model the estimator
+model's wheel geometry and radius). Default: measured when --odom is not the GT or on the real car, else game.
 
 Recording (--record NAME, frames.py): bridge/recordings/frames/NAME/ (meta.json + ep*.npz, 60 Hz).
 Results: one line per episode on stdout and in meta.json (with the shadow agreement: steer/pedal RMSE).
@@ -405,6 +408,10 @@ def main(argv: list[str] | None = None) -> int:
                     "min_conf=0]; timer and cone hits stay on the GT course")
     ap.add_argument("--wheel-cal", default="", help="with --odom: localization.py calibrate's JSON (the effective "
                     "rolling radius for the slip ratios from the wheel speeds)")
+    ap.add_argument("--slip", default="auto", choices=["auto", "game", "measured"],
+                    help="ros: traction control's slip ratios (slipmeas.py): the platform's channel (game) or from wheel "
+                    "speeds + odometry vx + calibrated radius (measured); auto: measured with an estimated odom or on "
+                    "the real car")
     ap.add_argument("--traj-hz", type=float, default=0.0, help="trajectory samples kept in the results (0 = none)")
     ap.add_argument("--platform", default="ac", choices=["ac", "realcar"],
                     help="ros: the game / mock relay (ac) or the real car's car_bridge (realcar: contract topics only)")
@@ -457,10 +464,12 @@ def _run(args, cands, ros: bool) -> int:
         if args.vehicle:
             from vehicle_spec import platform_config
             pcfg = platform_config(args.vehicle)
-        from localization import wheel_cal
+        from localization import Geometry, wheel_cal
+        rscale = wheel_cal(args.wheel_cal)
+        sgeom = Geometry(load_params(args.est_model), radius_scale=rscale) if args.est_model else None
         session = RosSession(lambda: AcRosEnv(owner="drive", stale_s=args.stale_s, odom_topic=args.odom,
-                                              platform=args.platform, config=pcfg,
-                                              radius_scale=wheel_cal(args.wheel_cal), as_gate=args.as_gate),
+                                              platform=args.platform, config=pcfg, radius_scale=rscale,
+                                              slip=args.slip, slip_geom=sgeom, as_gate=args.as_gate),
                              retries=args.retries, stale_frames=args.stale_frames)
         try:
             env = session.open()
@@ -506,7 +515,8 @@ def _run(args, cands, ros: bool) -> int:
             else "game", "condition_def": cond, "seed0": args.seed, "contract": args.contract or None,
             "car_id": session.info.get("car_id") if session else None,
             "perception": perc.describe() if perc is not None else None,
-            "platform": args.platform if ros else None, "odom": args.odom if ros else None}
+            "platform": args.platform if ros else None, "odom": args.odom if ros else None,
+            "slip": session.env.slip_source if session else None}
     if cands[0].act_profile:
         from actuator import profile_meta
         meta["act_profile"] = profile_meta(cands[0].act_profile)
@@ -592,6 +602,8 @@ def _run(args, cands, ros: bool) -> int:
                     res["as_log"] = list(e.as_log)
                 if getattr(e, "est_topic", None):
                     res["state_est"] = dict(e.est_stats)
+                if getattr(e, "slip_meas", None) is not None:
+                    res["slip"] = {"source": e.slip_source, **e.slip_meas.stats}
                 if feed is not None:
                     rf = find_refit(sd.primary)
                     res["perception"] = {"map": pdiag, "feed": feed.summary(),
@@ -621,7 +633,8 @@ def _run(args, cands, ros: bool) -> int:
             res.pop("traj_fields", None)
             row = {"episode": k, "seed": seed, **{x: res.get(x) for x in ("status", "reason", "cost", "lap_times",
                                                                           "progress_m", "attempts", "as_state",
-                                                                          "frames_skipped", "state_est")},
+                                                                          "frames_skipped", "state_est",
+                                                                          "slip")},
                    "cones": len(res.get("cones_hit", [])), "shadow_errors": dict(sd.shadow_errors),
                    "shadow_last_error": dict(sd.shadow_last_error)}
             if "perception" in res:

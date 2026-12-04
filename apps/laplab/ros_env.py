@@ -14,10 +14,9 @@ slips, loads) reach the drivers as None.
 
 platform="ac" with odom_topic other than the GT (e.g. /ac/estimation/odom from localization.py, docs/07 section 8):
 the GT stays the frame clock and the harness (reset/step return the GT frame: timer, cone hits), and observe(obs)
-returns the estimate of that frame (stamp = its header stamp) without the privileged wheel signals: slip angles and
-loads are None, slip ratios come from the wheel speeds and the estimated vx (what a traction control has), with the
-wheel radius times radius_scale (the calibrated effective rolling radius, localization.py calibrate). With the GT
-as odom_topic, or on the real car (no GT: odom_topic is the frame clock), observe(obs) is obs.
+returns the estimate of that frame (stamp = its header stamp) without the privileged wheel signals (slip angles and
+loads are None). With the GT as odom_topic, or on the real car (no GT: odom_topic is the frame clock), observe(obs)
+is obs.
 
 as_gate=True (contract v2, as_state.py, docs/16 section 2.3): the stack's AS node decides when the driver may drive.
 The env sends a heartbeat "laplab" (0.2 s, with ready / mission / armed) on /diagnostics. reset() before
@@ -27,6 +26,12 @@ state other than DRIVING (or no AsState for 0.5 s) makes step() send zero thrott
 until the car stands, then disarm and raise Interrupted('as:<state>', human=True): no re-arm. episode_end(result)
 (episode.run_episode, before its release) reports the mission done / failed and holds the brake until the AS node
 answers FINISHED (or EMERGENCY). release() clears ready.
+
+slip (slipmeas.py): the slip ratios the driver sees. 'game' = the platform's WheelState.slip_ratio (NaN on the car:
+None, no traction control); 'measured' = from the wheel speeds, the odometry's vx (its twist covariance as the vx
+sigma) and the effective rolling radius (slip_geom: localization.Geometry of the estimator's model with the
+calibrated radius scale; without it WheelState.radius_m x radius_scale), with the IMU's ax from VehicleState.
+Default: measured when the driver's state is an estimate (an estimated odom in the game, the real car), else game.
 """
 from __future__ import annotations
 
@@ -44,6 +49,7 @@ from std_msgs.msg import String
 
 from driver import Command, Obs, VehicleInfo
 from envs import Interrupted
+from slipmeas import MeasuredSlip, resolve_source
 
 AXES_ALL = 0b111
 # DriveState.DISARM_*: after these the driver must not re-arm on its own (people / the car's safety took over)
@@ -71,7 +77,8 @@ def _finite(v) -> tuple | None:
 class AcRosEnv:
     def __init__(self, owner: str = "laplab", stale_s: float = 1.0, odom_topic: str = GT_ODOM, platform: str = "ac",
                  config: dict | None = None, still_timeout_s: float = 30.0, radius_scale: float = 1.0,
-                 state_wait_s: float = 0.012, as_gate: bool = False, go_timeout_s: float = 900.0):
+                 state_wait_s: float = 0.012, as_gate: bool = False, go_timeout_s: float = 900.0,
+                 slip: str | None = None, slip_geom=None):
         if platform not in ("ac", "realcar"):
             raise ValueError(f"platform {platform}: ac or realcar")
         self.platform, self.odom_topic, self.still_timeout_s = platform, odom_topic, still_timeout_s
@@ -99,6 +106,10 @@ class AcRosEnv:
         self.state_wait_s, self.radius_scale = state_wait_s, radius_scale
         self.est: dict[float, Odometry] = {}
         self.est_stats = {"exact": 0, "older": 0, "wait_ms_max": 0.0}
+        self.slip_source = resolve_source(slip, estimated_state=platform == "realcar" or self.est_topic is not None)
+        self.slip_geom = slip_geom
+        self.slip_meas: MeasuredSlip | None = None
+        self._ax_prev: tuple[float, float] | None = None
         n.create_subscription(Odometry, GT_ODOM if self.est_topic else odom_topic, self._on_odom, rel)
         if self.est_topic:
             n.create_subscription(Odometry, self.est_topic, self._on_est, rel)
@@ -201,15 +212,43 @@ class AcRosEnv:
             self.est_stats["exact"] += 1
         self.est_stats["wait_ms_max"] = max(self.est_stats["wait_ms_max"], (time.monotonic() - w0) * 1e3)
         tw = m.twist.twist
-        w = self.wheels
-        slip = None
-        if w is not None:
-            v = max(abs(tw.linear.x), 1.0)
-            slip = tuple(float((float(om) * float(r) * self.radius_scale - tw.linear.x) / v)
-                         for om, r in zip(w.angular_velocity_radps, w.radius_m))
+        slip = self._measured_slip(m) if self.slip_source == "measured" else o.slip_ratio
         return Obs(t=o.t, x=m.pose.pose.position.x, y=m.pose.pose.position.y, yaw=_yaw(m.pose.pose.orientation),
                    vx=tw.linear.x, vy=tw.linear.y, yaw_rate=tw.angular.z, gear=o.gear, rpm=o.rpm, slip_ratio=slip,
                    slip_angle_deg=None, wheel_load_n=None, stamp=_stamp(m.header), steer_meas=o.steer_meas)
+
+    def _measured_slip(self, m: Odometry) -> tuple | None:
+        """slipmeas.MeasuredSlip on the newest wheel speeds and odometry m (None without finite wheel speeds)."""
+        w = self.wheels
+        if w is None:
+            return None
+        om = [float(v) for v in w.angular_velocity_radps]
+        if not all(math.isfinite(v) for v in om):
+            return None
+        if self.slip_meas is None:
+            g = self.slip_geom
+            if g is not None:
+                self.slip_meas = MeasuredSlip.from_geometry(g)
+            else:
+                from localization import Geometry
+                rr = [float(r) for r in w.radius_m if math.isfinite(r) and r > 0.0]
+                g = Geometry(None, self.vehicle)
+                self.slip_meas = MeasuredSlip(g.wx, g.wy, (sum(rr) / len(rr) if rr else g.R) * self.radius_scale)
+        tw = m.twist.twist
+        t = _stamp(m.header)
+        p_ref = float(getattr(self.slip_geom, "p_ref", 0.0))
+        df = [float(v) for v in w.steering_angle_rad[:2]]
+        df = df if all(math.isfinite(v) for v in df) else (0.0, 0.0)
+        ax = None
+        vs = self.vs
+        if vs is not None and math.isfinite(vs.acceleration_base_mps2[0]):
+            ax = float(vs.acceleration_base_mps2[0])
+        elif self._ax_prev is not None and t > self._ax_prev[0]:      # no IMU on the message: the estimate's change
+            ax = (tw.linear.x - self._ax_prev[1]) / (t - self._ax_prev[0])
+        self._ax_prev = (t, tw.linear.x)
+        var = float(m.twist.covariance[0])
+        return self.slip_meas.ratios(om, tw.linear.x, tw.linear.y - tw.angular.z * p_ref, tw.angular.z, df, ax=ax,
+                                     sigma_v=math.sqrt(var) if var > 0.0 and math.isfinite(var) else None)
 
     def _drain(self, max_callbacks: int = 200) -> None:
         """Run every callback that is already waiting, so odom/state/wheels are the newest frame. spin_once runs one
@@ -274,7 +313,8 @@ class AcRosEnv:
         return Obs(t=_stamp(m.header), x=m.pose.pose.position.x, y=m.pose.pose.position.y,
                    yaw=_yaw(m.pose.pose.orientation), vx=tw.linear.x, vy=tw.linear.y, yaw_rate=tw.angular.z,
                    gear=int(vs.gear) if vs else 1, rpm=float(vs.rpm) if vs else 0.0,
-                   slip_ratio=_finite(w.slip_ratio) if w else None,
+                   slip_ratio=(self._measured_slip(m) if self.slip_source == "measured" and self.est_topic is None
+                               else _finite(w.slip_ratio) if w else None),
                    slip_angle_deg=_finite(w.slip_angle_deg) if w else None,
                    wheel_load_n=_finite(w.load_n) if w else None,
                    steer_meas=self._steer_meas(vs))
