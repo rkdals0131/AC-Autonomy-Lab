@@ -18,7 +18,7 @@
     "shift_down_rpm": 4800.0
   },
   "sensors": {
-    "show_mounts_3d": true,
+    "show_mounts_3d": false,
     "imu": {
       "frame_id": "imu_link",
       "mount_pos_base_m": [0.62, 0.0, 0.28],
