@@ -297,8 +297,10 @@ class DynPlatform:
 
     def _stamp(self):
         from builtin_interfaces.msg import Time
-        sec = int(self.t_sim)
-        return Time(sec=sec, nanosec=int(round((self.t_sim - sec) * 1e9)) % 1000000000)
+        # split the rounded nanoseconds, not the float: t_sim just below a whole second (k / 60 in floats) used to
+        # give sec = n - 1 with nanosec 1e9 % 1e9 = 0, a stamp 1 s early once a second (laps off by up to 1 s)
+        sec, nanosec = divmod(int(round(self.t_sim * 1e9)), 1000000000)
+        return Time(sec=sec, nanosec=nanosec)
 
     def _publish(self, cmd) -> None:
         o, s, m = self.obs, self.env.s, self.env.model

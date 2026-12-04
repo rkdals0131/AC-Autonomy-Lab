@@ -709,6 +709,12 @@ class MpcDriver:
         if self.stop_mode or (self.mode == "launch" and o.vx < self.params["mpc_v_on"]):
             cmd = trim_cmd
             log["mode"] = "stop" if self.stop_mode else "launch"
+            if self.stop_mode:      # the stop phase's braking curve (PathDriver.stop_speed)
+                ts = self.trim.state
+                log["v_ref"] = float(ts.v_target)
+                log["s"] = float(getattr(ts.proj, "s", float("nan")))
+                log["stop_line_s"] = float(getattr(self.trim.track, "stop_s", None) or float("nan"))
+                log["stop_margin"] = float(ts.stop_plan[1]) if ts.stop_plan else float("nan")
         else:
             if self.mode == "launch":
                 self.mode, self.first = "mpc", True

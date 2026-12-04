@@ -147,7 +147,7 @@ class TrimDriver(PathDriver):
         st.v_target = v_t
         err = v_t - v
         if 0.0 < dt < 0.2:
-            st.integ = min(max(st.integ + err * dt, -4.0), 4.0)
+            st.integ = min(max(st.integ + err * dt, -4.0), 0.0 if self.stop_mode else 4.0)
         u = min(p["kp_speed"] * err + self.KI_SPEED * st.integ, u_max)
         thr_t, brk_t = (min(u, 1.0), 0.0) if u >= 0.0 else (0.0, min(-u, 1.0))
         if not self.stop_mode:

@@ -316,9 +316,19 @@ class PreparedPath:
                 setattr(d, k, v)
         for k, c in self.sub_copy.items():
             sub, snap = getattr(d, k), self.sub_snap[k]
+            old_track = getattr(sub, "track", None)
             for kk, v in vars(c).items():
                 if kk not in snap or v is not snap[kk]:
                     setattr(sub, kk, v)
+            # a sub-driver's projection hint (its state, shared with the copy) by arc length as well: the old path's
+            # index put its search window metres off on the new path (the stop phase braked early, then crept on
+            # past the skidpad's stop line; G1, docs/10 13.12)
+            st = getattr(sub, "state", None)
+            new_track = getattr(sub, "track", None)
+            if (st is not None and getattr(st, "hint", None) is not None and new_track is not old_track
+                    and hasattr(old_track, "s") and hasattr(new_track, "s")):
+                s_old = float(old_track.s[min(int(st.hint), len(old_track.s) - 1)])
+                st.hint = int(min(np.searchsorted(new_track.s, s_old), new_track.n - 1))
         if hint is not None and old_path is not None and hasattr(old_path, "s"):
             s_old = float(old_path.s[min(int(hint), len(old_path.s) - 1)])
             d.hint = int(min(np.searchsorted(self.path.s, s_old), self.path.n - 1))
@@ -602,8 +612,9 @@ class RemoteRefit(LiveRefit):
             self.t_first = o.t
         p = self.client.newer(self.seq)
         # hold_s: the payloads that came while the drivers were built wait until the launch is under way (the swap
-        # work shares the GIL with the controller; the newest payload is taken)
-        if (p is not None and self.job is None and not self.inner.stop_mode and o.t - self.t_first >= self.hold_s):
+        # work shares the GIL with the controller; the newest payload is taken). Also in the stop phase: a skidpad's
+        # exit-lane end (the stop line) enters the map only as the car drives towards it (G1, docs/10 13.12)
+        if p is not None and self.job is None and o.t - self.t_first >= self.hold_s:
             self.seq = p["seq"]
             self._launch_payload(p)
         return self.inner.act(o)

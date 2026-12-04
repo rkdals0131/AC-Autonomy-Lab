@@ -21,8 +21,8 @@ After the last timed crossing the score is decided, but the run is not over (art
 the designated area behind the finish line, then AS Finished): the car follows the route out through the exit lane
 and brakes to a standstill in the stop area. The user's rule: the car's nose must not pass the last cone of the
 exit straight's cone lane. Stop area (`SkidpadGeometry.stop_area`): along the exit axis from the finish marker M5 to
-that stop line, the farthest exit-lane cone pair (each side's row walked from the rings with gaps <= EXIT_GAP_M; the
-nearer of the two sides' ends); from the course's cones, i.e. on the car the cones the course node mapped. When no
+that stop line, the last exit-lane cone pair (each side's row walked from the rings with gaps <= EXIT_GAP_M; the
+farther of the two sides' ends: a pair's cones stand at the same distance, and the map may lack some of one side); from the course's cones, i.e. on the car the cones the course node mapped. When no
 exit-lane cone lies more than STOP_MIN_M past M5 (FSK: the lane cones stop at M5; skidpad_std: none) the area is
 STOP_FALLBACK_M past M5 (a documented assumption: the KSAE layout figure is not in our documents; measure the real
 area on site). route.stop_s is where the nose (vehicle.front_m, from the spec) reaches the stop line. The timer's
@@ -55,7 +55,8 @@ from driver import Obs, VehicleInfo
 from route import Route, RouteBuilder, clothoid_end
 from track import TRACKS_DIR, wrap_pi
 
-EXIT_GAP_M = 6.0           # exit-lane cones further apart than this along the axis end the lane
+EXIT_GAP_M = 10.0          # exit-lane cones further apart than this along the axis end the lane (KSAE / FSK lanes
+                           # space them 3 m; DynEnv mock 2026-12-04: the map lacked up to two cones of a side)
 STOP_MIN_M = 0.5           # exit-lane cones ending less than this past the finish marker: no stop area from them
                            # (any row past it counts, also a partly seen one: a short area stops the car early,
                            # the fallback could run it past a real lane end)
@@ -110,7 +111,7 @@ class SkidpadGeometry:
         """Distance along the driving direction from the crossing to the farthest cone pair of the exit lane: cones
         off both rings (by more than `slack`), within the lane half width + lat_slack of the axis (the half width may
         be a prior's, the mapped axis a little off), past the crossing; each side's row unbroken (gaps <= EXIT_GAP_M)
-        from the rings; the nearer of the two sides' ends (one side only: that side's). None without such cones."""
+        from the rings; the farther of the two sides' ends. None without such cones."""
         c = np.asarray(self.cones_xy, float).reshape(-1, 2)
         if not len(c):
             return None
@@ -130,7 +131,7 @@ class SkidpadGeometry:
                 end = prev = float(a)
             if end is not None:
                 ends.append(end)
-        return min(ends) if ends else None
+        return max(ends) if ends else None
 
     def stop_area(self) -> tuple[float, float, str]:
         """(start, end, source) of the stop area along the driving direction from the crossing: from the finish

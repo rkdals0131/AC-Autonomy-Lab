@@ -143,7 +143,7 @@ class FrameRecorder:
         np.savez_compressed(self.dir / fname, **arr)
         keep = ("status", "reason", "cost", "record_s", "record_rule", "lap_times", "timed_sum", "laps4",
                 "total_time", "progress_m", "v_max", "lat_acc_max", "off_course", "predicted_s", "stop_m", "stopped",
-                "stop_area", "post_issue")
+                "stop_area", "crossings", "post_issue")
         summ = {k: result[k] for k in keep if k in result}
         if "cones_hit" in result:
             summ["cones"] = len(result["cones_hit"])

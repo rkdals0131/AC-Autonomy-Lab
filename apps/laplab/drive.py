@@ -671,7 +671,7 @@ def _run(args, cands, ros: bool) -> int:
             res.pop("traj_fields", None)
             row = {"episode": k, "seed": seed, **{x: res.get(x) for x in ("status", "reason", "cost", "record_s",
                                                                           "record_rule", "lap_times", "timed_sum",
-                                                                          "stopped", "stop_area",
+                                                                          "stopped", "stop_area", "crossings", "laps4",
                                                                           "progress_m", "attempts", "as_state",
                                                                           "frames_skipped", "state_est",
                                                                           "slip", "prepare", "cmd_gaps")},

@@ -751,6 +751,9 @@ def main(argv: list[str] | None = None) -> int:
                 car = SimCarBridge(mon)
                 marks["dsms"] = car.dsms(True)
                 mon.spin(1.0)
+                end = time.monotonic() + 5.0    # the press is meant for CHECK: under load the DSMS edge can take > 1 s
+                while mon.state() != "CHECK" and time.monotonic() < end and not early_exit():
+                    mon.spin(0.1)
                 marks["early_go"] = car.go()            # the start button before the mission and RTAD: no effect
                 mon.spin(1.0)
             if a.mission:

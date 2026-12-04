@@ -258,11 +258,12 @@ class PathDriver:
     # as an acceleration (mu_eff x the model's limit, m/s^2), mu_hat, mu_sd, k; None: route.stop_decel and the
     # prior's relative sd (0.2, k 1.5)
     stop_grip: tuple[float, float, float, float] | None = None
+    STOP_CREEP_MPS, STOP_CREEP_U = 3.0, 0.15
 
     def stop_speed(self, s: float, v: float) -> tuple[float, float]:
         """Stop phase: (speed target, upper bound of the pedal command u). Without a stop line on the route: zero
         and at least 0.6 brake. With one (route.stop_s, e.g. where the nose reaches the skidpad's last exit cone):
-        the car never accelerates (u <= 0) and the target follows a braking curve at
+        no throttle (u <= 0; below STOP_CREEP_MPS at most STOP_CREEP_U) and the target follows a braking curve at
         a = min(route.stop_decel, route.stop_grip_frac * planned grip acceleration) to the line minus a margin, fixed when the
         stop phase starts at speed v0: the braking distance's uncertainty at the grip in use,
         k * (sd / mu_hat) * v0^2 / (2 a) (the decel the brakes get scales with the grip), plus route.stop_pos_tol."""
@@ -278,8 +279,12 @@ class PathDriver:
                 a = max(min(a, float(frac) * float(a_grip)), 1.0)
             margin = k * (sd / max(mu_hat, 0.2)) * v * v / (2.0 * a) + float(getattr(trk, "stop_pos_tol", 0.0) or 0.0)
             st.stop_plan = (a, margin)
+            st.integ = 0.0          # no speed-PI memory from driving into the stop
         a, margin = st.stop_plan
-        return math.sqrt(2.0 * a * max(float(s_stop) - margin - s - v * p["t_preview"], 0.0)), 0.0
+        # pedal bound: no throttle while braking down to the line; below STOP_CREEP_MPS a little, so a stop line
+        # that a refit moved further (more of the exit lane mapped) is approached instead of crept towards
+        u_max = self.STOP_CREEP_U if v < self.STOP_CREEP_MPS else 0.0
+        return math.sqrt(2.0 * a * max(float(s_stop) - margin - s - v * p["t_preview"], 0.0)), u_max
 
     def predicted_time(self) -> float:
         v = np.maximum(self.profile, 0.5)
@@ -315,7 +320,8 @@ class PathDriver:
         st.last_t = o.t
         err = v_t - v
         if 0.0 < dt < 0.2:
-            st.integ = min(max(st.integ + err * dt, -4.0), 4.0)
+            # stop phase: no positive integral (it held the brake off past the line after a slow approach)
+            st.integ = min(max(st.integ + err * dt, -4.0), 0.0 if self.stop_mode else 4.0)
         u = p["kp_speed"] * err + self.KI_SPEED * st.integ
         u = min(u, u_max)
         throttle, brake = (min(u, 1.0), 0.0) if u >= 0.0 else (0.0, min(-u, 1.0))
