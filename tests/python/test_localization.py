@@ -122,8 +122,10 @@ def _stream_run(event: str):
 
 @unittest.skipIf(not HAVE_ROS, "needs the ROS environment with ac_msgs built (pixi run build)")
 class LocalizationNode(unittest.TestCase):
-    """The node on its own graph (the inherited ROS_DOMAIN_ID, UDP only: no shared-memory segments), fed a
-    streamed accel run with 2 s standing at the start, as on the start line."""
+    """The node on its own graph (a private ROS domain and namespaced topics, never the game's; UDP only: no
+    shared-memory segments), fed a streamed accel run with 2 s standing at the start, as on the start line."""
+
+    DOMAIN = "86"
 
     def _run_node(self, package: str, event: str) -> tuple[list, dict]:
         import rclpy
@@ -140,13 +142,16 @@ class LocalizationNode(unittest.TestCase):
                  for k in range(120)]
         frames = [(f[0] + 10.0, *f[1:]) for f in stand + frames]     # stamps > 0
         scans = {t + 10.0: v for t, v in scans.items()}
-        env = {**os.environ, "FASTDDS_BUILTIN_TRANSPORTS": "UDPv4"}
-        os.environ["FASTDDS_BUILTIN_TRANSPORTS"] = "UDPv4"
+        iso = {"FASTDDS_BUILTIN_TRANSPORTS": "UDPv4", "ROS_DOMAIN_ID": self.DOMAIN}
+        env = {**os.environ, **iso}
+        saved = {k: os.environ.get(k) for k in iso}
+        os.environ.update(iso)
         ns = f"/l1test{os.getpid()}"
         summary = Path(os.environ.get("TEMP", "/tmp")) / f"loc_node_{os.getpid()}_{package}.json"
         proc = subprocess.Popen([sys.executable, str(REPO / "apps" / "laplab" / "localization.py"), "node",
                                  "--package", package, "--est-model", "default", "--odom", f"{ns}/gt", "--cones", f"{ns}/cones",
-                                 "--out", f"{ns}{EST_ODOM}", "--seconds", "150", "--idle-exit", "2",
+                                 "--out", f"{ns}{EST_ODOM}", "--wheels", f"{ns}/wheels", "--vehicle-state", f"{ns}/vs",
+                                 "--course", f"{ns}/course", "--seconds", "150", "--idle-exit", "2",
                                  "--summary", str(summary)],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         got: dict[float, Odometry] = {}
@@ -157,10 +162,10 @@ class LocalizationNode(unittest.TestCase):
             latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                                  durability=DurabilityPolicy.TRANSIENT_LOCAL)
             p_odom = node.create_publisher(Odometry, f"{ns}/gt", rel)
-            p_w = node.create_publisher(WheelState, "/ac/wheels/state", rel)
-            p_vs = node.create_publisher(VehicleState, "/ac/vehicle/state", rel)
+            p_w = node.create_publisher(WheelState, f"{ns}/wheels", rel)
+            p_vs = node.create_publisher(VehicleState, f"{ns}/vs", rel)
             p_c = node.create_publisher(ConeArray, f"{ns}/cones", rel)
-            p_course = node.create_publisher(String, "/ac/perception/course", latched)
+            p_course = node.create_publisher(String, f"{ns}/course", latched)
             node.create_subscription(Odometry, f"{ns}{EST_ODOM}",
                                      lambda m: got.__setitem__(round(m.header.stamp.sec + m.header.stamp.nanosec
                                                                      * 1e-9, 4), m), rel)
@@ -204,6 +209,11 @@ class LocalizationNode(unittest.TestCase):
         finally:
             node.destroy_node()
             rclpy.shutdown()
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
             out, _ = proc.communicate(timeout=200)         # the node ends by itself (--idle-exit / --seconds)
         self.assertEqual(proc.returncode, 0, out)
         summ = json.loads(summary.read_text())

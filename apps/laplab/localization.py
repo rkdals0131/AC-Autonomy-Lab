@@ -1033,11 +1033,11 @@ def node_main(a) -> int:
             st["episode"] = None
 
     node.create_subscription(Odometry, a.odom, on_odom, rel)
-    node.create_subscription(WheelState, "/ac/wheels/state", on_wheels, rel)
-    node.create_subscription(VehicleState, "/ac/vehicle/state", on_vs, rel)
+    node.create_subscription(WheelState, a.wheels, on_wheels, rel)
+    node.create_subscription(VehicleState, a.vehicle_state, on_vs, rel)
     node.create_subscription(ConeArray, a.cones, on_cones, QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE))
-    node.create_subscription(String, "/ac/perception/course", on_course, latched)
-    node.create_subscription(String, "/ac/perception/course_cmd", on_cmd, QoSProfile(depth=20,
+    node.create_subscription(String, a.course, on_course, latched)
+    node.create_subscription(String, a.course + "_cmd", on_cmd, QoSProfile(depth=20,
                                                                                        reliability=ReliabilityPolicy.RELIABLE))
     node.get_logger().info(f"localization {spec.label}: {a.odom} -> {a.out}")
     t_end = time.monotonic() + a.seconds if a.seconds > 0 else math.inf
@@ -1149,6 +1149,9 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--est-model", default="", help="nominal DynEnv model JSON (geometry, wheel radius, tyres), or 'default' (the synthetic car)")
     n.add_argument("--odom", default="/ac/ground_truth/ego/odom", help="the truth the sensors are emulated from")
     n.add_argument("--cones", default="/ac/perception/cones")
+    n.add_argument("--wheels", default="/ac/wheels/state")
+    n.add_argument("--vehicle-state", default="/ac/vehicle/state")
+    n.add_argument("--course", default="/ac/perception/course", help="the course payload (and <course>_cmd)")
     n.add_argument("--out", default=EST_ODOM)
     n.add_argument("--follow-refits", action="store_true", help="landmarks follow every course refit (default: "
                    "the episode's first course only, no map-localization loop)")
