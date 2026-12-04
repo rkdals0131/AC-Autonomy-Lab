@@ -16,9 +16,11 @@ environments:
     packages:
       win-64-cuda:
       - conda: https://prefix.dev/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
+      - conda: https://prefix.dev/conda-forge/noarch/alembic-1.20.1-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/argcomplete-3.8.0-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/ca-certificates-2026.11.20-h4c7d964_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/catkin_pkg-1.1.1-pyhd8ed1ab_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/cloudpickle-3.1.3-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/colcon-cmake-0.2.30-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/colcon-core-0.21.3-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/colcon-defaults-0.2.9-pyhd8ed1ab_1.conda
@@ -37,6 +39,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/colcon-test-result-0.3.8-pyhd8ed1ab_1.conda
       - conda: https://prefix.dev/conda-forge/noarch/colorama-0.4.6-pyhd8ed1ab_1.conda
       - conda: https://prefix.dev/conda-forge/noarch/coloredlogs-15.0.1-pyhd8ed1ab_4.conda
+      - conda: https://prefix.dev/conda-forge/noarch/colorlog-6.12.0-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/compiler-rt21_win-64-21.1.8-h49e36cd_2.conda
       - conda: https://prefix.dev/conda-forge/noarch/compiler-rt_win-64-21.1.8-h57928b3_2.conda
       - conda: https://prefix.dev/conda-forge/noarch/cpython-3.14.10-py314hd8ed1ab_101.conda
@@ -70,13 +73,17 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/importlib_resources-7.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/iniconfig-2.3.1-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/jinja2-3.1.6-pyhcf101f3_1.conda
+      - conda: https://prefix.dev/conda-forge/noarch/joblib-1.6.0-pyhcf101f3_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/lark-parser-0.12.0-pyhd8ed1ab_1.conda
+      - conda: https://prefix.dev/conda-forge/noarch/mako-1.4.3-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/mccabe-0.7.0-pyhd8ed1ab_1.conda
       - conda: https://prefix.dev/conda-forge/noarch/mpmath-1.4.1-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/munkres-1.1.4-pyhd8ed1ab_1.conda
+      - conda: https://prefix.dev/conda-forge/noarch/narwhals-2.30.0-pyh5ded981_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/networkx-3.7-pyhc364b38_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/onnx-ir-1.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/onnxscript-0.7.2-pyhd8ed1ab_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/optuna-5.1.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/packaging-26.4-pyhc364b38_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/pathspec-1.1.1-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/pluggy-1.7.0-pyh5ded981_0.conda
@@ -103,7 +110,9 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/setuptools-79.0.1-pyhff2d567_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/snowballstemmer-3.1.1-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/sympy-1.14.0-pyh04b8f61_6.conda
+      - conda: https://prefix.dev/conda-forge/noarch/threadpoolctl-3.8.0-pyhc455866_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/tomli-2.5.0-pyh5ded981_0.conda
+      - conda: https://prefix.dev/conda-forge/noarch/tqdm-4.70.1-pyh6be1c34_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/typing-extensions-4.16.0-h69aa097_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/typing_extensions-4.16.0-pyhcf101f3_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
@@ -281,9 +290,11 @@ environments:
       - conda: https://prefix.dev/conda-forge/win-64/qhull-2020.2-h47c9fd8_6.conda
       - conda: https://prefix.dev/conda-forge/win-64/qt6-main-6.11.0-pl5321hfcac499_4.conda
       - conda: https://prefix.dev/conda-forge/win-64/rapidjson-1.1.0.post20250205-he7359fe_1.conda
+      - conda: https://prefix.dev/conda-forge/win-64/scikit-learn-1.9.1-np2py314h1b5b07a_1.conda
       - conda: https://prefix.dev/conda-forge/win-64/scipy-1.18.1-py314h8c99b21_4.conda
       - conda: https://prefix.dev/conda-forge/win-64/sleef-3.9.0-ha05730b_1.conda
       - conda: https://prefix.dev/conda-forge/win-64/spdlog-1.17.0-hd227c35_2.conda
+      - conda: https://prefix.dev/conda-forge/win-64/sqlalchemy-2.1.9-py314hc5dbbe4_0.conda
       - conda: https://prefix.dev/conda-forge/win-64/sqlite-3.54.1-hdb435a2_101.conda
       - conda: https://prefix.dev/conda-forge/win-64/tbb-2023.2.0-hdd624b6_0.conda
       - conda: https://prefix.dev/conda-forge/win-64/tcm-1.6.0-hdd624b6_0.conda
@@ -550,6 +561,22 @@ packages:
   run_exports: {}
   size: 8144
   timestamp: 1784221492234
+- conda: https://prefix.dev/conda-forge/noarch/alembic-1.20.1-pyh5ded981_0.conda
+  sha256: ff3e75c22510b4d3728d50943d41f2429022f8c2c525a51e5244c2df162ccc1b
+  md5: 3533ebb7cc0d99c1dda5b96c5590cd76
+  depends:
+  - python >=3.11
+  - sqlalchemy >=2.0
+  - mako
+  - typing_extensions >=4.12
+  - python
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/alembic?source=hash-mapping
+  run_exports: {}
+  size: 189489
+  timestamp: 1792660422368
 - conda: https://prefix.dev/conda-forge/noarch/argcomplete-3.8.0-pyh5ded981_0.conda
   sha256: 5a190fe3b0560426d7ad99d9c436468407f924e0b8a2948adeaaa10ef9d0f1cc
   md5: 6a707db1d8274daa74faf2174443baf8
@@ -590,6 +617,19 @@ packages:
   run_exports: {}
   size: 54898
   timestamp: 1788990651726
+- conda: https://prefix.dev/conda-forge/noarch/cloudpickle-3.1.3-pyh5ded981_0.conda
+  sha256: fc24ea87a1b11d52403201eab7b90be48d57196fd373adc9c4bbce6e3fe689b5
+  md5: ace8fcab8fce1b26619fdfaaf0864512
+  depends:
+  - python >=3.11
+  - python
+  license: BSD-3-Clause
+  license_family: BSD
+  purls:
+  - pkg:pypi/cloudpickle?source=compressed-mapping
+  run_exports: {}
+  size: 27601
+  timestamp: 1795162952370
 - conda: https://prefix.dev/conda-forge/noarch/colcon-cmake-0.2.30-pyhd8ed1ab_0.conda
   sha256: 559ce6316dc52cd6d1874825a64da88d3b6d3c3472b6c2f3077e2b22c9417c08
   md5: 01fb794eff29e9b0011f6bc5ab9c39d4
@@ -844,6 +884,20 @@ packages:
   run_exports: {}
   size: 43758
   timestamp: 1733928076798
+- conda: https://prefix.dev/conda-forge/noarch/colorlog-6.12.0-pyh5ded981_0.conda
+  sha256: 67f5dcd3658780d295017b26fd63e7d65f16991577b62f9faa6e8407be31e35d
+  md5: 553caf5c945a297d457417926e8f9c01
+  depends:
+  - python >=3.11
+  - colorama
+  - python
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/colorlog?source=compressed-mapping
+  run_exports: {}
+  size: 17190
+  timestamp: 1790490639025
 - conda: https://prefix.dev/conda-forge/noarch/compiler-rt21_win-64-21.1.8-h49e36cd_2.conda
   sha256: 1d4928e72004b0a3c2d6c718917ca501e5221c4921da67c80a6ab8f19a29a1dd
   md5: 979d216318a101685c698774a661c8db
@@ -1257,6 +1311,20 @@ packages:
   run_exports: {}
   size: 120685
   timestamp: 1764517220861
+- conda: https://prefix.dev/conda-forge/noarch/joblib-1.6.0-pyhcf101f3_0.conda
+  sha256: 96b76ace583404ce4fbc234baa6cdb3de485887913104d4ac51994f9b6656696
+  md5: 4ebc70ef1af2e21cdc8edb1bfa1ec28d
+  depends:
+  - python >=3.10
+  - cloudpickle >=3.0
+  - python
+  license: BSD-3-Clause
+  license_family: BSD
+  purls:
+  - pkg:pypi/joblib?source=compressed-mapping
+  run_exports: {}
+  size: 228858
+  timestamp: 1788177170105
 - conda: https://prefix.dev/conda-forge/noarch/lark-parser-0.12.0-pyhd8ed1ab_1.conda
   sha256: 7f1ad9630a87005a90099ad3ff883ac7a3fe5e85b9eb232d1f8ad0a670059cca
   md5: 222dd97cb2d5da1638de5077da60712f
@@ -1269,6 +1337,21 @@ packages:
   run_exports: {}
   size: 86134
   timestamp: 1725742423890
+- conda: https://prefix.dev/conda-forge/noarch/mako-1.4.3-pyh5ded981_0.conda
+  sha256: f89fc2b924dd682b071921dbf6475ed2e39ddfda9bae84054b0634fe98b133ef
+  md5: 0d84bee9b44deacb36e520634446146b
+  depends:
+  - python >=3.11
+  - importlib-metadata
+  - markupsafe >=0.9.2
+  - python
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/mako?source=compressed-mapping
+  run_exports: {}
+  size: 73564
+  timestamp: 1790227566175
 - conda: https://prefix.dev/conda-forge/noarch/mccabe-0.7.0-pyhd8ed1ab_1.conda
   sha256: 9b0037171dad0100f0296699a11ae7d355237b55f42f9094aebc0f41512d96a1
   md5: 827064ddfe0de2917fb29f1da4f8f533
@@ -1305,6 +1388,19 @@ packages:
   run_exports: {}
   size: 15851
   timestamp: 1749895533014
+- conda: https://prefix.dev/conda-forge/noarch/narwhals-2.30.0-pyh5ded981_0.conda
+  sha256: f74465a5d4971a1de66699bfa5910a331aad2348434d4196efd07a0a946508a6
+  md5: 567362eb38192e3d9fd9e0a2b3d890a1
+  depends:
+  - python >=3.11
+  - python
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/narwhals?source=compressed-mapping
+  run_exports: {}
+  size: 321664
+  timestamp: 1796061005053
 - conda: https://prefix.dev/conda-forge/noarch/networkx-3.7-pyhc364b38_0.conda
   sha256: 9458e13767779d5db48c035ba27a1af843fde5187d34c17b60076e18835e8637
   md5: ddc679d85e7c9c3738efd303b6580c69
@@ -1358,6 +1454,25 @@ packages:
   run_exports: {}
   size: 396887
   timestamp: 1788992033934
+- conda: https://prefix.dev/conda-forge/noarch/optuna-5.1.0-pyhd8ed1ab_0.conda
+  sha256: 2c095b58dec861ec0ba73a9c21e0ff76100a074a80669f3699961aa9632674db
+  md5: 1b59001efff6ad32b1a5043f77462ed8
+  depends:
+  - alembic >=1.5.0
+  - colorlog
+  - numpy
+  - packaging >=20.0
+  - python >=3.10
+  - pyyaml
+  - sqlalchemy >=1.4.2
+  - tqdm
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/optuna?source=hash-mapping
+  run_exports: {}
+  size: 276012
+  timestamp: 1794886674285
 - conda: https://prefix.dev/conda-forge/noarch/packaging-26.4-pyhc364b38_0.conda
   sha256: 168392f26ecbcf0156efa425ac730d19466ccffad55b15cb90b7f19683b18a31
   md5: df83250ef4f2a8c4ed3a3fea9f13f96f
@@ -1719,6 +1834,18 @@ packages:
   run_exports: {}
   size: 4626620
   timestamp: 1771952365446
+- conda: https://prefix.dev/conda-forge/noarch/threadpoolctl-3.8.0-pyhc455866_0.conda
+  sha256: 6dde58ec2e194419a7381622a3177fa9d4c424823e9c65b04b905892ce7d7779
+  md5: a84c9b62a40f5d6f1c07df8117ae770b
+  depends:
+  - python >=3.11
+  license: BSD-3-Clause
+  license_family: BSD
+  purls:
+  - pkg:pypi/threadpoolctl?source=compressed-mapping
+  run_exports: {}
+  size: 37101
+  timestamp: 1794307004320
 - conda: https://prefix.dev/conda-forge/noarch/tomli-2.5.0-pyh5ded981_0.conda
   sha256: 93b6f517fb7adff00b62be02b798d384a1b34d0e368fdb576fb248bcb3bb9ec7
   md5: 36d6a162326c52d6339c8b606f43932d
@@ -1732,6 +1859,23 @@ packages:
   run_exports: {}
   size: 21687
   timestamp: 1791394576814
+- conda: https://prefix.dev/conda-forge/noarch/tqdm-4.70.1-pyh6be1c34_0.conda
+  sha256: 8221a7b1cf63171db3a81fddd1d9e58502dc65c6938e64901c01815f63fe4210
+  md5: 09073bfb6fbb3e1c7d0528b4d91e9508
+  depends:
+  - python >=3.11
+  - colorama
+  - __win
+  - python
+  constrains:
+  - envwrap >=0.2
+  - ipywidgets >=6.0
+  license: MPL-2.0 and MIT
+  purls:
+  - pkg:pypi/tqdm?source=compressed-mapping
+  run_exports: {}
+  size: 95465
+  timestamp: 1789187329737
 - conda: https://prefix.dev/conda-forge/noarch/typing-extensions-4.16.0-h69aa097_0.conda
   sha256: b141933ece3518f6d7b75dfb59451e2f26b405a44c18e2518a83e9a02e09315c
   md5: c680b5747e8c4c8f23dca0bb7042a8fc
@@ -4739,6 +4883,28 @@ packages:
   run_exports: {}
   size: 153971
   timestamp: 1795512020143
+- conda: https://prefix.dev/conda-forge/win-64/scikit-learn-1.9.1-np2py314h1b5b07a_1.conda
+  sha256: c29dec24d13c46698654d25bc0292f8b6b0e17bdcc9e34f8a7f0825a44e8d37d
+  md5: 665afb2be5e486e4dd94c4fe5e48eb7a
+  depends:
+  - python
+  - numpy >=1.24.1
+  - scipy >=1.10.0
+  - joblib >=1.4.0
+  - threadpoolctl >=3.5.0
+  - narwhals >=2.0.1
+  - vc >=14.3,<15
+  - vc14_runtime >=14.44.35208
+  - ucrt >=10.0.20348.0
+  - python_abi 3.14.* *_cp314
+  - numpy >=1.25,<3
+  license: BSD-3-Clause
+  license_family: BSD
+  purls:
+  - pkg:pypi/scikit-learn?source=compressed-mapping
+  run_exports: {}
+  size: 9329293
+  timestamp: 1790072992279
 - conda: https://prefix.dev/conda-forge/win-64/scipy-1.18.1-py314h8c99b21_4.conda
   sha256: aeb7cbe5eda3543b7e0f9ea3378e697a07d59ca3b0b991904911d1ad4989da9f
   md5: a2f8c5aa1bf6b1bf7e8572499c301109
@@ -4791,6 +4957,23 @@ packages:
     - spdlog >=1.17.0,<1.18.0a0
   size: 174998
   timestamp: 1785924400857
+- conda: https://prefix.dev/conda-forge/win-64/sqlalchemy-2.1.9-py314hc5dbbe4_0.conda
+  sha256: 1d1ff4004764a2897094a15834c1dd4f83ceaaa11cc1c2fbffbb9347f06664ba
+  md5: 3aba7dd6f44baf4ae8aa8c111f4a087d
+  depends:
+  - python
+  - typing_extensions >=4.6.0
+  - vc >=14.3,<15
+  - vc14_runtime >=14.44.35208
+  - ucrt >=10.0.20348.0
+  - python_abi 3.14.* *_cp314
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/sqlalchemy?source=hash-mapping
+  run_exports: {}
+  size: 4425146
+  timestamp: 1794914042030
 - conda: https://prefix.dev/conda-forge/win-64/sqlite-3.54.1-hdb435a2_101.conda
   sha256: 85a65ea6663d9c52daaab3e6090429b716298add9b5f77f8b4d9640bf4074869
   md5: 28476a29e87ce5edb991774a687b5166
