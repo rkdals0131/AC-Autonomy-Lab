@@ -1,10 +1,5 @@
-// End-to-end test: mock_ac + ac_relay + experiment_runner with the tiny 2-maneuver plan.
-// Runs on ROS_DOMAIN_ID=73 and AC_AUTONOMY_SHM_NAMESPACE=e2e73 (set by CMake), so it never touches a
-// running Assetto Corsa: the in-game CSP app only uses the plain shared-memory names.
-//
-//  1. Nominal: both runs complete with teleport resets, runs.jsonl / status.json are written.
-//  2. Teleport missing in "CSP" (mock --simcmd-missing teleport): fallback to reset_to_track + transfer.
-//  3. Human takeover (mock --takeover-at-s): the plan pauses, no reset is attempted while paused.
+// End-to-end: mock_ac + ac_relay + experiment_runner with the tiny plan, on ROS_DOMAIN_ID=73 and shared-memory
+// namespace e2e73 (CMake); the in-game CSP app only uses the plain names.
 
 #include <gtest/gtest.h>
 
@@ -246,9 +241,7 @@ TEST_F(RunnerE2E, HumanTakeoverPausesPlanWithoutReset) {
 
     const auto runs = read_jsonl(stack.session_dir / "runs.jsonl");
     ASSERT_EQ(runs.size(), 1u);
-    // The injection time is wall-clock dependent: it can land during the excitation (run status
-    // "takeover") or after it completed, during RECOVER (status "ok": the excitation data is valid,
-    // and the takeover is noted as a post_issue). Either way the plan must pause.
+    // The wall-clock injection lands in EXCITE ("takeover") or in RECOVER ("ok" with a post_issue).
     const std::string run_status = runs[0].value("status", "");
     if (run_status == "ok") {
         EXPECT_NE(runs[0]["excite"].value("post_issue", "").find("USER_BRAKE"), std::string::npos) << runs[0].dump();

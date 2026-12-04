@@ -1,24 +1,11 @@
-"""Feature: the drive loop on Foxglove (apps/laplab/drive_viz.py, docs/20): the controller's internals, its MPC plan,
-its reference path and the course node's cone map on /ac/viz/..., as the Foxglove layout reads them.
+"""The drive loop on Foxglove (apps/laplab/drive_viz.py): `realcar_bringup.py --mock` on ROS domain 63 (skidpad
+mission), a listener here records /ac/viz/...
 
-`realcar_bringup.py --mock` runs the whole real-car stack on ROS domain 63 (set in-process, never the game's 43; the
-domain is checked from inside a node): dyn_platform.py (DynEnv plant), the AS node, the course node and drive.py (MPC +
-st estimator) on the skidpad mission. A listener node in this process, on the same domain, records the viz topics.
-
-1. Publisher on: the mission passes (every process up, the bringup's verdict), and
-   - /ac/viz/drive/debug arrives once per controller frame (>= 95 % of the frame log's rows, at the log's rate), and
-     every message carries the frame log's values of its frame (same t): grip, slack, solve time, status, TC, the
-     estimate, slip angles, the executed command; its event phase walks the skidpad (entry, right_1 ... left_2,
-     exit when the drive-out lasts a frame, stopping);
-   - /ac/viz/drive/plan: every plan has the MPC's horizon (N + 1 nodes), starts at the car and lies on the reference
-     path (/ac/viz/drive/ref, latched); every third frame while the MPC drives;
-   - /ac/viz/perception/map: the course node's /ac/perception/map as cylinders (same cones, colours, opacity from the
-     confidence), in the track's frame (median distance to a track cone < 0.2 m);
-   - the publishing adds < 0.5 ms per frame on average, the debug message alone < 1 ms (p99) (drive_viz.stats in
-     the run's results; the plan frames' tail is printed: it follows the machine's load).
-2. Publisher off (LAPLAB_DRIVE_VIZ=off): nothing on /ac/viz/drive/*, and the run with the publisher on has no more
-   missed solve deadlines (hung solves or solves past mpc_deadline_s) than this one.
-Takes about 8 min (two real-time missions). Skipped without DriveDebug in the ROS install or without the track.
+1. Publisher on: the mission passes; /ac/viz/drive/debug once per frame with the frame log's values and the event
+   phase; every /ac/viz/drive/plan has N + 1 nodes from the car on the reference path; /ac/viz/perception/map holds
+   the course node's cones in the track frame; publishing costs < 0.5 ms per frame (debug < 1 ms p99).
+2. Publisher off (LAPLAB_DRIVE_VIZ=off): nothing on /ac/viz/drive/*, and no fewer missed solve deadlines than on.
+About 8 min. Skipped without DriveDebug in the ROS install or without the track.
 """
 from __future__ import annotations
 

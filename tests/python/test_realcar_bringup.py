@@ -1,31 +1,11 @@
-"""Feature: the real-car stack runs on the contract topics only, without the game, under the autonomous-system state
-machine (docs/16 sections 2.2 / 2.3, contract v2).
+"""The real-car stack on the contract topics only, under the AS state machine: `realcar_bringup.py --mock` on ROS
+domain 54 (dyn_platform.py, AS node, course node, drive.py --platform realcar --as-gate), a sim car_bridge as the car.
 
-`realcar_bringup.py --mock` starts the platform on ROS_DOMAIN_ID 54 (set in-process: pixi's activation sets the
-game's 43; the domain is checked from inside a node): dyn_platform.py, the contract's platform topics from DynEnv
-physics on the proxy spec's model (wheel speeds, the relay's virtual cone detector, the drive lease), puts the car
-at the skidpad start (as people would), and runs the stack as on the car: the AS node (as_state.py), the
-course node (typed CourseEstimate) and drive.py --platform realcar --as-gate (MPC + st estimator on the proxy spec's
-model, grip store, no teleport, no game lock). A sim car_bridge plays the car's AS signals and the operators: DSMS on,
-a start-button press before any mission (must do nothing), the skidpad mission, the go once RTAD shows.
-
-- mission: OFF -> CHECK -> READY (>= 5 s of check) -> DRIVING (the go) -> FINISHED; never armed and no throttle
-  before the go; the skidpad finished with no cones, the course node's CourseEstimate (contract version, skidpad,
-  the track's layout) driven, commands in range, closed loop, MPC drove; FINISHED at standstill, disarmed, latched;
-  the stack nodes used contract topics only. The car drives out through the exit lane and stands inside the stop
-  area (nose behind the last exit-lane cone pair, rear past the finish, inside the lane); the grip posterior is learned on the untimed 1st right lap (sd <= 0.05 at the start of the timed 2nd lap),
-  and the KSAE record (2nd right + 2nd left lap) is clearly under what planning at 70 % of the model's grip (the
-  prior mu 1 - 1.5 x sd 0.2, never learned) would drive.
-- res: a RES press while the car drives (> 6 m/s) -> EMERGENCY within 0.3 s, full brake + zero throttle within
-  0.3 s and only that until the disarm, standstill within 6 s, EMERGENCY latched after the RES is released.
-- heartbeat: the course node stopped while the car drives -> EMERGENCY (heartbeat:perception_course) within the
-  heartbeat timeout + 0.5 s, the same braking.
-- load: the mission while LOAD_PROCS busy processes at normal priority compete for the CPU (other jobs on the car
-  computer / the dev PC; U1's game run lost the lease in the stop phase: K1, docs/16 section 2.2). The same mission
-  verdict (stopped in the area, FINISHED), no lease expiry on the platform, and every command within half the
-  lease of the one before (the drive loop's worst case, not its average).
-Every other process (the platform too) must stay up (a crash fails the run). Takes a few minutes per run (real
-time). Skipped where the ROS build has no AsState (an install from before contract v2) or the track is missing.
+- mission: OFF -> CHECK -> READY -> DRIVING -> FINISHED, no throttle before the go, no cones, stop in the area, grip
+  learned on the untimed lap, the KSAE record under the 70 %-grip plan.
+- res: EMERGENCY and full brake within 0.3 s, standstill within 6 s, latched. heartbeat: a stopped course node ->
+  EMERGENCY. load: LOAD_PROCS busy processes, same verdict, no lease expiry, commands within half the lease.
+Every process stays up. Skipped without AsState in the ROS build or without the track.
 """
 from __future__ import annotations
 

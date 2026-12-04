@@ -1,4 +1,4 @@
-"""Feature: one command from a vehicle spec to the stack's files and its acceptance (docs/15 section 9).
+"""One command from a vehicle spec to the stack's files and its acceptance (spec_stack.py).
 
 Runs `spec_stack.py` on the proxy spec (docs/profiles/fs_spec_example.json, invented numbers) with a small DR set:
 it must build the DynEnv model, the DR models, the MPC config, the actuator profile and the sensor fragment, pass

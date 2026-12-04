@@ -5,8 +5,7 @@
   * the read-only state-mapping reader on a mapping that does not exist;
   * the game watch (incidents, pause/resume decisions) with faked bridge headers;
   * REPORT.md generation from runs.jsonl / events.jsonl / status.json.
-The full mock stack (mock_ac + relay + runner + recorder) is covered by the colcon test
-supervisor_mock_smoke_test (ac_experiments).
+The full mock stack is the colcon test supervisor_mock_smoke_test (ac_experiments).
 """
 from __future__ import annotations
 

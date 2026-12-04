@@ -1,4 +1,4 @@
-"""W0 harness: corridors, the circuit trim driver, the frame recorder, shadow drivers, robust/bench candidates and
+"""Harness: corridors, the circuit trim driver, the frame recorder, shadow drivers, robust/bench candidates and
 the game lock. Synthetic only (DynEnv default_params, oval, skidpad_std, accel_std)."""
 from __future__ import annotations
 
@@ -161,8 +161,8 @@ class FactoryTest(unittest.TestCase):
                      "test_harness_w0:course_factory"):
             f = bench.make_factory(name)
             if name != "course":                                # 'course' needs the course
-                self.assertTrue(hasattr(f(p, veh, default_params()), "act"))     # old call sites: no course
-            self.assertTrue(hasattr(f(p, veh, default_params(), course=c), "act"))   # plan section 3.1
+                self.assertTrue(hasattr(f(p, veh, default_params()), "act"))     # without a course
+            self.assertTrue(hasattr(f(p, veh, default_params(), course=c), "act"))   # with the course
         d = bench.make_factory("test_harness_w0:course_factory")(p, veh, {}, course=c)
         self.assertIs(d.got_course, c)
 

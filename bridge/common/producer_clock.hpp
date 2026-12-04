@@ -1,20 +1,8 @@
 #pragma once
-// Maps the relay's host clock (Windows QPC in ns, ac_win::now_qpc_ns) onto the clock of the state
-// producer (the in-game CSP Lua app or mock_ac), so the host can stamp commands in a clock the
-// producer can compare with its own "now".
-//
-// Why: CSP Lua cannot call Win32 through ffi.C, so the in-game app has no QPC; its nowQpcNs() falls
-// back to os.preciseClock() * 1e9, whose origin is the AC process start (measured offset to host QPC:
-// 316763 s in lat_game2). A command stamped with host QPC therefore always looked like it came from
-// the future and the Lua command-age check was skipped / meaningless.
-//
-// Estimation: every new state frame carries the producer's write time (AcStateShm.qpc_ns). When the
-// host reads that frame at host time h, h - producer_ns = offset + read_lag with read_lag >= 0, so the
-// minimum over recent frames converges to the offset (error = smallest read lag, < 1 ms with the relay's
-// 1 ms poll). A sliding two-bucket minimum (window 1-2 s) tracks slow drift; a new producer session
-// (script reload, game restart, mock restart) resets the estimate because its clock origin may change.
-// Mapping a host time through offset + lag makes the stamp slightly OLDER than the true producer time,
-// so the producer's age check errs on the strict side by at most the read lag.
+// EXT(CSP): CSP Lua cannot call Win32 through ffi.C, so the in-game app has no QPC; its clock is
+// os.preciseClock() with the AC process start as origin. ProducerClock maps host QPC (ns) onto the producer's
+// clock: offset = minimum of (host read time - producer write stamp) over a two-bucket window (1-2 s), reset on a
+// new producer session. The read lag makes mapped stamps slightly older, so the producer's age check is strict.
 
 #include <cstdint>
 #include <limits>
@@ -81,9 +69,8 @@ private:
     uint64_t samples_ = 0;
 };
 
-// The producer-side rule (ac_autonomy_bridge.lua processDriveCommands, mock_ac): age of a command stamp
-// in the producer's own clock. A stamp clearly in the future means it was made for another clock domain
-// (e.g. before a script reload changed the clock origin): treat it as stale.
+// Producer-side age of a command stamp (ac_autonomy_bridge.lua, mock_ac). A stamp clearly in the future was made
+// for another clock origin (script reload) and counts as stale.
 constexpr double kStampFutureToleranceMs = 50.0;
 
 inline double stamp_age_ms(uint64_t producer_now_ns, uint64_t stamp_ns) {

@@ -66,7 +66,7 @@ def v2_params(res_file: str | None = None) -> dict:
 class TestCompatibility(unittest.TestCase):
     @pytest.mark.slow
     def test_v1_trajectory_unchanged(self):
-        """Regression: the /1 code path (default_params) gives the same trajectory as before format /2."""
+        """The /1 code path (default_params) gives the reference trajectory of format /1."""
         last = run(default_params())[-1, :6]
         ref = [86.6175867547329, 48.02810883527989, 1.2970436717014557, 12.997923022860036, -0.010637648660695878,
                -0.01058476152418471]

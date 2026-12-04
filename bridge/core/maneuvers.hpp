@@ -1,12 +1,7 @@
 #pragma once
 // Maneuver library + route/speed controller for unattended system-identification runs (rclcpp-free).
-//
-// Every maneuver runs in three phases driven by the experiment runner:
-//   PREP   : the RouteTracker holds the maneuver's prep speed on its route (or brings the car to a
-//            standstill for standstill starts); trim steer/throttle are averaged at the end of PREP.
-//   EXCITE : Maneuver::step() produces the actuator command (open-loop signal around the trim, optionally
-//            blended with a fraction of the route-tracking feedback so the car stays on the route).
-//   RECOVER: handled by the runner (brake to a stop, wheels straight).
+// PREP holds the prep speed on the route and averages the trim; EXCITE (Maneuver::step) adds the open-loop
+// signal around the trim; RECOVER belongs to the runner.
 
 #include "experiment_plan.hpp"
 

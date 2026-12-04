@@ -1,14 +1,10 @@
-"""The 20 Hz rotating LiDAR path as it runs on the car: raw sweep -> lidar_deskew.py (odometry pose history) ->
-perception_node.py --source lidar (ground removal, grid clustering, cone check) -> ConeArray, on an isolated ROS
-domain.
+"""The 20 Hz rotating LiDAR path on an isolated ROS domain: raw sweep -> lidar_deskew.py -> perception_node.py
+--source lidar -> ConeArray.
 
-The sweeps are an ideal rotating sensor (perception_sim.rotating_sweep: every column ray-cast from the car's pose at
-that column's time, 1024 columns / 50 ms, 32 rings, the front 180 deg) on two motions: Acceleration at 20 m/s and the
-Skidpad ring at 11 m/s, 1.2 rad/s. The odometry is the same trajectory at 100 Hz. Physics sets the bounds: during
-the 25 ms the sector takes the car moves 0.5 m (Accel) and turns 1.7 deg (Skidpad), so a cone's position in the
-undeskewed cloud is off by the sensor's motion between the cloud stamp and that cone's column time (d_pred, from
-the cone's azimuth). Deskewed: within the detector's own error (p95 8 cm). Not deskewed: the error is that motion
-(median err / d_pred > 0.6). Every node must stay up for the whole run and exit cleanly.
+Ideal rotating sweeps (perception_sim.rotating_sweep, 1024 columns / 50 ms, 32 rings, front 180 deg) at Acceleration
+20 m/s and on the Skidpad ring (11 m/s, 1.2 rad/s), odometry at 100 Hz. Deskewed cones are within the detector's error
+(p95 8 cm); undeskewed ones are off by the sensor motion to their column time (median err / d_pred > 0.6). Every node
+stays up and exits cleanly.
 """
 from __future__ import annotations
 

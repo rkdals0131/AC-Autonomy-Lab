@@ -61,10 +61,9 @@
 
 namespace {
 
-// Windows wakes timers only at the system timer resolution (default 15.6 ms), whatever period the
-// rclcpp wall timer asks for: the relay then saw a new game frame 0-16 ms late (lat_game2: observation
-// age median 9.1 ms, p90 15.3 ms). Request 1 ms for the lifetime of the process, and opt out of the
-// Windows 11 power throttling that may ignore the request for background processes.
+// EXT(Windows): timers wake only at the system timer resolution (default 15.6 ms), whatever the rclcpp
+// period. Request 1 ms for the process lifetime and opt out of the Windows 11 power throttling that may
+// ignore the request for background processes.
 class TimerResolutionGuard {
 public:
     explicit TimerResolutionGuard(UINT period_ms) : period_ms_(period_ms) {
@@ -280,10 +279,8 @@ public:
         publish_sensors_config_json();
         push_sensor_rig_to_shm(true);
 
-        // Poll the state mapping at poll_hz (default 1 kHz; needs the 1 ms timer resolution set in main)
-        // and publish a new game frame as soon as it is seen. publish_hz caps the publish rate: a frame
-        // that arrives sooner than 0.9/publish_hz after the last published one waits for a later poll
-        // (0.9: frame-time jitter at a game rate equal to publish_hz must not delay frames).
+        // Poll at poll_hz (needs the 1 ms timer resolution set in main) and publish a new frame when seen. A
+        // frame sooner than 0.9 / publish_hz after the last one waits for a later poll (0.9: game frame jitter).
         const auto poll_period = std::chrono::microseconds(
             static_cast<int64_t>(1e6 / std::clamp(poll_hz_, 50.0, 4000.0)));
         min_publish_interval_ns_ = publish_hz_ > 0.0 ? static_cast<uint64_t>(0.9e9 / publish_hz_) : 0;
@@ -543,7 +540,7 @@ private:
                                 {"time_field", "time"}, {"rings", lp.cfg.rings},
                                 {"min_elev_deg", lp.cfg.min_elev_deg}, {"max_elev_deg", lp.cfg.max_elev_deg}};
             if (lp.rot) {
-                // docs/17 section 11: stamp = revolution start, time = s after it; column c at azimuth
+                // stamp = revolution start, time = s after it; column c at azimuth
                 // 180 - c * 360 / columns_per_rev deg (clockwise from above), only [az_min_deg, az_max_deg]
                 e["model"] = "rotating_columns";
                 e["columns_per_rev"] = lp.cfg.columns_per_rev;
@@ -671,8 +668,8 @@ private:
             publish_sensors_config_json();
         }
 
-        // Track id as ac.getTrackFullID('-'): "<track>-<layout>" for tracks with layouts. The GT JSON is looked
-        // up under that id first, then under the bare track id (single-layout tracks, older JSON names).
+        // Track id as CSP ac.getTrackFullID('-'): "<track>-<layout>" for tracks with layouts. The GT JSON is looked
+        // up under that id first, then under the bare track id (single-layout tracks).
         const std::string layout = read_cstr(st.track_layout, sizeof(st.track_layout));
         const std::string full_id = layout.empty() ? track_id : track_id + "-" + layout;
         if (!track_id.empty() && full_id != requested_track_id_) {

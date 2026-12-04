@@ -4,10 +4,8 @@
   2 deg class LiDAR fits the skidpad from the staging point; with cones only seen to 9 m it cannot.
 - Rotating-sweep deskew: at the Accel end speed the detector with per-point time + odometry deskew keeps its
   precision; without the per-point time the detections fall apart.
-- Closed loop (bench, DynEnv, the shipped `lidar` table model): Skidpad needs cones seen to 12 m from the staging
-  point; at 10 m there is no course.
-- Single scan: the minimum LiDAR detects most cones at 8-12 m; with 1.4 deg columns it does not.
-"""
+- Closed loop (bench, `lidar` table model): Skidpad needs cones seen to 12 m from staging; at 10 m no course.
+- Single scan: the minimum LiDAR detects most cones at 8-12 m; with 1.4 deg columns it does not."""
 from __future__ import annotations
 
 import sys

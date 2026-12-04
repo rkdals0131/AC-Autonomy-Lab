@@ -4,9 +4,8 @@
 
 namespace ac_ipc {
 
-// Shared-memory ABI between in-game CSP Lua app (ac_autonomy_bridge) and Windows C++ ac_relay.
-// Every struct uses natural 8-byte alignment with fixed-width fields only (no bool) so MSVC x64
-// and LuaJIT FFI share identical byte layouts.
+// EXT(IPC-ABI): shared memory between the in-game CSP Lua app and ac_relay. Natural 8-byte alignment and
+// fixed-width fields only (no bool), so MSVC x64 and LuaJIT FFI lay the structs out identically.
 
 constexpr uint32_t kMagicState = 0x41434155u;    // 'ACAU'
 constexpr uint32_t kMagicControl = 0x41434354u;  // 'ACCT'
@@ -33,11 +32,8 @@ constexpr uint32_t kAxisSteer = 1u << 0;
 constexpr uint32_t kAxisPedals = 1u << 1;
 constexpr uint32_t kAxisGear = 1u << 2;
 
-// AcControlShm.cmd_flags
-// kCmdFlagStampProducerClock: sent_qpc_ns is in the PRODUCER's clock (the clock of AcStateShm.qpc_ns,
-// mapped by the relay from its QPC with ac_core::ProducerClock), not host QPC. The in-game Lua app has
-// no QPC (CSP blocks ffi.C), so only a stamp in its own clock can be aged. Without the bit (old relays)
-// the stamp is host QPC.
+// EXT(CSP): CSP blocks ffi.C, so the Lua app has no QPC. With this AcControlShm.cmd_flags bit sent_qpc_ns is in
+// the producer's clock (AcStateShm.qpc_ns, mapped by ac_core::ProducerClock); without it, host QPC.
 constexpr uint32_t kCmdFlagStampProducerClock = 1u << 0;
 
 // Disarm reasons
@@ -50,9 +46,7 @@ enum class DisarmReason : uint32_t {
     GamePaused = 5,
     HostDisarm = 6,
     ReplayMode = 7,
-    // The in-game bridge executed a sim command (teleport/reset/restart) and released the drive override.
-    // Latched against the epoch that was streaming at that moment, like takeover/panic, so a new arm
-    // (new epoch) is required afterwards. Not a human takeover.
+    // A sim command released the override; latched to the streaming epoch, so re-arming needs a new epoch.
     SimCommand = 8,
 };
 
@@ -97,10 +91,8 @@ struct AcCameraStreamSlot {
     float near_m;
     float far_m;
     uint32_t has_depth;
-    // Sim microseconds (paused_sim_time_us timeline) from the render of frame_id to this state publish. The app
-    // renders after publishing a frame's state, so a new frame first appears one game frame later; the relay
-    // stamps camera/depth/LiDAR with paused_sim_time_us - capture_age_us (the pose the frame was rendered at).
-    // 0 = same frame or an older app that did not fill it (was `reserved`, same layout).
+    // EXT(CSP): the app renders after publishing a frame's state, so a frame appears one game frame later.
+    // Sim us (paused_sim_time_us timeline) from the render of frame_id to this publish; 0 = same frame.
     uint32_t capture_age_us;
 };
 static_assert(sizeof(AcCameraStreamSlot) == 192, "AcCameraStreamSlot size must be 192 bytes");
@@ -251,13 +243,9 @@ static_assert(offsetof(AcOverlayShm, markers_ac) == 4128, "AcOverlayShm.markers_
 static_assert(offsetof(AcOverlayShm, seq_end) == 8224, "AcOverlayShm.seq_end offset mismatch");
 static_assert(sizeof(AcOverlayShm) == 8232, "AcOverlayShm total size mismatch");
 
-// ---------------------------------------------------------------------------------------------
-// Sim-command channel: Local\AC_Autonomy_SimCmd (separate mapping with its own magic/ABI so the
-// three structs above stay untouched). Two independent seqlock sections in one mapping:
-//   * request section: written only by the host (ac_relay / mock tooling), read by the Lua app;
-//   * ack section:     written only by the in-game Lua app (or mock_ac), read by the host.
-// The Lua app also publishes a capability probe (which CSP functions exist) in the ack section.
-// ---------------------------------------------------------------------------------------------
+// EXT(IPC-ABI): sim-command channel Local\AC_Autonomy_SimCmd, own magic/ABI. Two seqlock sections: the request
+// section is host-written (ac_relay / mock tooling), the ack section Lua-written (or mock_ac), with the capability
+// probe (which CSP functions exist).
 
 constexpr uint32_t kMagicSimCmdRequest = 0x41435351u;  // 'ACSQ'
 constexpr uint32_t kMagicSimCmdAck = 0x41435341u;      // 'ACSA'
@@ -300,8 +288,7 @@ constexpr uint32_t kSimApiPhysicsAllowed = 1u << 7;
 constexpr uint32_t kSimApiOnCarJumped = 1u << 8;
 constexpr uint32_t kSimApiOnSessionStart = 1u << 9;
 constexpr uint32_t kSimApiRestartAssettoCorsa = 1u << 10;
-// Not a CSP function: the app reads the request extension (initial velocity, SET_VELOCITY). An app without this
-// bit predates it and would ignore the velocity, so the host refuses velocity requests then.
+// Not a CSP function: the app reads AcSimCmdExtShm. Without this bit the host refuses velocity requests.
 constexpr uint32_t kSimApiRequestExtension = 1u << 11;
 
 struct AcSimCmdShm {
@@ -355,13 +342,9 @@ static_assert(offsetof(AcSimCmdShm, message) == 232, "AcSimCmdShm.message offset
 static_assert(offsetof(AcSimCmdShm, ack_seq_end) == 328, "AcSimCmdShm.ack_seq_end offset mismatch");
 static_assert(sizeof(AcSimCmdShm) == 336, "AcSimCmdShm total size mismatch");
 
-// ---------------------------------------------------------------------------------------------
-// Sim-command request extension: Local\AC_Autonomy_SimCmdExt (own magic/ABI). Request fields that do not fit
-// into AcSimCmdShm without moving its ack section, so a relay and an app of different versions keep working
-// (the old ones never open this mapping). The host writes it BEFORE the request it belongs to (same command_id)
-// and sets kSimReqFlagExtension in that request; the app reads it only then and requires the same command_id.
-// One seqlock, host-written, Lua-read.
-// ---------------------------------------------------------------------------------------------
+// EXT(IPC-ABI): request extension Local\AC_Autonomy_SimCmdExt (own magic/ABI), so AcSimCmdShm keeps its layout.
+// One seqlock, host-written, Lua-read. The host writes it before the request with the same command_id and sets
+// kSimReqFlagExtension there; the app reads it only then.
 
 constexpr uint32_t kMagicSimCmdExt = 0x41435358u;  // 'ACSX'
 constexpr uint32_t kSimCmdExtAbiVersion = 1u;

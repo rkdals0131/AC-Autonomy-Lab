@@ -1,4 +1,4 @@
-"""MpcDriver.set_path cost (A4): refs.path_profile / speed_profile_fast and refs.skidpad_corridor_fast must give
+"""MpcDriver.set_path cost: refs.path_profile / speed_profile_fast and refs.skidpad_corridor_fast must give
 the same values as driver.PathDriver._profile and SkidpadCourse.corridor. Synthetic courses only."""
 from __future__ import annotations
 

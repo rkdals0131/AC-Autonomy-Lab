@@ -69,8 +69,8 @@ class TestModelSt(unittest.TestCase):
         self.assertLess(steady_ay_max(self.st, 10.0, math.radians(2.0), math.radians(2.0)), ay)
 
     def test_speed_grip(self):
-        """kvy (A3): taken from the model's mu_y_v2 only with speed_grip; it raises the high-speed limit and the
-        lateral force in st_terms, and kvy = 0 leaves both unchanged."""
+        """kvy is taken from the model's mu_y_v2 only with speed_grip; it raises the high-speed limit and the
+        lateral force in st_terms, and kvy = 0 leaves both as they are."""
         dyn = dyn_defaults()
         for t in ("tyre_front", "tyre_rear"):
             dyn[t]["mu_y_v2"] = 2e-4
@@ -269,7 +269,7 @@ class TestDriverTiming(unittest.TestCase):
         self.assertIsNotNone(drv.steer_rate)
 
     def test_lag_state_and_speed_caps(self):
-        """A4: delta_a follows the command (model and driver estimate); rate cap; reachable speed target."""
+        """delta_a follows the command (model and driver estimate); rate cap; reachable speed target."""
         from mpc.refs import rate_cap
         st = initial_st(dyn_defaults())
         P = {**st.as_dict(), "w_lag": 1.0, "k_lag": 20.0}
@@ -305,7 +305,7 @@ class TestDriverTiming(unittest.TestCase):
 
     def test_shadow_takes_executed_command(self):
         env, course, path, drv = self._driver()
-        drv.params["mpc_exec_band"] = 0.0                  # exactly the executed command (13.10: within the band)
+        drv.params["mpc_exec_band"] = 0.0                  # exactly the executed command
         o = env.reset(*course.start_pose(path))
         drv.reset()
         drv.act(o)
@@ -318,8 +318,8 @@ class TestDriverTiming(unittest.TestCase):
         self.assertAlmostEqual(x0[7], drv.pedals.force(0.0, 0.4, max(o.vx, 0.0)), places=6)
 
     def test_exec_band(self):
-        """A4 13.10: with mpc_exec_band the plan's steering state is the own command within the band of the
-        executed one (noise is not integrated); the lag state follows the executed command; 0 = as before."""
+        """With mpc_exec_band the plan's steering state is the own command within the band of the executed one
+        (noise is not integrated); the lag state follows the executed command."""
         env, course, path, drv = self._driver()
         o = env.reset(*course.start_pose(path))
         drv.params["mpc_steer_tau"] = 0.1
@@ -352,7 +352,7 @@ class TestDriverTiming(unittest.TestCase):
 
 
 class TestSolverGuard(unittest.TestCase):
-    """A solve that does not return (HPIPM stalled on a NaN QP once) must not freeze the driver."""
+    """HPIPM can stall on a NaN QP and never return: such a solve must not freeze the driver."""
 
     def test_deadline_marks_dead(self):
         import time as _t
@@ -391,7 +391,7 @@ class TestSolverGuard(unittest.TestCase):
 
 
     def test_rearm_after_hang(self):
-        """A4: a spare swaps in after the hang, solves in shadow for mpc_rearm_s, then drives; at most mpc_rearm_max."""
+        """A spare swaps in after the hang, solves in shadow for mpc_rearm_s, then drives; at most mpc_rearm_max."""
         import mpc.driver as D
         dyn = dyn_defaults()
         env = DynEnv(dyn)
@@ -443,9 +443,8 @@ class TestOcpOval(unittest.TestCase):
         dyn = dyn_defaults()
         env = DynEnv(dyn)
         course = make_course("oval", env.vehicle, driver="trim")
-        # simulated solve timing (mpc_sim_timing, docs/10 section 15.10): the fallbacks are the plan's own, not the
-        # machine's load (a loaded run went over the share with time-budget fallbacks); the wall time of every solve
-        # is still checked against the watchdog deadline below
+        # simulated solve timing: the fallbacks depend on the plan, not the machine's load; the wall time of every
+        # solve is still checked against the watchdog deadline below
         p = {**default_params(), "mpc_sim_timing": 1.0}
         path = course.path(p)
         st = fit_st(dyn, seconds=4.0, validate=False)
@@ -461,7 +460,7 @@ class TestOcpOval(unittest.TestCase):
         self.assertLess(s["solve_ms_max"], SOLVE_DEADLINE_MAX_S * 1e3)     # no real deadline miss (wall time)
 
     def test_warm_up_neutral(self):
-        """A4 13.10: the cold-start warm-up (dummy solves, then a solver memory reset) leaves the commands unchanged."""
+        """The cold-start warm-up (dummy solves, then a solver memory reset) does not change the commands."""
         from mpc.driver import MpcDriver
         from mpc.ocp import MpcSolver
         cfg = MpcConfig()
@@ -493,7 +492,7 @@ class TestOcpOval(unittest.TestCase):
         np.testing.assert_array_equal(out[0], out[1])
 
     def test_hang_rearm_with_real_spare(self):
-        """A4: a real missed deadline (mpc_hang_at) on the own solver; the background spare takes over."""
+        """A real missed deadline (mpc_hang_at) on the own solver; the background spare takes over."""
         from mpc.driver import MpcDriver
         cfg = MpcConfig()
         dyn = dyn_defaults()
@@ -512,8 +511,8 @@ class TestOcpOval(unittest.TestCase):
         self.assertLess(s["fallback_share"], 0.15)            # ~0.08 alone; CPU load lengthens the shadow phase
 
     def test_transient_hang_revives_without_spare(self):
-        """F1: a solve that misses its deadline but comes back (a busy machine, not HPIPM stuck) gives the MPC back
-        after the shadow streak, with no spare (mpc_rearm_max 0) and nothing loaded; the trim drives meanwhile."""
+        """A solve that misses its deadline but comes back gives the MPC back after the shadow streak, with no spare
+        (mpc_rearm_max 0) and nothing loaded; the trim drives meanwhile."""
         from mpc.driver import MpcDriver
         cfg = MpcConfig()
         dyn = dyn_defaults()
@@ -544,7 +543,7 @@ if __name__ == "__main__":
 
 
 class TestRandEval(unittest.TestCase):
-    """randeval (A4): trackgen layouts written to a folder of their own load through make_course; the report
+    """randeval: trackgen layouts written to a folder of their own load through make_course; the report
     counts DNFs and cones per candidate. Synthetic layouts only (tools/trackgen), in a temporary folder."""
 
     def test_layouts_and_report(self):
@@ -568,7 +567,7 @@ class TestRandEval(unittest.TestCase):
         rows = [{"candidate": "a", "layout": "x", "condition": "nominal", "status": "ok", "time": 30.0, "cones": 0},
                 {"candidate": "a", "layout": "x", "condition": "grip", "status": "dnf", "reason": "off", "cones": 2}]
         self.assertIn("1 (50 %)", RE.report(rows))
-        c = RE.conditions()                    # bench conditions + P1's table detector (x2) with localization noise
+        c = RE.conditions()                    # bench conditions + the table detector (x2) with localization noise
         self.assertIn("nominal", c)
         self.assertTrue(c["real mid table2"]["perc"].startswith("table:") and c["real mid table2"]["perc"].endswith("*2"))
         self.assertEqual(c["real high table2"]["loc"], "high")

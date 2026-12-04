@@ -1,4 +1,4 @@
-"""perception.fit_skidpad layout prior (A4): synthetic skidpad_std only."""
+"""perception.fit_skidpad layout prior: synthetic skidpad_std only."""
 import math
 import sys
 from pathlib import Path
@@ -35,7 +35,7 @@ def test_sparse_or_misleading_map_falls_back_to_the_prior():
     geo, layout, pose = _setup()
     rng = np.random.default_rng(3)
     cones = geo.cones_xy
-    # a few near cones only, plus a decoy ring set one ring pitch further on (what fooled the open search)
+    # a few near cones only, plus a decoy ring set one ring pitch further on
     near = cones[cones[:, 1] < -2.0][::3]
     decoy = cones[cones[:, 1] > 2.0] + np.array([0.0, 12.0])
     xy = np.vstack([near, decoy]) + rng.normal(0.0, 0.1, (len(near) + len(decoy), 2))

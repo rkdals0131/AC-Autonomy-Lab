@@ -1,4 +1,4 @@
-"""P1 milestone 3: map-stage ghost handling (perception_map), the live cone consumer (perception_live) and the
+"""Map-stage ghost handling (perception_map), the live cone consumer (perception_live) and the
 real-time node's pipeline (perception_node), without ROS or game data."""
 from __future__ import annotations
 
@@ -259,7 +259,7 @@ class LocalClient(LV.CourseClient):
 
 def topic_round_trip(payload: dict) -> dict:
     """A payload as the driver receives it from /ac/perception/course: through ac_msgs/CourseEstimate when built,
-    else through the old JSON topic."""
+    else through the JSON topic."""
     import json
     import perception_course as PCo
     M, transport = PCo.course_messages("auto")

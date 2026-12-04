@@ -307,7 +307,7 @@ void test_depth_lidar_sweep_time_and_distortion() {
     cfg.horiz_samples = 91;
     cfg.scan_period_s = 0.1;
 
-    // Instantaneous scan: all times 0 (old behaviour)
+    // Instantaneous scan: all times 0
     ac_core::LidarMountConfig cfg0 = cfg;
     cfg0.scan_period_s = 0.0;
     for (const auto& p : ac_core::sample_lidar_from_depth(depth.data(), w, h, 70.0, cfg0, 1)) CHECK(p.time == 0.0f);
@@ -460,7 +460,7 @@ void test_path_follower_closed_loop_skidpad() {
 // Relay -> producer clock mapping used for command stamps (bridge/common/producer_clock.hpp).
 void test_producer_clock_and_stamp_age() {
     constexpr uint64_t kMs = 1000000ULL;
-    // Producer clock = host - 316763 s (the in-game Lua clock offset measured in lat_game2).
+    // Producer clock = host - 316763 s (an in-game Lua clock offset).
     const uint64_t offset = 316763ULL * 1000ULL * kMs;
     const uint64_t host0 = 400000ULL * 1000ULL * kMs;
     ac_core::ProducerClock pc;
@@ -486,7 +486,7 @@ void test_producer_clock_and_stamp_age() {
     CHECK(age >= 2.0 && age <= 2.4);
     // The same stamp seen 300 ms later is older than the 200 ms lease.
     CHECK(ac_core::stamp_age_ms(producer_now + 300 * kMs, stamp) > 200.0);
-    // The old bug: a host-QPC stamp compared with the producer clock looks 316763 s in the future.
+    // A host-QPC stamp compared with the producer clock looks 316763 s in the future.
     CHECK(std::isinf(ac_core::stamp_age_ms(producer_now, host_cmd)));
     // Small negative ages (estimate jitter) clamp to 0.
     CHECK(ac_core::stamp_age_ms(producer_now, producer_now + 10 * kMs) == 0.0);
@@ -507,10 +507,8 @@ void test_producer_clock_and_stamp_age() {
 }
 
 
-// The sim command's velocity (Local\AC_Autonomy_SimCmdExt) as host and producer exchange it: a request flagged
-// with the extension carries the body velocity of exactly its command id; a request without the flag (an old relay,
-// or a teleport without vx / vy) is a standing one even while the block of an earlier command is still in the
-// mapping; and the extension never moves the main request / ack layout an older app or relay reads.
+// Sim-command velocity (Local\AC_Autonomy_SimCmdExt): a flagged request gets the velocity of exactly its command id,
+// an unflagged one stands even while an earlier block is in the mapping, and the main layout does not move.
 void test_sim_command_velocity_extension() {
     ac_ipc::AcSimCmdShm shm{};
     ac_ipc::AcSimCmdExtShm ext_shm{};
@@ -549,17 +547,15 @@ void test_sim_command_velocity_extension() {
     ext_shm.seq_begin += 1;
     CHECK(!ac_win::read_simcmd_ext(&ext_shm, 7, gext));
 
-    // The main mapping is unchanged by the extension (old apps / relays keep reading it).
+    // The extension leaves the main mapping's layout and ABI version as they are.
     CHECK(sizeof(ac_ipc::AcSimCmdShm) == 336 && ac_ipc::kSimCmdAbiVersion == 1u);
     CHECK(std::string(ac_core::sim_command_name(static_cast<uint32_t>(ac_ipc::SimCommand::SetVelocity))) ==
           "SET_VELOCITY");
 }
 
-// The 20 Hz rotating LiDAR (RotatingLidar, the preset's lidar20 rig): a car at 20 m/s turning at 1.2 rad/s inside
-// a walled box, its two co-located depth cameras rendered every game frame (60 Hz with jitter and one dropped
-// frame). Every emitted point, moved into the world with the sensor's TRUE pose at its column time, must lie on a
-// wall: the scan is what a spinning sensor measures (real sweep distortion). With the pose of one instant instead
-// (no deskew) the walls smear by v x the column's time offset. Column times are c * T / 1024.
+// The 20 Hz RotatingLidar in a walled box at 20 m/s and 1.2 rad/s, cameras at 60 Hz with jitter and a dropped frame:
+// every point moved into the world with the sensor's true pose at its column time lies on a wall; with one instant's
+// pose the walls smear by v x the column's time offset.
 void test_rotating_lidar_sweep() {
     const std::filesystem::path root = AC_LAB_ROOT;
     ac_core::RigPreset rig{};

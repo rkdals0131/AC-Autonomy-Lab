@@ -1,21 +1,11 @@
-"""Feature: the live drive loop keeps the drive lease on a saturated machine whose process tamer lowers the priority
-class of the busy processes (docs/16 section 2.2, K2).
+"""The live drive loop keeps the 200 ms drive lease on a saturated machine whose process tamer lowers priority classes.
 
-The game runner (`recovery.py game`: the MPC drives the skidpad and a SET_VELOCITY kick puts the car in a slide in the
-second right lap, the drive staying armed) runs against the stand-in platform dyn_platform.py (DynEnv physics, the
-relay's topics and its 200 ms command lease) on ROS domain 67 (LOCALHOST, set for every process; never the game's
-43), with the default DDS transports (shared memory, as the game). The machine is saturated the way 4 workers can:
-LOAD_PROCS busy processes, the platform and the runner all pinned to LOAD_PROCS cores. A tamer thread plays Process
-Lasso's ProBalance (it lowers a busy process's class and later sets back the class it saw first): every 2 s it puts the
-runner and the platform in the idle class. In a lowered class the DDS threads that carry the frames and the commands
-fall below the batch work, while the loop's own threads stay time-critical: before the fix the frames stopped for a
-second (stale_ground_truth) or the commands for 2.4 s (disarm:TIMEOUT).
-
-Pass: both runs (ring_beta-10, ring_beta+15) finished in one attempt with the kick applied (OK), no lease expiry on
-the platform, every command within 100 ms of the one before (half the lease), the tamer's changes undone by the
-processes themselves (class restores > 0 in both), and every process up until the end (a crash fails the run).
-A few minutes (real time, MPC codegen once). Skipped without acados, the track, psutil or on a machine with fewer
-than LOAD_PROCS + 2 cores.
+`recovery.py game` (skidpad, SET_VELOCITY kick in the second right lap) runs against dyn_platform.py on ROS domain 67
+with shared-memory DDS; LOAD_PROCS busy processes share the pinned cores, and a tamer thread puts runner and platform
+in the idle class every 2 s, as Windows tools like Process Lasso's ProBalance do (DDS threads then fall below the batch
+work). Pass: both runs finish in one attempt with the kick, no lease expiry, every command within 100 ms of the one
+before, the processes restore their classes, nothing crashes. Skipped without acados, the track, psutil or
+LOAD_PROCS + 2 cores.
 """
 from __future__ import annotations
 

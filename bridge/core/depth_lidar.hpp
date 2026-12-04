@@ -30,12 +30,9 @@ LidarSweepContext make_sweep_context(const Vec3& mount_pos_base_m, const Vec3& m
                                      const Vec3& v_ref_base, const Vec3& r_ref_base, const Vec3& omega_base,
                                      bool has_twist = true);
 
-// Unproject a 32FC1 optical depth buffer (meters along camera optical +Z axis) into a
-// multi-ring 3D LiDAR point cloud in ROS FLU lidar_link (+x fwd, +y left, +z up).
-// cfg.scan_period_s > 0: each point gets the time of a sweep rotating from the left FOV edge to the right at
-// 360 deg per scan_period_s (t = 0 at the left edge = the cloud stamp); with a twist in ctx the point is moved
-// to where a sensor moving with that twist measures it at that time (the motion distortion of a real sweep;
-// a consumer deskews with its odometry). cfg.self_mask with ctx drops points inside the base_link box.
+// 32FC1 optical depth (m along optical +Z) -> multi-ring point cloud in FLU lidar_link.
+// scan_period_s > 0: point times of a left-to-right sweep (t = 0 = stamp), moved by the ctx twist (sweep
+// distortion). cfg.self_mask with ctx drops points inside the base_link box.
 std::vector<LidarPoint> sample_lidar_from_depth(
     const float* depth_m,
     uint32_t width,
@@ -63,12 +60,9 @@ struct RotatingScan {
     double max_residual_s = 0.0;     // max |column time - its frame's capture time|
 };
 
-// Rotating column LiDAR from the depth frames of co-located cameras (LidarMountConfig::columns_per_rev > 0):
-// columns at their real times, each column sampled from the depth frame nearest its time (frames pushed in
-// capture order, one push per game frame with every source camera's depth); the short residual between the column
-// time and its frame's capture time is applied with the sensor twist (first order, as sample_lidar_from_depth),
-// so the scan carries the motion distortion of a real sweep. Revolutions are phase-locked to the stamp clock
-// (revolution k starts at k * scan_period_s). Only revolutions seen from their first sector column on are emitted.
+// Rotating column LiDAR from the depth frames of co-located cameras (columns_per_rev > 0). Each column comes
+// from the frame nearest its time, the residual applied with the sensor twist; revolution k starts at
+// k * scan_period_s, and only revolutions seen from their first sector column are emitted.
 class RotatingLidar {
 public:
     // false (and *err) when a column of the sector has no camera that sees it.

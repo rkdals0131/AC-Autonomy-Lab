@@ -1,14 +1,5 @@
-// End-to-end ROS 2 test on isolated ROS_DOMAIN_ID=72:
-// Spawns mock_ac (FSK-2026-Skidpad, m17c) + ac_relay + baseline_driver_node (pose_source:=gnss_imu)
-// and verifies live IMU, RTK GNSS (35.292N, 126.574E), Wheel Odometry, Cone Detections, TF tree,
-// and closed-loop autonomous progress with bounded cross-track error.
-// Timing tests: relay publish latency (state write -> subscriber receive) against mock_ac at 60 Hz, and
-// the producer-clock command stamp (a stale command left in the control mapping is rejected by a
-// restarted producer that has no QPC, like the in-game Lua app; fresh commands are accepted).
-// Sim-command velocity: TELEPORT with vx / vy gives the car that body velocity (none by default), SET_VELOCITY
-// kicks it while the drive stays armed, and an app that predates the request extension is never sent one.
-// Executables come from this build's install prefix (AC_INSTALL_LIB), so an alternate
-// --install-base never runs (or needs) the binaries of the main install.
+// End-to-end ROS 2 tests on ROS_DOMAIN_ID=72: mock_ac + ac_relay (+ baseline_driver_node) on isolated shared
+// memory. Executables come from this build's install prefix (AC_INSTALL_LIB).
 
 #include <gtest/gtest.h>
 
@@ -97,7 +88,7 @@ struct ChildProc {
 
 std::filesystem::path install_lib() { return std::filesystem::path(AC_INSTALL_LIB); }
 
-// AC_E2E_RELAY_EXE overrides the relay under test (e.g. to measure an older build); default: this install.
+// AC_E2E_RELAY_EXE overrides the relay under test; default: this install.
 std::filesystem::path relay_exe_under_test() {
     if (const char* p = std::getenv("AC_E2E_RELAY_EXE"); p && *p) return p;
     return install_lib() / "ac_relay" / "ac_relay.exe";
@@ -277,11 +268,8 @@ bool have_relay_config() {
 
 }  // namespace
 
-// State written by the producer -> /ac/vehicle/state received here. The mock stamps every frame with
-// host QPC (AcStateShm.qpc_ns); at receive time the test reads the mapping and, if it still holds the
-// received frame (same sim time), age = receive QPC - qpc_ns. The mock writes at exactly 60 Hz
-// (--precise-rate, like the game's FPS limiter), so frames are not aligned with the system timer tick.
-// Before the 1 kHz poll + timeBeginPeriod(1) the relay woke every 15.6 ms (median ~8 ms); goal < 2 ms.
+// Producer state write -> /ac/vehicle/state receive: age = receive QPC - AcStateShm.qpc_ns while the mapping still
+// holds that frame. The mock writes at exactly 60 Hz (--precise-rate), off the system timer tick.
 TEST(AcRelayE2E, PublishLatencyAgainstMock) {
     if (!have_skidpad()) GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed";
     if (!have_relay_config()) GTEST_SKIP() << "bridge/config/bridge.local.json missing (pixi run configure)";
@@ -354,9 +342,8 @@ TEST(AcRelayE2E, PublishLatencyAgainstMock) {
     EXPECT_LT(med, 2.0);
 }
 
-// A command left in the control mapping must not drive a producer that starts (or reloads its script)
-// after the lease: the relay stamps commands in the producer's clock (cmd_flags), so a producer without
-// QPC (mock --lua-clock = the in-game Lua app) can age them. Fresh commands are accepted before and after.
+// A command left in the control mapping must not drive a producer without QPC (mock --lua-clock, like the in-game
+// app) that starts after the lease; fresh commands are accepted before and after.
 TEST(AcRelayE2E, StaleCommandRejectedFreshAccepted) {
     if (!have_skidpad()) GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed";
     if (!have_relay_config()) GTEST_SKIP() << "bridge/config/bridge.local.json missing (pixi run configure)";
@@ -498,9 +485,8 @@ TEST(AcRelayE2E, StaleCommandRejectedFreshAccepted) {
     rclcpp::shutdown();
 }
 
-// A car whose preset differs from the configured one (mock car ucm_2016, config preset fsk_e_m17c): the relay
-// auto-matches the preset and the camera / LiDAR rig follows it (publishers, /tf_static, sensors config), not
-// only the IMU / GNSS / virtual detector. The camera stamps are announced as capture time.
+// A car whose preset differs from the configured one: the relay auto-matches the preset and the camera / LiDAR rig
+// follows it (publishers, /tf_static, sensors config); camera stamps are announced as capture time.
 TEST(AcRelayE2E, RigFollowsAutoMatchedPreset) {
     if (!have_skidpad()) GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed";
     if (!have_relay_config()) GTEST_SKIP() << "bridge/config/bridge.local.json missing (pixi run configure)";
@@ -554,11 +540,8 @@ TEST(AcRelayE2E, RigFollowsAutoMatchedPreset) {
     rclcpp::shutdown();
 }
 
-// The velocity of a sim command reaches the producer (mock_ac, which executes it like sim_commands.lua) through the
-// relay: TELEPORT with vx / vy -> the first frames after the result move with it (the mock's lateral part decays,
-// tau 0.3 s), a TELEPORT without them stands still (the default, as before), SET_VELOCITY while armed changes the
-// velocity without a SIM_COMMAND disarm, and with an app that predates the extension the relay refuses a velocity
-// (it would be ignored) but still teleports.
+// Sim-command velocity through the relay: TELEPORT with vx / vy moves the car, without them it stands; SET_VELOCITY
+// while armed keeps the drive armed; an app without the request extension gets no velocity but still teleports.
 TEST(AcRelayE2E, SimCommandVelocity) {
     if (!have_skidpad()) GTEST_SKIP() << "tracks/FSK-2026-Skidpad.json not installed";
     if (!have_relay_config()) GTEST_SKIP() << "bridge/config/bridge.local.json missing (pixi run configure)";
@@ -690,7 +673,7 @@ TEST(AcRelayE2E, SimCommandVelocity) {
         EXPECT_GT(o.first.vy, 0.6 * v * std::sin(beta));                    // the lateral part decays (tau 0.3 s)
         EXPECT_LE(o.first.vy, v * std::sin(beta) + 1e-6);
 
-        // 2) The same TELEPORT without vx / vy: standing, as before.
+        // 2) The same TELEPORT without vx / vy: standing.
         o = send(SimCommand::Request::TELEPORT, 0.0, 0.0);
         ASSERT_TRUE(o.accepted) << o.message;
         EXPECT_EQ(o.res.result_name, "OK");

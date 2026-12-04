@@ -85,11 +85,9 @@ local latchedReason = ipc.DISARM_NONE
 -- Our brake command of the frame before last; physics may still be reporting it.
 local prevAppliedBrake = 0.0
 
--- Raw user steering for takeover detection. While our override is active, both
--- physics.getCarInputControls().steer and ac.getControllerSteerValue() report the overridden value
--- (verified in-game), so the device is read directly, as AC's controls.ini configures it.
--- Gamepads (INPUT_METHOD=X360) are supported; for wheels and keyboard this stays nil and steering
--- takeover is off (brake takeover and F11 still work).
+-- EXT(CSP): while our override is active, physics.getCarInputControls().steer and ac.getControllerSteerValue()
+-- report the overridden value, so the takeover check reads the device as AC's controls.ini configures it.
+-- Gamepads (INPUT_METHOD=X360) only; for wheels and keyboard this stays nil (brake and the F11 key still work).
 local userSteerSource = nil
 local function initUserSteerSource()
   local ok, cfg = pcall(ac.INIConfig.load, ac.getFolder(ac.FolderID.Cfg) .. '/controls.ini', ac.INIFormat.Default)
@@ -522,11 +520,9 @@ local function processDriveCommands(dt)
     latchedEpoch = nil -- a new arm request (different epoch) clears the latch
   end
 
-  -- Watchdog check: local arrival delta, and the age of the host's write stamp. The relay stamps
-  -- sent_qpc_ns in OUR clock (nowQpcNs, mapped from its QPC via our state qpc_ns) and sets
-  -- CMD_FLAG_STAMP_PRODUCER_CLOCK; CSP blocks ffi.C, so we have no QPC and an unflagged (host QPC)
-  -- stamp can only be aged when QPC works here. A stamp clearly in the future was made for another
-  -- clock origin (e.g. before a script reload): treat it as stale.
+  -- EXT(CSP): CSP blocks ffi.C, so there is no QPC here; the relay stamps sent_qpc_ns in our clock and sets
+  -- CMD_FLAG_STAMP_PRODUCER_CLOCK. An unflagged stamp is aged only when QPC works; a stamp clearly in the
+  -- future was made for another clock origin (script reload) and is stale.
   local ageMs = (nowLocal - lastCmdRecvTime) * 1000.0
   local stampOwnClock = bit.band(cmdFlags, ipc.CMD_FLAG_STAMP_PRODUCER_CLOCK) ~= 0
   if sentQpc > 0 and (stampOwnClock or qpcScaleToNs > 0.0) then
@@ -801,7 +797,7 @@ end
 function draw3D()
   if not car then return end
 
-  -- 1. Optional 3D visualization of configured sensor mounts on the car (verify with F5 orbit cam)
+  -- 1. Optional 3D visualization of configured sensor mounts on the car (verify with the F5 key orbit cam)
   if showSensorMounts3D then
     local basePos, fwd, left, up = computeCarBasis(car)
     render.debugArrow(basePos, basePos + fwd * 0.45, 0.05, rgbm(1, 0, 0, 1))

@@ -1,18 +1,7 @@
 #pragma once
-// Unattended experiment state machine (rclcpp-free, deterministic: time comes from the caller).
-//
-// Per run:  RESET -> ARM -> PREP -> EXCITE -> RECOVER -> DISARM -> result
-//   RESET  : sim command (fallback chain from the plan, e.g. teleport -> reset_to_track -> restart_session),
-//            wait for the in-game ack, settle at standstill, check the pose.
-//   ARM    : DriveControl arm (new epoch), stream standstill-brake commands until the bridge reports armed.
-//   PREP   : [TRANSFER along the track centerline if the reset did not leave the car on the route]
-//            then hold the maneuver's speed on its route (or stop for standstill starts), capture trim.
-//   EXCITE : Maneuver::step() with safety monitors (safe area, spin, overspeed, heading, route end).
-//   RECOVER: brake to a standstill, wheels straight (route-tracking at speed in normal recoveries).
-//   DISARM : DriveControl disarm, wait until the bridge reports disarmed, write the run result.
-// A human takeover (USER_BRAKE / USER_STEER / PANIC_F11) pauses the whole plan: no recovery commands,
-// no reset; only resume() continues. The ROS node (ac_experiments/experiment_runner) is a thin adapter
-// around this class; tests drive it with a simulated vehicle.
+// Unattended experiment state machine (rclcpp-free; time comes from the caller).
+// Per run: RESET -> ARM -> PREP -> EXCITE -> RECOVER -> DISARM -> result. A human takeover pauses the whole
+// plan (no recovery commands, no reset) until resume().
 
 #include "experiment_plan.hpp"
 #include "maneuvers.hpp"

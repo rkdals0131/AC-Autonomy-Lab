@@ -1,16 +1,6 @@
-// experiment_runner: unattended system-identification runs driven by a JSON plan.
-//
-// Thin ROS 2 adapter around the rclcpp-free ac_exp::ExperimentEngine (bridge/core/experiment_engine.*):
-//   inputs : /ac/ground_truth/ego/odom, /ac/vehicle/state, /ac/drive/state, /ac/sim/command_result,
-//            /ac/sim/capabilities, /ac/sensors/config, /ac/ground_truth/track_centerline
-//   outputs: /ac/drive/command, /ac/drive/control (arm/disarm), /ac/sim/command (resets),
-//            /ac/experiment/event (run/phase markers), /ac/experiment/status (JSON), /ac/overlay/path
-//   control: /ac/experiment/{pause,resume,stop} (std_srvs/Trigger)
-//   files  : <output_root>/<session>/{runs.jsonl, events.jsonl, status.json, plan.json, session.json}
-//
-// Usage: experiment_runner --ros-args -p plan:=experiments/plans/fsk_skidpad_lateral.json
-//          [-p session:=<name>] [-p output_root:=bridge/recordings/experiments]
-//          [-p start_paused:=false] [-p exit_when_done:=true]
+// experiment_runner: ROS 2 adapter around ac_exp::ExperimentEngine; writes runs.jsonl / events.jsonl / status.json
+// under <output_root>/<session>. Usage: experiment_runner --ros-args -p plan:=experiments/plans/<plan>.json
+//   [-p session:=<name>] [-p output_root:=bridge/recordings/experiments] [-p start_paused:=false] [-p exit_when_done:=true]
 
 #include "ac_ipc_layout.hpp"
 #include "experiment_engine.hpp"
@@ -374,9 +364,8 @@ private:
             });
             return;
         }
-        // Right after startup the relay's /ac/drive/command subscription may not have matched our
-        // publisher yet (DDS discovery): arming then lets the bridge's lease expire before the first
-        // command arrives. Hold the arm request (well inside the plan's arm timeout) until it matches.
+        // EXT(FastDDS): discovery may not have matched the relay's subscription yet; arming then would let the
+        // bridge lease expire before the first command. Hold the arm request until it matches.
         if (arm && pub_cmd_->get_subscription_count() == 0) {
             const double now = steady_s();
             if (arm_wait_token_ != token) {

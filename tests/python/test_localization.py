@@ -1,4 +1,4 @@
-"""localization.py (docs/07 section 8): the driving stack on state estimated from real-car sensors instead of GT.
+"""localization.py: the driving stack on state estimated from real-car sensors instead of GT.
 
 Feature tests on synthetic data only (DynEnv default_params, skidpad_std, accel_std):
   - bench: Skidpad and Accel driven on the estimate of each sensor package (RTK GNSS/INS, cone landmarks, dead
@@ -76,11 +76,9 @@ class EstimatedStateDriving(unittest.TestCase):
 
 
 class RecordedSkidpadAtTheLimit(unittest.TestCase):
-    """The cones package on a recorded Skidpad run as the game records it (localization.py replay): the car holds
-    more lateral force than the filter's tyre model (its grip is 15 % above the model's; the model is never exact),
-    the recorded body acceleration is that of the odometry's reference point (the simulator's body, not
-    base_link), and the cone detector's error grows with range and comes with its covariance. The estimate stays
-    on the ring and its velocities stay right."""
+    """The cones package on a recorded Skidpad run (localization.py replay): grip 15 % above the filter's tyre
+    model, body acceleration at the odometry's reference point (not base_link), range-dependent cone error with its
+    covariance. The estimate stays on the ring and its velocities stay right."""
 
     @pytest.mark.slow
     def test_lateral_error_on_a_limit_run(self):
@@ -165,10 +163,8 @@ class RecordedSkidpadAtTheLimit(unittest.TestCase):
 
 
 def _stream_run(event: str, stand_s: float = 3.0):
-    """A run in DynEnv (course driver, GT course) after stand_s standing at the start (the static look): per
-    frame the truth, the wheel signals and the simulator's instantaneous body motion (ax, ay, yaw rate) at its
-    body point, the one whose velocity the odometry reports (what the game's /ac/vehicle/state carries), and the
-    cone scans of the calibrated lidar table.
+    """A DynEnv run after stand_s standing at the start: per frame the truth, the wheel signals, the body motion
+    (ax, ay, yaw rate) at the odometry's body point (as /ac/vehicle/state) and the lidar-table cone scans.
     Stamps > 0."""
     import perception as P
     from courses import make_course
@@ -224,11 +220,9 @@ def _stream_run(event: str, stand_s: float = 3.0):
 
 @unittest.skipIf(not HAVE_ROS, "needs the ROS environment with ac_msgs built (pixi run build)")
 class LocalizationNode(unittest.TestCase):
-    """The node on its own graph (a private ROS domain and namespaced topics, never the game's; UDP only: no
-    shared-memory segments), fed a streamed accel run with 3 s standing at the start, as on the start line. Cone
-    scans come best effort, as the relay's /ac/sensing/cones; with package cones the course comes from
-    perception_course (static look at the start), fed the same scans. The vehicle state (the body motion the
-    IMU is made of) comes a frame late, after the next frame's odometry: the node orders its inputs by stamp."""
+    """The node on a private ROS domain (UDP only), fed a streamed accel run with 3 s standing; best-effort cone
+    scans, the course from perception_course; the vehicle state comes a frame late, so the node orders its inputs
+    by stamp."""
 
     DOMAIN = "53"
 

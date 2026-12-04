@@ -52,7 +52,7 @@ def cmds(n: int = 360):
 
 
 def ref_run(p: dict, seq, pre=None):
-    """DynEnv.step as it was before the actuator block (delay queues -> model.frame), optionally with a
+    """DynEnv.step without the actuator block (delay queues -> model.frame), optionally with a
     pre-processing of each command from the current state (pre(cmd, state) -> cmd)."""
     m = DynModel(p)
     s = State(1)

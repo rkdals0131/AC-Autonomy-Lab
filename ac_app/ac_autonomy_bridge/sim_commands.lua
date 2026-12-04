@@ -1,25 +1,10 @@
--- Sim-command executor for the unattended experiment runner (Local\AC_Autonomy_SimCmd).
---
--- The host (ac_relay) writes one request at a time into the request section; this module executes it
--- and writes the outcome into the ack section, together with a capability probe refreshed ~1 Hz.
--- Nothing here is assumed to work: every CSP function is looked up defensively, every call is pcall'd,
--- and the effect is verified over the following frames before reporting OK. Results:
---   OK            executed and verified
---   NOT_AVAILABLE function missing / not allowed in this session / returned false
---   ERROR         a call raised an error (message holds the text)
---   NOT_VERIFIED  calls returned but the effect was not observed in time
---   REJECTED      not executed (paused, replay, stale request, unknown command)
--- Verified against extension/internal/lua-sdk/ac_apps/lib.lua (CSP 0.2.11):
---   physics.setCarPosition(carIndex, pos, dir), physics.setCarVelocity(carIndex, velocity),
---   physics.resetCarState(carIndex, fuelMult?), physics.allowed() -> boolean,
---   ac.resetCar(), ac.isCarResetAllowed() -> boolean, ac.tryToRestartSession() -> boolean,
---   ac.tryToTeleportToPits() -> boolean, ac.onCarJumped(carIndex, cb), ac.onSessionStart(cb),
---   ac.restartAssettoCorsa(raceIni) (probed only, never called),
---   physics.setWheelAngularVelocity(carIndex, wheels, angularVelocity).
--- Velocity (request extension, Local\AC_Autonomy_SimCmdExt, read only for a request flagged with it): the car-body
--- velocity in the car's base_link axes. TELEPORT gives it after the reset at the target heading (and spins the
--- wheels up to roll with it); SET_VELOCITY sets it once where the car is and keeps the drive override armed (a
--- velocity kick while driving). CSP has no car angular-velocity setter, so the yaw rate is never set.
+-- EXT(CSP): sim-command executor (Local\AC_Autonomy_SimCmd). CSP functions may be missing or refused per session,
+-- so each is looked up, pcall'd and its effect verified over the next frames before OK. API as of CSP 0.2.11
+-- (lua-sdk ac_apps/lib.lua): physics.setCarPosition(carIndex, pos, dir), physics.setCarVelocity(carIndex, v),
+-- physics.resetCarState(carIndex, fuelMult?), physics.allowed(), physics.setWheelAngularVelocity(carIndex, wheels,
+-- w), ac.resetCar(), ac.isCarResetAllowed(), ac.tryToRestartSession(), ac.tryToTeleportToPits(),
+-- ac.onCarJumped(carIndex, cb), ac.onSessionStart(cb), ac.restartAssettoCorsa(raceIni) (probed only).
+-- CSP has no car angular-velocity setter, so the yaw rate of a TELEPORT / SET_VELOCITY is never set.
 
 local ffi = require('ffi')
 local bit = require('bit')
@@ -553,8 +538,8 @@ function M.init(context)
     return false
   end
   mm = res
-  -- The request extension (velocity): optional; without it velocity requests are refused by the host
-  -- (the capability bit stays clear) and plain requests work as before.
+  -- The request extension (velocity) is optional: without it the capability bit stays clear and the host
+  -- refuses velocity requests.
   local okExt, resExt = pcall(AC.writeMemoryMappedFile, ipc.SHM_SIMCMD_EXT_NAME, ipc.SIMCMD_EXT_LAYOUT, true)
   if okExt and resExt ~= nil then
     mmExt = resExt

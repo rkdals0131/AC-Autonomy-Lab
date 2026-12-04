@@ -1,14 +1,9 @@
-"""Traction control on measured slip (slipmeas.py, docs/10 section 14): the MPC driver's traction control
-(mpc_tc_slip) without the game's slip channel, on what a real car measures.
-
-Feature test on synthetic data only (DynEnv default_params, accel_std): standing-start Accel runs of the MPC driver.
-The driver sees localization.py's estimate from emulated real-car sensors (cone landmarks, every sensor sigma x 2)
-and slip ratios from the emulated wheel speeds, the estimated vx and the calibrated radius. The truth (the plant's
-wheel-speed slip) judges every throttle cut: a cut that starts while the true slip is below the target (and was not
-above it in the last 0.15 s) is a false intervention, caused by the vx error.
-  - full grip: within +1 % of the reference (true state, the plant's own slip channel), no false interventions;
-  - low grip: without traction control the wheels spin; on measured slip it holds the slip down, without false
-    interventions, while the same runs with the slip taken at face value (no margin) do cut on the vx error.
+"""Traction control (mpc_tc_slip) on measured slip (slipmeas.py): standing-start Accel runs of the MPC driver on
+localization.py's estimate from emulated real-car sensors (sigma x 2), slip from wheel speeds and the estimated vx.
+A cut that starts while the plant's true slip is below the target is a false intervention.
+  - full grip: within +1 % of the reference, no false interventions;
+  - low grip: no TC spins the wheels; measured slip holds it down without false interventions, while the slip
+    taken at face value (no margin) cuts on the vx error.
 """
 from __future__ import annotations
 

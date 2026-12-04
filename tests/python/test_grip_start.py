@@ -1,5 +1,5 @@
-"""Unknown-grip start (A4, docs/10 section 13): the MPC's grip posterior, traction control, the run-to-run
-learning launch and the study report. Synthetic models and data only (dynenv defaults, no fitted files)."""
+"""Unknown-grip start: the MPC's grip posterior, traction control, the run-to-run learning launch and the study
+report. Synthetic models and data only (dynenv defaults, no fitted files)."""
 from __future__ import annotations
 
 import math
@@ -155,8 +155,8 @@ class TestGripStore(unittest.TestCase):
             self.assertAlmostEqual(new.post[1], 0.021 ** 2 + 0.1 ** 2, places=5)
 
     def test_key_has_event_kind_with_legacy_fallback(self):
-        """13.11: the key carries the event kind (skidpad and circuit on one map); a store written before (car |
-        track | session) is still read when there is no entry with the kind."""
+        """The key carries the event kind (skidpad and circuit on one map); a store keyed (car | track | session)
+        is still read when there is no entry with the kind."""
         import json
         import tempfile
 
@@ -169,7 +169,7 @@ class TestGripStore(unittest.TestCase):
         self.assertEqual(drv._grip_key_parts(kind=False)[1] + ":circuit", track)
         with tempfile.TemporaryDirectory() as d:
             f = str(Path(d) / "grip.json")
-            save_grip(f, ("car", "acl", "s1"), 1.07, 0.02 ** 2, 1000.0)                    # the old key
+            save_grip(f, ("car", "acl", "s1"), 1.07, 0.02 ** 2, 1000.0)                    # no event kind
             self.assertIsNone(load_grip(f, ("car", "acl:circuit", "s1"), 1000.0, 0.01, 0.1, 0.04))
             mu, _, info = load_grip(f, ("car", "acl:circuit", "s1"), 1000.0, 0.01, 0.1, 0.04,
                                     legacy=("car", "acl", "s1"))
@@ -187,8 +187,8 @@ class TestGripStore(unittest.TestCase):
 
 class TestGripMeasurement(unittest.TestCase):
     def test_measured_lateral_acceleration(self):
-        """13.11: mpc_grip_ay measures vx r + dvy/dt of the state (low-passed, the model's the same), so the
-        measurement does not follow the grip the MPC plans with (the observer's lag made it ratchet down)."""
+        """mpc_grip_ay measures vx r + dvy/dt of the state (low-passed, the model's the same), so the measurement
+        does not follow the grip the MPC plans with."""
         from mpc.ocp import IX, NX
         _, _, _, drv = _driver(mpc_grip_ay=1.0, mpc_grip_ay_tau=0.1)
         drv.reset()

@@ -1,16 +1,10 @@
-"""Feature: a sim command gives the car a body velocity (ac_msgs/SimCommand vx, vy; docs/10 section 15).
+"""A sim command gives the car a body velocity (ac_msgs/SimCommand vx, vy), on dyn_platform.py on ROS domain 66.
 
-On the stand-in platform dyn_platform.py (DynEnv physics behind the relay's topics) on ROS domain 66 (set for the
-platform's process and in this process's own rclpy context, never the game's 43):
-- teleport: TELEPORT with a velocity rotated 10 deg from the heading -> the first frame after the result shows
-  that sideslip and speed, and the wheels roll with it; the same TELEPORT without vx / vy (the default) stands.
-- kick while driving: `recovery.py game` (the game runner) drives the skidpad with the trim driver and, in the
-  second right lap, kicks the car with SET_VELOCITY (its velocity rotated by +10 deg, tail out of the turn) while
-  the drive stays armed -> the command is OK, the sideslip jumps by the commanded 10 deg within two frames, the
-  episode carries on and the recovery metrics are computed from the GT trace.
-Thresholds: 0.5 deg / 0.2 m/s on the teleport (the platform applies exactly what was asked), 1.5 deg on the kick
-(one plant frame of tyre forces between the kick and the frame the GT reports). Skipped without the track or with
-an ac_msgs build from before the velocity fields.
+- teleport: TELEPORT with a velocity 10 deg off the heading -> the first frame after the result shows that
+  sideslip and speed (0.5 deg / 0.2 m/s), wheels rolling; without vx / vy the car stands.
+- kick while driving: `recovery.py game` kicks the car with SET_VELOCITY (+10 deg) in the second right lap, armed:
+  OK, the sideslip jumps by 10 deg (1.5 deg: one plant frame of tyre forces) within two frames, the run carries on.
+Skipped without the track or without the velocity fields in ac_msgs.
 """
 from __future__ import annotations
 

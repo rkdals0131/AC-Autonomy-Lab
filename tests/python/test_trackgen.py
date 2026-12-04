@@ -232,8 +232,8 @@ class LayoutGeometry(unittest.TestCase):
                 self.assertAlmostEqual(h, math.pi / 2)
 
     def test_timing_gate_off_the_driven_area(self):
-        """'all'/'open': AC_TIME_0 on the grass where nothing drives (AC crashed when a car first crossed the
-        old line hours into a session); single-event layouts keep their own start lines."""
+        """'all'/'open': AC_TIME_0 on the grass where nothing drives (AC can crash when a car first crosses the
+        timing line hours into a session); single-event layouts keep their own start lines."""
         P, oa, a = L.PAD, L.OPEN_AREA, L.APRON_M
         driven = []                                    # every course line, spawn and the open area samples
         for name in ("accel", "skidpad", "endurance"):

@@ -1,6 +1,5 @@
-"""Harness fixes before the first MPC game slot (G1): the executed command reaches a shadow's own estimator, the
-primary's command is sent before the shadows are computed, and a map refit hands the new course to set_path.
-Synthetic only (KinematicEnv, oval)."""
+"""Drive harness: the executed command reaches a shadow's own estimator, the primary's command is sent before the
+shadows are computed, and a map refit hands the new course to set_path. Synthetic only (KinematicEnv, oval)."""
 from __future__ import annotations
 
 import json

@@ -1,8 +1,6 @@
 #pragma once
-// Unattended system-identification experiment plans (rclcpp-free).
-// A plan (experiments/plans/*.json) defines a safe area, start poses, reference routes, limits, the
-// reset policy and a list of maneuvers with parameter grids and repetitions. See
-// docs/02_unattended_experiments.md for the schema.
+// Unattended system-identification experiment plans (rclcpp-free): safe area, start poses, routes, limits,
+// reset policy and maneuvers with parameter grids (schema: docs/02_unattended_experiments.md).
 
 #include <nlohmann/json.hpp>
 

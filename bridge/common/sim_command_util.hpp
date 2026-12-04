@@ -72,11 +72,9 @@ struct TeleportTarget {
     Vec3 dir_ac{};  // target forward direction (AC world, unit, horizontal)
 };
 
-// Convert a desired base_link pose (ENU x, y, yaw) into the car.position target that
-// physics.setCarPosition expects. The offset between car.position and base_link is measured in the
-// car's FLU frame from the latest state, so it works for any car model/CG. ground_z_enu is the road
-// height at the target (NaN: keep the current base_link height); lift_m raises the drop point slightly
-// (setCarPosition aligns the car onto the track surface).
+// base_link pose (ENU x, y, yaw) -> the car.position target of CSP physics.setCarPosition, using the
+// car.position - base_link offset of the latest state. ground_z_enu: road height (NaN: current base_link height);
+// lift_m raises the drop point (setCarPosition aligns the car onto the track surface).
 inline TeleportTarget compute_teleport_target(
     const ac_ipc::AcStateShm& st, double x, double y, double yaw, double ground_z_enu, double lift_m = 0.1) {
     const Pose3D base = build_base_link_pose(st);

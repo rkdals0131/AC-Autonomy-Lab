@@ -1,4 +1,4 @@
-"""P1 perception (perception_sim / _lidar / _color / _eval / _data, perception.py table model): synthetic only."""
+"""Perception (perception_sim / _lidar / _color / _eval / _data, perception.py table model): synthetic only."""
 from __future__ import annotations
 
 import json
@@ -39,7 +39,7 @@ class TestGeometry(unittest.TestCase):
 
     def test_relay_lidar_port_ground_range(self):
         """The relay samples the nearest depth pixel but keeps the ray of the exact angle (and cx = w/2): flat
-        ground comes out raised, more at lower resolution (docs/17 audit). The port reproduces it."""
+        ground comes out raised, more at lower resolution. The port reproduces it."""
         errs = {}
         for k in (0.5, 2.0):
             cam = NOSE.scaled(k)

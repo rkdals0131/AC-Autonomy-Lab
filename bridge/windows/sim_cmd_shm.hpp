@@ -1,8 +1,6 @@
 #pragma once
-// Seqlock helpers for the two independent sections of Local\AC_Autonomy_SimCmd.
-// Host side writes the request section / reads the ack section; the producer (Lua app or mock_ac)
-// does the opposite. Each helper copies only its own section, so the two writers never touch each
-// other's bytes.
+// Seqlock helpers for the two sections of Local\AC_Autonomy_SimCmd. The host writes requests and reads acks, the
+// producer (Lua app or mock_ac) the opposite; each helper copies only its own section.
 
 #include "ac_ipc_layout.hpp"
 

@@ -1,15 +1,6 @@
-// Standalone headless dynamic bicycle simulator speaking the exact Local\AC_Autonomy_* MMF protocol.
-// Enables full offline testing of ac_relay, sensors (IMU/RTK GNSS/Wheel Odom/Cones), controllers and the
-// unattended experiment runner without Steam/AC.
-//
-// Drive-by-wire mirrors the in-game Lua bridge: epochs, lease watchdog, host disarm, and latched
-// takeover/sim-command disarms that only a new epoch clears. The sim-command channel
-// (Local\AC_Autonomy_SimCmd) is executed like the Lua app does it: TELEPORT sets the pose,
-// RESET_TO_TRACK snaps to the nearest centerline point, RESTART_SESSION / TELEPORT_TO_PITS go to the
-// start pose. A request with the extension (Local\AC_Autonomy_SimCmdExt) gives the car a body velocity:
-// TELEPORT after the reset, SET_VELOCITY where it is without touching the drive override; the lateral part
-// decays (time constant 0.3 s, the mock has no tyres). Fault-injection flags let tests exercise the fallbacks the
-// real game might need.
+// Headless bicycle-model stand-in for the game on the Local\AC_Autonomy_* mappings: drive-by-wire and sim commands
+// as the in-game Lua app does them (the lateral part of a commanded velocity decays with tau 0.3 s: no tyres),
+// plus fault-injection flags for the relay / runner fallbacks.
 
 #include "ac_ipc_layout.hpp"
 #include "coord_frames.hpp"
@@ -48,18 +39,17 @@ struct Options {
     double takeover_at_s = -1.0;  // inject a USER_BRAKE takeover while armed after this sim time
     double takeover_after_armed_s = -1.0;  // inject it once the car has been armed this long (first arm)
     double freeze_after_s = -1.0; // stop publishing frames (simulated hang) after this wall time
-    bool no_simcmd = false;       // behave like an old bridge without the sim-command channel
-    bool no_simcmd_ext = false;   // behave like an app that predates the request extension (no velocity)
+    bool no_simcmd = false;       // a bridge without the sim-command channel
+    bool no_simcmd_ext = false;   // an app without the request extension (no velocity)
     bool force_shared = false;    // run even if another live producer owns the mappings
-    // Emulate the in-game Lua clock: CSP blocks ffi.C, so the app has no QPC and its nowQpcNs() is
-    // os.preciseClock() * 1e9, whose origin is the AC process start. qpc_ns / heartbeats are then written
-    // in that clock and only stamps flagged as producer-clock can be aged (like the Lua app).
+
+    // EXT(CSP): the in-game app has no QPC (ffi.C blocked); its clock is os.preciseClock() from the AC process
+    // start. lua_clock writes qpc_ns / heartbeats in such a clock and ages only producer-clock stamps.
     bool lua_clock = false;
-    uint64_t lua_clock_origin_ns = 0;  // host QPC ns of the emulated clock's origin (0 = mock start);
-                                       // pass the same value to a restarted mock = a Lua script reload
-    // Write frames at exactly --hz on absolute deadlines (high-resolution waitable timer + short spin),
-    // like the game's FPS limiter. The default sleep_for(dt) rounds up to the 15.6 ms system tick, so
-    // frames land on the same tick the relay's timer wakes on, which hides the relay's poll latency.
+    uint64_t lua_clock_origin_ns = 0;  // host QPC ns of the emulated origin (0 = mock start; same = script reload)
+
+    // EXT(Windows): sleep_for rounds up to the 15.6 ms system tick, the relay's wake tick, which would hide its
+    // poll latency. precise_rate writes at --hz on absolute deadlines like the game's FPS limiter.
     bool precise_rate = false;
 };
 
@@ -87,10 +77,8 @@ void wait_until_qpc(HANDLE hr_timer, uint64_t deadline_ns) {
     }
 }
 
-// PID of a live process currently publishing on the state mapping (0 = none / not alive / not ours).
-// Returns the producer's PID if another live producer writes the State mapping, kLiveUnknownPid if
-// one is live but did not report a PID, 0 if none. The in-game CSP Lua app cannot call Win32 through
-// ffi.C, so it reports producer_pid = 0; liveness is then judged by its frame counter advancing.
+// PID of another live producer on the state mapping, kLiveUnknownPid if one is live without a PID, 0 if none.
+// The in-game CSP app cannot call Win32 (ffi.C) and reports producer_pid = 0; its frame counter shows liveness.
 constexpr uint32_t kLiveUnknownPid = 0xFFFFFFFFu;
 
 uint32_t live_state_producer(const std::wstring& name) {
