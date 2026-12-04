@@ -7,12 +7,14 @@ the game's lock file (a lock path in a temporary folder).
 - run plan: the run panel's default selection builds exactly the real-car command used in the game
   (realcar_bringup --game <track> --vehicle --model --mission skidpad --episodes 1); the L20 LiDAR / an estimated
   position put their nodes in front and remap the stack's inputs.
-- measure only + judge: Start arms the judge (/ac/event/select, driver manual) and holds the game lock; a judge
-  (a stand-in publisher of /ac/event/state, laplab-event/1, replaying a Skidpad run from that selection: staging ->
-  entry -> four circles -> exit -> stopping -> finished, one cone, the stop check) drives the timing panel: phase,
-  lap times, the official record (timed sum + cone penalty), the session best, the stop check; the status bar shows
-  no game and no relay on this domain; "계측 해제" releases the lock. A held game lock: Start shows its holder and
-  launches nothing.
+- measure only + the event judge (apps/laplab/judge.py, docs/19): the window starts the judge itself (none runs on
+  the domain) and stops it on close; Start arms it (/ac/event/select: skidpad, ksae, driver manual) and holds the
+  game lock; the test plays the game (GT cones latched, GT odometry of a person's Skidpad run on a rule-layout track
+  with a cone-lined exit lane, test_judge.py's trajectories): the timing panel shows the judge's phase, at-start,
+  lap times, the official record (R2 + L2 + cones), the session best and the stop check; a second run past the
+  last cone is a DNF (stop_past_last_cone) with no record and the best kept; "계측 해제" sends the judge to idle and
+  frees the lock. The status bar shows no game and no relay on this domain. A held game lock: Start shows its
+  holder and launches nothing.
 - emergency stop: a DynEnv platform (dyn_platform.py, the relay's drive-by-wire contract) and the stack's AS node
   (as_state.py) with a stand-in car_bridge + driver that drives the car to the AS DRIVING state and on at full
   throttle; the button gets a full-brake command to the platform within 0.1 s, the AS to EMERGENCY, the car to a
@@ -37,62 +39,6 @@ sys.path.insert(0, str(REPO / "apps" / "laplab"))
 DOMAIN = "61"
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
-
-FAKE_JUDGE = r'''
-import json, sys, time
-import rclpy
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import String
-rclpy.init()
-n = rclpy.create_node("fake_judge")
-assert n.context.get_domain_id() == int(sys.argv[1]) != 43
-q = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-pub = n.create_publisher(String, "/ac/event/state", q)
-sel = {}
-n.create_subscription(String, "/ac/event/select", lambda m: sel.update(json.loads(m.data)),
-                      QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                                 durability=DurabilityPolicy.TRANSIENT_LOCAL))
-end = time.monotonic() + 60
-while not sel.get("event") and time.monotonic() < end:
-    rclpy.spin_once(n, timeout_sec=0.05)
-print("select", json.dumps(sel), flush=True)
-# a Skidpad run, time compressed: (phase, seconds in it); the laps close at the end of their phase
-PH = [("staging", 0.3), ("entry", 0.3), ("right_1", 0.4), ("right_2", 0.4), ("left_1", 0.4), ("left_2", 0.4),
-      ("exit", 0.3), ("stopping", 0.3), ("finished", 0.0)]
-LAPS = {"right_1": 4.951, "right_2": 4.786, "left_1": 4.968, "left_2": 4.762}   # the stack's game Skidpad
-base = {"schema": "laplab-event/1", "event": sel["event"], "track": sel["track"], "scoring": "ksae",
-        "driver": sel["driver"], "run_id": "r-test-1", "laps": [], "current_s": 0.0, "timed_sum_s": None,
-        "cones": 0, "penalty_s": 0.0, "official_s": None, "stop": {}, "dnf": False, "reason": ""}
-t_run = 0.0
-for ph, dur in PH:
-    s = dict(base, phase=ph)
-    t0 = time.monotonic()
-    while True:
-        k = time.monotonic() - t0
-        s["stamp"] = time.time()
-        if ph not in ("staging",):
-            s["current_s"] = round(t_run + (LAPS.get(ph, 1.0) * min(k / max(dur, 1e-3), 1.0)), 3)
-        if ph == "left_1" and k > 0.2:
-            s["cones"], s["penalty_s"] = 1, 0.125
-        if ph in ("stopping", "finished"):
-            s["stop"] = {"standstill": ph == "finished", "nose_to_last_cone_m": 2.3, "in_lane": True}
-        msg = String(); msg.data = json.dumps(s); pub.publish(msg)
-        rclpy.spin_once(n, timeout_sec=0.1)
-        if k >= dur:
-            break
-    if ph in LAPS:
-        t_run += LAPS[ph]
-        base["laps"] = base["laps"] + [{"name": ph, "t_s": LAPS[ph], "timed": ph.endswith("_2")}]
-        base["timed_sum_s"] = round(sum(l["t_s"] for l in base["laps"] if l["timed"]), 3) if any(
-            l["timed"] for l in base["laps"]) else None
-        base["cones"], base["penalty_s"] = s["cones"], s["penalty_s"]
-    base["current_s"] = s["current_s"]
-s["official_s"] = round(base["timed_sum_s"] + s["penalty_s"], 3)
-end = time.monotonic() + 30
-while time.monotonic() < end:
-    s["stamp"] = time.time(); msg = String(); msg.data = json.dumps(s); pub.publish(msg)
-    rclpy.spin_once(n, timeout_sec=0.1)
-'''
 
 LOCK_HOLDER = r'''
 import sys, time
@@ -135,7 +81,7 @@ def child_env() -> dict:
 def make_window(tmp: Path):
     import launcher
     return launcher.MainWindow(launcher.Config(domain=DOMAIN, lock_path=tmp / ".game.lock", log_root=tmp / "logs",
-                                               probe_s=0.5))
+                                               probe_s=0.5, judge=False))
 
 
 def test_run_panel_builds_the_game_commands():
@@ -148,7 +94,7 @@ def test_run_panel_builds_the_game_commands():
              "--episodes 1").split()
     assert [p.argv for p in plan.procs] == [[(core.resolve_file(a) or a) if a.startswith("data/") else a
                                              for a in today]], plan.display()
-    assert plan.select == {"event": "skidpad", "track": "acl_proving_ground-all", "driver": "stack"}
+    assert plan.select == {"event": "skidpad", "track": "acl_proving_ground-all", "driver": "stack", "scoring": "ksae"}
     # L20 + an estimate from cone landmarks: the nodes in front, the stack's inputs remapped
     p2 = core.build_plan(core.Selection(track="t", cones="lidar", position="est_cones", event="acceleration"), py="py")
     names = [p.name for p in p2.procs]
@@ -170,56 +116,165 @@ def test_run_panel_builds_the_game_commands():
     assert (p4.procs, p4.launcher_lock, p4.select["driver"]) == ([], True, "manual")
 
 
+def _judge_missing() -> str:
+    try:
+        from ac_msgs.msg import ConeArray  # noqa: F401
+        from nav_msgs.msg import Odometry  # noqa: F401
+    except ImportError:
+        return "needs the ROS environment (pixi) with ac_msgs"
+    return ""
+
+
+class GameFeed:
+    """The game's side for the judge: the GT cones (latched, as the relay) and GT odometry frames."""
+
+    def __init__(self, gt_cones):
+        import rclpy
+        import rclpy.executors  # noqa: F401
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from ac_msgs.msg import Cone, ConeArray
+        from nav_msgs.msg import Odometry
+        from std_msgs.msg import String
+        self.rclpy, self.ctx = rclpy, rclpy.Context()
+        rclpy.init(context=self.ctx, domain_id=int(DOMAIN))
+        n = self.node = rclpy.create_node("launcher_test_game", context=self.ctx)
+        assert n.context.get_domain_id() == int(DOMAIN) != 43
+        self.ex = rclpy.executors.SingleThreadedExecutor(context=self.ctx)
+        self.ex.add_node(n)
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.p_odom = n.create_publisher(Odometry, "/ac/ground_truth/ego/odom",
+                                         QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
+        self.p_cones = n.create_publisher(ConeArray, "/ac/ground_truth/cones", latched)
+        m = ConeArray()
+        for i, (x, y) in enumerate(gt_cones):
+            c = Cone()
+            c.id, c.position.x, c.position.y = i, float(x), float(y)
+            m.cones.append(c)
+        self.p_cones.publish(m)
+        self.states: list = []
+        n.create_subscription(String, "/ac/event/state", lambda m: self.states.append(json.loads(m.data)),
+                              QoSProfile(depth=200, reliability=ReliabilityPolicy.RELIABLE,
+                                         durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+    def spin(self):
+        self.ex.spin_once(timeout_sec=0.0)
+
+    def close(self):
+        self.node.destroy_node()
+        self.rclpy.shutdown(context=self.ctx)
+
+
 @pytest.mark.slow
-def test_measure_only_run_timing_panel_status_and_held_lock(app):
+@pytest.mark.skipif(bool(_judge_missing()), reason=_judge_missing())
+def test_measure_only_run_with_the_judge_timing_panel_status_and_held_lock(app):
+    import dataclasses
     import gamelock
+    from driver import Obs, VehicleInfo
+    from skidpad import SkidpadCourse
+    from test_judge import drive, odom_msg, synthetic_track
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        judge = subprocess.Popen([sys.executable, "-c", FAKE_JUDGE, DOMAIN], env=child_env(), stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True)
-        w = make_window(tmp)
+        tid = "launcher_skid"
+        geo_file, gt_cones = synthetic_track(tmp / f"{tid}.json")
+        geo = dataclasses.replace(geo_file, cones_xy=gt_cones)
+        course = SkidpadCourse(geo, VehicleInfo(), scoring="ksae")
+        route = course.path({"line": 0.0})
+        game = GameFeed(gt_cones)
+        import launcher
+        w = launcher.MainWindow(launcher.Config(domain=DOMAIN, lock_path=tmp / ".game.lock", log_root=tmp / "logs",
+                                                probe_s=0.5, judge_args=["--tracks-dir", str(tmp), "--log-dir",
+                                                                         str(tmp / "events")]))
         holder = None
+
+        def until(pred, timeout_s, what=""):
+            end = time.monotonic() + timeout_s
+            while time.monotonic() < end:
+                game.spin()
+                app.processEvents()
+                if pred():
+                    return True
+                j = w.owned.get("judge")
+                assert j is None or j.running(), f"the judge exited ({what})"
+                time.sleep(0.01)
+            return bool(pred())
+
+        def feed(frames):
+            for k in range(0, len(frames), 15):
+                for o in frames[k:k + 15]:
+                    game.p_odom.publish(odom_msg(o))
+                last = frames[min(k + 15, len(frames)) - 1].t
+                assert until(lambda: game.states and game.states[-1].get("stamp") is not None
+                             and game.states[-1]["stamp"] >= round(last, 4) - 1e-4, 15.0, f"frame {last:.2f}")
+
         try:
             w.show()
-            assert pump(app, lambda: w.ros.joined_domain is not None, 10.0)
+            assert until(lambda: w.ros.joined_domain is not None, 10.0)
             assert w.ros.joined_domain == int(DOMAIN) != 43
-            # nothing on this domain: no game frames, no relay (the game's relay runs on 43 and is not ours)
-            assert pump(app, lambda: w.statusbar.probe != {} and w.statusbar.live != {}, 10.0)
+            # the launcher starts the judge (none runs on this domain) and owns it
+            assert until(lambda: "judge" in w.owned and game.states, 60.0, "judge up"), w.runp.status.text()
+            judge_proc = w.owned["judge"]
+            assert until(lambda: w.statusbar.judge.text.text().startswith("켜짐 (런처가 시작)")
+                         and "수신" in w.statusbar.judge.text.text(), 10.0), w.statusbar.judge.text.text()
+            # nothing else on this domain: no game frames (no VehicleState), no relay (the game's runs on 43)
             assert w.statusbar.game.text.text().startswith("끊김")
             assert w.statusbar.relay.text.text().startswith("꺼짐"), w.statusbar.relay.text.text()
             assert w.timing.as_badge.text() == "AS 없음"
-            # measure only: arm the judge and hold the game lock
+            assert until(lambda: w.timing.state.get("phase") == "idle", 10.0), w.timing.state
+            assert w.timing.title.text().startswith("판정: 선택 없음")
+            # measure only: the judge armed for this track, the game lock held by the launcher
             rp = w.runp
             rp.set_choice(rp.event, "skidpad")
             rp.set_choice(rp.stack, "manual")
-            rp.track.setEditText("acl_proving_ground-all")
+            rp.track.setEditText(tid)
             app.processEvents()
             assert rp.start.isEnabled(), rp.preview.toPlainText()
             rp.start.click()
             assert w.run is not None and w.run.procs == [] and w.run.lock is not None
             assert int(gamelock.read_lock(tmp / ".game.lock")["pid"]) == os.getpid()
-            assert pump(app, lambda: w.statusbar.lock.text.text().startswith("launcher 계측만"), 5.0)
-            # the judge replays the run it was armed for
-            assert pump(app, lambda: w.timing.state.get("phase") == "finished"
-                        and w.timing.state.get("official_s") is not None, 40.0), w.timing.state
-            sel_line = judge.stdout.readline()
-            assert json.loads(sel_line.split(" ", 1)[1]) == {"event": "skidpad", "track": "acl_proving_ground-all",
-                                                            "driver": "manual"}
-            t = w.timing
-            assert t.official[1].text() == "9.673"                  # R2 4.786 + L2 4.762 + 1 cone x 0.125 s (ksae)
-            assert t.best[1].text() == "9.673"
-            laps = [lab.text() for lab in t.lap_labels]
-            assert laps[:6] == ["우 1 (비계시)", "4.951", "비계시", "우 2 (계시)", "4.786", "계시"], laps
-            assert "4.762" in laps and "4.968" in laps
-            assert t.timed_sum.text() == "계시 합 9.548 s" and t.cones.text() == "콘 1"
-            assert "2.30 m" in t.stop.text() and t.stop.text().endswith("통과"), t.stop.text()
+            assert until(lambda: w.statusbar.lock.text.text().startswith("launcher 계측만"), 5.0)
+            assert until(lambda: game.states[-1]["phase"] == "staging" and game.states[-1]["track"] == tid
+                         and game.states[-1]["cones_source"] == "gt", 15.0), game.states[-1]
+            assert game.states[-1]["driver"] == "manual" and game.states[-1]["scoring"] == "ksae"
+            x0, y0, yaw0 = route.pose_at(0.0)
+            feed([Obs(t=5.0 + k / 30.0, x=x0, y=y0, yaw=yaw0, vx=0.0) for k in range(10)])
+            assert until(lambda: "출발 위치에 있음" in w.timing.judge.text(), 5.0), w.timing.judge.text()
+            # a person drives one clean Skidpad run (8 m/s), stopping 1 m before the last exit-lane cone
+            feed(drive(route, route.stop_s - 1.0, 10.0))
+            assert until(lambda: w.timing.state.get("phase") == "finished", 10.0), w.timing.state
+            js, t = game.states[-1], w.timing
+            assert js["phase"] == "finished" and not js["dnf"] and js["official_s"] is not None, js
+            laps = {lap["name"]: lap["t_s"] for lap in js["laps"]}
+            assert js["official_s"] == pytest.approx(laps["right_2"] + laps["left_2"] + 0.125 * js["cones"], abs=2e-3)
+            assert t.official[1].text() == f"{js['official_s']:.3f}" and t.best[1].text() == t.official[1].text()
+            assert "R2 + L2" in t.official_cap.text(), t.official_cap.text()
+            shown = [lab.text() for lab in t.lap_labels]
+            assert shown[:6] == ["우 1 (비계시)", f"{laps['right_1']:.3f}", "비계시",
+                                 "우 2 (계시)", f"{laps['right_2']:.3f}", "계시"], shown
+            assert f"{laps['left_2']:.3f}" in shown and t.cones.text() == f"콘 {js['cones']}"
+            assert t.timed_sum.text() == f"계시 합 {js['timed_sum_s']:.3f} s"
+            d = js["stop"]["nose_to_last_cone_m"]
+            assert d == pytest.approx(1.0, abs=0.1)
+            assert f"{d:.2f} m" in t.stop.text() and t.stop.text().endswith("통과"), t.stop.text()
             assert all("1f4d2e" in s.styleSheet() for s in t.strip)  # every phase done
             assert t.dnf.isHidden()
+            best = t.best[1].text()
             w.grab_png(tmp / "timing.png")
-            # disarm: the lock is free again
+            # put back at the start (a new run), then overrun the stop line by 0.5 m: DNF, no record, the best stays
+            feed([Obs(t=js["stamp"] + 1.0 + k / 30.0, x=x0, y=y0, yaw=yaw0, vx=0.0) for k in range(10)])
+            assert until(lambda: w.timing.state.get("phase") == "staging"
+                         and w.timing.state.get("run_id") != js["run_id"], 5.0)
+            feed(drive(route, route.stop_s + 0.5, game.states[-1]["stamp"] + 1.0))
+            assert until(lambda: w.timing.state.get("phase") == "dnf", 10.0), w.timing.state
+            assert game.states[-1]["reason"] == "stop_past_last_cone" and game.states[-1]["official_s"] is None
+            assert t.official[1].text() == "DNF" and t.dnf.isVisible() and "stop_past_last_cone" in t.dnf.text()
+            assert "실패 (stop_past_last_cone)" in t.stop.text(), t.stop.text()
+            assert t.best[1].text() == best
+            # disarm: the judge to idle, the lock free again
             rp.stop.click()
-            assert pump(app, lambda: w.run.state == "ended", 10.0)
+            assert until(lambda: w.run.state == "ended" and w.timing.state.get("phase") == "idle", 10.0)
             assert gamelock.holder(tmp / ".game.lock") is None
+            logged = (tmp / "events").glob("*.jsonl")
+            assert sum(len(f.read_text(encoding="utf-8").splitlines()) for f in logged) == 2   # the judge's log
             # another agent holds the game lock: Start shows it and launches nothing
             holder = subprocess.Popen([sys.executable, "-c", LOCK_HOLDER, str(tmp / ".game.lock"),
                                        str(REPO / "apps" / "laplab")], stdout=subprocess.PIPE, text=True)
@@ -239,12 +294,14 @@ def test_measure_only_run_timing_panel_status_and_held_lock(app):
             assert "test-holder (other agent)" in rp.lock_text.text() and f"PID {holder.pid}" in rp.lock_text.text()
             assert rp.wait_btn.isVisible()
             assert "시작 안 함" in rp.status.text()
+            w.close()
+            assert not judge_proc.running()                        # what it started, it stops on close
         finally:
             w.close()
-            for p in (judge, holder):
-                if p is not None:
-                    p.terminate()
-                    p.wait(10)
+            game.close()
+            if holder is not None:
+                holder.terminate()
+                holder.wait(10)
 
 
 # ----------------------------------------------------------------------------------------------- emergency stop

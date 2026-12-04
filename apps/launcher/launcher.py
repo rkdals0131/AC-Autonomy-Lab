@@ -130,19 +130,22 @@ class StatusBar(QFrame):
         self.relay = Chip("Relay")
         self.recorder = Chip("녹화")
         self.lock = Chip("게임 락")
+        self.judge = Chip("판정")
         self.foxglove = Chip("Foxglove")
         self.relay_btn = self.relay.add_button("시작", lambda: win.start_service("relay"))
         self.rec_btn = self.recorder.add_button("시작", lambda: win.start_service("recorder"))
         self.fox_btn = self.foxglove.add_button("시작", lambda: win.start_service("foxglove"))
+        self.judge_btn = self.judge.add_button("시작", lambda: win.start_service("judge"))
         self.fox_open = self.foxglove.add_button("Foxglove에서 열기", win.open_foxglove)
         self.fox_open.setToolTip(f"{core.FOXGLOVE_URL}에 연결합니다. 레이아웃: {core.FOXGLOVE_LAYOUT} "
                                  "(Layouts → Import from file)")
-        for b in (self.relay_btn, self.rec_btn, self.fox_btn):
+        for b in (self.relay_btn, self.rec_btn, self.fox_btn, self.judge_btn):
             b.hide()
         lay.addWidget(self.game, 0, 0)
         lay.addWidget(self.relay, 0, 1)
         lay.addWidget(self.lock, 0, 2)
-        lay.addWidget(self.recorder, 1, 0, 1, 2)
+        lay.addWidget(self.recorder, 1, 0)
+        lay.addWidget(self.judge, 1, 1)
         lay.addWidget(self.foxglove, 1, 2)
         lay.setColumnStretch(0, 3)
         lay.setColumnStretch(1, 3)
@@ -179,6 +182,20 @@ class StatusBar(QFrame):
             self.rec_btn.setVisible(core.service_command("recorder") is not None)
         lk = p.get("lock") or {}
         self.lock.set(lock_text(lk), (ACCENT if lk.get("mine") else WARN) if lk.get("held") else OK)
+        j = p.get("judge") or {}
+        age = self.live.get("event_age")
+        talking = age is not None and age < 3.0
+        if j.get("up"):
+            owned = " (런처가 시작)" if j.get("owned_pid") else ""
+            self.judge.set(f"켜짐{owned}" + (" · /ac/event/state 수신" if talking else " · 아직 상태 없음"),
+                           OK if talking else WARN, f"judge.py PID {j.get('pids')}")
+            self.judge_btn.hide()
+        elif talking:
+            self.judge.set("상태 수신 (프로세스는 다른 곳)", OK)
+            self.judge_btn.hide()
+        else:
+            self.judge.set("꺼짐", DIM)
+            self.judge_btn.setVisible(True)
         fx = p.get("foxglove") or {}
         if fx.get("up"):
             self.foxglove.set("켜짐 · " + core.FOXGLOVE_URL + (" (런처가 시작)" if fx.get("owned_pid") else ""), OK)
@@ -238,6 +255,7 @@ class TimingPanel(QFrame):
         big = QHBoxLayout()
         self.cur = self._big("주행 시간", 44)
         self.official = self._big("공식 기록", 64)
+        self.official_cap = self.official[0].itemAt(0).widget()
         self.best = self._big("세션 최고", 30)
         big.addLayout(self.cur[0], 3)
         big.addLayout(self.official[0], 4)
@@ -274,6 +292,7 @@ class TimingPanel(QFrame):
         self.best_by_event: dict = {}
         self.runs_seen: set = set()
         self.vmax = None
+        self.run_id, self.v_top = None, None
 
     def _big(self, label: str, px: int):
         lay = QVBoxLayout()
@@ -306,9 +325,21 @@ class TimingPanel(QFrame):
             self._make_strip(ACCEL_STRIP if accel else SKIDPAD_STRIP)
         phase = str(s.get("phase", ""))
         drv = {"stack": "스택", "manual": "직접 운전"}.get(str(s.get("driver")), str(s.get("driver", "")))
-        self.title.setText(f"{EVENTS.get('acceleration' if accel else 'skidpad')} · {s.get('track', '?')} · "
-                           f"{drv} · {PHASE_KO.get(phase, phase)}")
-        self.judge.setText(f"run {s.get('run_id', '?')} · {s.get('scoring', '')}")
+        if phase == "idle" or ev in ("none", ""):
+            bad = str(s.get("reason") or "")
+            self.title.setText("판정: 선택 없음 (idle)" + (f" · {bad}" if bad else ""))
+        else:
+            self.title.setText(f"{EVENTS.get('acceleration' if accel else 'skidpad')} · {s.get('track', '?')} · "
+                               f"{drv} · {PHASE_KO.get(phase, phase)}")
+        extra = ""
+        if phase == "staging" and s.get("at_start") is not None:
+            extra = " · 출발 위치에 있음 ✓" if s.get("at_start") else " · 출발 위치 아님"
+        self.judge.setText(f"run {s.get('run_id') or '—'} · {s.get('record_rule') or s.get('scoring', '')}{extra}")
+        if s.get("run_id") != self.run_id:
+            self.run_id, self.v_top = s.get("run_id"), None
+        v = s.get("v_mps")
+        if v is not None and phase in ("run", "braking", "entry", "right_1", "right_2", "left_1", "left_2", "exit"):
+            self.v_top = max(self.v_top or 0.0, float(v))
         # phase strip
         key = "stop" if phase in ("stopping", "finished") else phase
         idx = self.strip_keys.index(key) if key in self.strip_keys else (-1 if phase in ("staging", "") else None)
@@ -331,11 +362,12 @@ class TimingPanel(QFrame):
         self.official[1].setText(fmt_s(off) if off is not None and not dnf else ("DNF" if dnf else "—"))
         set_color(self.official[1], BAD if dnf else (OK if done_all else "#e6e9ee"))
         if done_all and not dnf and off is not None:
-            rid = (ev, s.get("run_id"), round(float(off), 3))
+            rid = (ev, s.get("run_id"))
             if rid not in self.runs_seen:
                 self.runs_seen.add(rid)
                 k = "acceleration" if accel else "skidpad"
                 self.best_by_event[k] = min(self.best_by_event.get(k, 1e9), float(off))
+        self.official_cap.setText("공식 기록" + (f" ({s['record_rule']})" if s.get("record_rule") else ""))
         b = self.best_by_event.get("acceleration" if accel else "skidpad")
         self.best[1].setText(fmt_s(b))
         self.reference.setText(REFERENCE.get("skidpad", "") if not accel else "")
@@ -359,23 +391,28 @@ class TimingPanel(QFrame):
         cones = s.get("cones")
         self.cones.setText(f"콘 {cones if cones is not None else '—'}")
         set_color(self.cones, BAD if cones else "#e6e9ee")
-        self.penalty.setText(f"페널티 +{fmt_s(s.get('penalty_s'), 2)} s")
+        self.penalty.setText(f"페널티 +{fmt_s(s.get('penalty_s'), 3)} s")
         if accel:
-            v = s.get("top_speed_mps", s.get("v_max_mps"))
-            v = v if v is not None else self.vmax
-            self.top_speed.setText(f"최고 속도 {fmt_s(v, 1)} m/s ({fmt_s(None if v is None else v * 3.6, 0)} km/h)")
+            v = self.v_top if self.v_top is not None else self.vmax
+            vf = s.get("v_finish_mps")
+            self.top_speed.setText(f"최고 속도 {fmt_s(v, 1)} m/s ({fmt_s(None if v is None else v * 3.6, 0)} km/h)"
+                                   + (f" · 결승선 {fmt_s(vf, 1)} m/s" if vf is not None else ""))
         else:
             self.top_speed.setText("")
         st = s.get("stop") or {}
-        if st and (phase in ("stopping", "finished", "dnf") or st.get("standstill") is not None):
+        if st and phase in ("exit", "stopping", "braking", "finished", "dnf"):
+            final = phase in ("finished", "dnf")
+            stop_dnf = dnf and str(s.get("reason", "")).startswith(("stop_", "exit_off", "no_stop"))
             ok = st.get("pass")
             if ok is None:
-                ok = bool(st.get("standstill")) and st.get("in_lane") is not False
+                ok = not stop_dnf if final else None
             d = st.get("nose_to_last_cone_m")
             mark = lambda x: "✓" if x else ("✗" if x is not None else "—")    # noqa: E731
+            area = f" · 정지 구역 {mark(st.get('in_area'))}" if "in_area" in st else ""
+            verdict = "판정 전" if ok is None else ("통과" if ok else f"실패 ({s.get('reason')})")
             self.stop.setText(f"정지 확인: 앞코 → 마지막 출구 콘 {fmt_s(d, 2)} m · 정지 {mark(st.get('standstill'))} · "
-                              f"레인 안 {mark(st.get('in_lane'))} → {'통과' if ok else '실패'}")
-            set_color(self.stop, OK if ok else BAD)
+                              f"레인 안 {mark(st.get('in_lane'))}{area} → {verdict}")
+            set_color(self.stop, "#e6e9ee" if ok is None else (OK if ok else BAD))
         else:
             self.stop.setText("정지 확인 —")
             set_color(self.stop, DIM)
@@ -660,11 +697,14 @@ class Config:
     log_root: Path | None = None
     probe_s: float = 2.0
     ros: bool = True
+    judge: bool = True                  # start the event judge when none runs on this domain (stopped on close)
+    judge_args: list | None = None      # its extra arguments (tests: their tracks / log folders)
 
 
 class MainWindow(QMainWindow):
     def __init__(self, cfg: Config | None = None):
         super().__init__()
+        QApplication.instance().setFont(font(13))
         self.cfg = cfg = cfg or Config()
         self.domain = cfg.domain or os.environ.get("ROS_DOMAIN_ID", "0")
         self.lock_path = Path(cfg.lock_path) if cfg.lock_path else core.lock_path_default()
@@ -683,6 +723,7 @@ class MainWindow(QMainWindow):
         self.last_as_t = None
         self.event_phase = None
         self._closing = False
+        self._judge_tried = False
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -698,7 +739,6 @@ class MainWindow(QMainWindow):
         v.addLayout(mid, 1)
         self.logs = LogTail()
         v.addWidget(self.logs)
-        QApplication.instance().setFont(font(13))
         self.setStyleSheet(STYLE)
 
         self.runp.start.clicked.connect(self.on_start)
@@ -741,6 +781,13 @@ class MainWindow(QMainWindow):
         if "error" in p:
             return
         self.last_probe = p
+        if self.cfg.judge and not self._judge_tried and not (p.get("judge") or {}).get("up"):
+            self._judge_tried = True             # once: a judge that dies later is shown, not restarted
+            self.start_service("judge")
+            if "judge" in self.owned:
+                pid = self.owned["judge"].pid
+                p = dict(p, judge={"up": True, "pids": [pid], "owned_pid": pid})
+        self._judge_tried = True
         self.statusbar.on_probe(p)
         self.update_buttons()
 
@@ -867,7 +914,7 @@ class MainWindow(QMainWindow):
         if self.run is None or self.run.state != "running":
             return
         if self.run.sel.stack == "manual" and self.ros is not None:
-            self.ros.publish_select({"event": "", "track": self.run.sel.track, "driver": "manual"})
+            self.ros.publish_select({"event": "none", "track": self.run.sel.track, "driver": "manual"})
         self.stop_run("중지")
 
     def stop_run(self, why: str) -> None:
@@ -956,7 +1003,7 @@ class MainWindow(QMainWindow):
         mp = self.owned.get(name)
         if mp is not None and mp.running():
             return
-        cmd = core.service_command(name)
+        cmd = core.service_command(name, self.cfg.judge_args)
         if cmd is None:
             self.set_status(f"{name}: 실행 파일을 찾지 못함", BAD)
             return
@@ -991,7 +1038,7 @@ class MainWindow(QMainWindow):
             if run.lock is not None:
                 run.lock.release()
             run.state = "ended"
-        for name in ("recorder", "foxglove", "relay"):
+        for name in ("judge", "recorder", "foxglove", "relay"):
             mp = self.owned.get(name)
             if mp is not None:
                 mp.stop()

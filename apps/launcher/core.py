@@ -167,6 +167,8 @@ def build_plan(sel: Selection, py: str | None = None, stamp: str | None = None) 
     stamp = stamp or time.strftime("%Y%m%d_%H%M%S")
     plan = Plan(select={"event": sel.event, "track": sel.track,
                         "driver": "manual" if sel.stack == "manual" else "stack"})
+    if sel.event == "skidpad":
+        plan.select["scoring"] = "ksae"
     if not sel.track:
         plan.errors.append("트랙이 없습니다 (relay가 게임의 트랙을 알려 주지 않음)")
     if sel.stack == "manual":
@@ -299,9 +301,19 @@ def make_job():
     return make_kill_on_close_job()
 
 
-def service_command(name: str) -> list | None:
-    """How the launcher starts a service that is down (None: not available here)."""
+def service_command(name: str, judge_args: list | None = None) -> list | None:
+    """How the launcher starts a service that is down (None: not available here). judge: the event judge
+    (apps/laplab/judge.py, docs/19) with no selection (idle); the run panel's selection reaches it on
+    /ac/event/select. judge_args: its extra arguments (default: the game's tracks)."""
     main = main_checkout()
+    if name == "judge":
+        if judge_args is None:
+            judge_args = ["--tracks-dir", str(main / "tracks")]
+            veh = resolve_file(DEFAULT_VEHICLE)        # the car's footprint (else /ac/sensors/config's vehicle)
+            if veh:
+                judge_args += ["--vehicle", veh]
+        extra = judge_args
+        return [child_python(), str(LAPLAB / "judge.py"), "--event", "none", *extra]
     if name == "relay":
         exe = main / "ros2" / "install" / "lib" / "ac_relay" / "ac_relay.exe"
         cfg = main / "bridge" / "config" / "bridge.local.json"
@@ -366,7 +378,7 @@ def probe_services(domain: str, lock_path: Path, owned: dict | None = None) -> d
     launcher started (shown as such)."""
     import gamelock
     owned = owned or {}
-    out: dict = {"relay": {"up": False, "pids": [], "other_domain": []},
+    out: dict = {"relay": {"up": False, "pids": [], "other_domain": []}, "judge": {"up": False, "pids": []},
                  "recorder": {"up": False, "pids": [], "bag": None, "bag_bytes": 0, "loop": False},
                  "foxglove": {"up": False}, "lock": None, "disk_free_gb": None}
     try:
@@ -378,6 +390,9 @@ def probe_services(domain: str, lock_path: Path, owned: dict | None = None) -> d
             if name == "ac_relay.exe":
                 d = _proc_domain(p)
                 (out["relay"]["pids"] if d in (None, domain) else out["relay"]["other_domain"]).append(p.info["pid"])
+            elif name.startswith("python") and any(a.replace("\\", "/").endswith("laplab/judge.py") for a in cmd):
+                if _proc_domain(p) in (None, domain):
+                    out["judge"]["pids"].append(p.info["pid"])
             elif "bag_loop.sh" in joined and name.startswith("bash"):
                 out["recorder"]["loop"] = True
             elif ("bag" in cmd and "record" in cmd) or " bag record" in joined:
@@ -389,6 +404,7 @@ def probe_services(domain: str, lock_path: Path, owned: dict | None = None) -> d
     except ImportError:
         pass
     out["relay"]["up"] = bool(out["relay"]["pids"])
+    out["judge"]["up"] = bool(out["judge"]["pids"])
     out["recorder"]["up"] = bool(out["recorder"]["pids"])
     out["foxglove"]["up"] = port_open(FOXGLOVE_PORT)
     for k, mp in owned.items():
