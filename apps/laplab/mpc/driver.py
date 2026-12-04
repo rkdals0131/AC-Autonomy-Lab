@@ -111,6 +111,10 @@ DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance"
             # disturbance (before 13.11: the observer lags and clips at 2 m/s^2, so the measurement followed the grip
             # in use, which is mean - k sd: the store ratcheted down run over run)
             "mpc_grip_ay": 1.0, "mpc_grip_ay_tau": 0.1,
+            # no grip evidence while a wheel spins or locks (largest slip ratio above this; NaN = not known): the
+            # single-track's lateral forces have no combined slip, so a spinning launch read as a low mu (13.12:
+            # x0.7 plant, slip ratio 6-30 at 8-11 m/s without TC, mu 1.0 -> 0.53 in 0.3 s, stored for the next run)
+            "mpc_grip_sr_max": 0.25,
             # traction control on the executed throttle (0 = off): cut when the largest wheel slip ratio passes
             # mpc_tc_slip (the car drives all four wheels; at low grip a full-throttle launch spins them for
             # seconds and the front loses its lateral force - the unknown-grip study's x0.7 DNFs)
@@ -644,6 +648,9 @@ class MpcDriver:
             self.trim.stop_mode = bool(v)
         if v:                              # past the finish: what this run learned about the grip is kept
             self.save_grip()
+            if hasattr(self, "trim") and hasattr(self, "post"):   # the stop phase brakes within the grip in use
+                self.trim.stop_grip = (float(self.grip) * float(np.max(self.ay_tab[1])), float(self.post[0]),
+                                       math.sqrt(float(self.post[1])), float(self.params["mpc_grip_k"]))
 
     def _grip_key_parts(self, kind: bool = True) -> tuple[str, str, str]:
         """(car, track, session) of the grip store; the track part carries the event kind (track:skidpad, 13.11:
@@ -884,7 +891,8 @@ class MpcDriver:
         x0, s_abs = self.x0_from(o)
         self._observe(x0)
         if float(self.params["mpc_grip_bayes"]) > 0:
-            self._grip_bayes(x0, o.t)
+            sr = [abs(float(k)) for k in (o.slip_ratio or ()) if k == k]
+            self._grip_bayes(x0, o.t, spin=bool(sr) and max(sr) > float(self.params["mpc_grip_sr_max"]))
         else:
             self._grip_update(x0)
         self.sol.dist = self.dist
@@ -1018,20 +1026,21 @@ class MpcDriver:
             m = max(m, m + frac * (mu + probe * sd - m))
         return float(np.clip(m, MU_MIN, MU_MAX))
 
-    def _grip_bayes(self, x0: np.ndarray, t: float) -> None:
+    def _grip_bayes(self, x0: np.ndarray, t: float, spin: bool = False) -> None:
         """Grip posterior (mean, variance) of one friction scale for both axles; the variance only shrinks with
         informative excitation:
         - near the limit (model utilisation at the grip in use > 0.7): the measured lateral acceleration (model +
           the observer's lateral disturbance) over the model's, a Kalman update with noise mpc_grip_r / weight;
         - below the limit (both slip angles under 85 % of the peak slip): the lateral acceleration reached without
           saturating bounds the grip from below (x 0.95 margin), a truncated-normal update, once per new best bound.
+        Neither while a wheel spins or locks (spin: slip ratio above mpc_grip_sr_max).
         Random-walk drift mpc_grip_q per sqrt(s). The MPC plans with _mu_cmd (friction parameters and the speed
         target, sqrt, up to mpc_grip_vref_max)."""
         p = self.params
         mu, var, low = self.post
         var += float(p["mpc_grip_q"]) ** 2 * self.dt_step
         vx = float(x0[IX["vx"]])
-        if not (self.X is None or self.first or self.mode != "mpc" or vx < 6.0):
+        if not (self.X is None or self.first or self.mode != "mpc" or vx < 6.0 or spin):
             P = self.st.as_dict()
             for k in ("mu_y_f", "mu_y_r", "mu_x_f", "mu_x_r"):
                 P[k] = P[k] * self.grip

@@ -172,7 +172,7 @@ def main(argv=None) -> int:
     ap.add_argument("--probe", type=float, default=0.0, help="speed raise per run where the line is held and the "
                                                             "front is below its peak (m/s)")
     ap.add_argument("--dv-max", type=float, default=1.5, help="max |dv| (m/s)")
-    ap.add_argument("--scoring", choices=["fs", "ksae", "ksae_gates"], default="fs")
+    ap.add_argument("--scoring", choices=["fs", "ksae", "laps4"], default="fs")
     ap.add_argument("--transitions", choices=["tangent", "clothoid"], default="tangent")
     ap.add_argument("--session", default="")
     ap.add_argument("--output-root", default=str(REPO / "bridge" / "recordings" / "laptune"))

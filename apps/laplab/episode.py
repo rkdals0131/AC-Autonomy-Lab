@@ -108,6 +108,9 @@ def _run(env, driver, timer, start_pose, cfg: EpisodeConfig, recorder) -> dict:
         out["stop_s"] = round(obs.t - t_stop, 2)
         out["stop_d_max"] = round(d_max, 2)
         out["stopped"] = obs.speed <= 0.3
+        out["final_pose"] = [round(obs.x, 3), round(obs.y, 3), round(obs.yaw, 4)]
+        if hasattr(timer, "final"):     # e.g. skidpad: the standstill inside the stop area
+            out.update(timer.final(obs))
         hold_until = obs.t + 0.3
         while obs.t < hold_until:
             obs = env.step(Command(steer=0.0, throttle=0.0, brake=1.0))
@@ -136,7 +139,12 @@ def result_line(res: dict) -> str:
     if res.get("status") == "ok":
         laps = ", ".join(f"{t:.3f}" for t in res.get("lap_times", []))
         pen = sum(res.get("lap_penalties", []) or [0.0])
-        return (f"ok  cost {res['cost']:.3f}  laps [{laps}]" + (f" +{pen:g}s" if pen else "")
+        rec = (f"  record {res['record_s']:.3f} s ({res['record_rule']})" if res.get("record_s") is not None
+               else "")
+        sa = res.get("stop_area")
+        stop = (f"  stop {'in' if sa['in'] else 'OUT of'} area ({sa['source']}, nose {sa['nose_to_last_cone_m']:+.2f} m "
+                f"behind the last exit cone)" if sa else "")
+        return (f"ok  cost {res['cost']:.3f}{rec}  laps [{laps}]" + (f" +{pen:g}s" if pen else "")
                 + f"  cones {len(res.get('cones_hit', []))}  OC {res.get('off_course', 0)}"
-                + f"  vmax {res.get('v_max', 0):.1f}  ay {res.get('lat_acc_max', 0):.1f}")
+                + f"  vmax {res.get('v_max', 0):.1f}  ay {res.get('lat_acc_max', 0):.1f}" + stop)
     return f"DNF ({res.get('reason')}) at {res.get('progress_m', 0):.0f} m  cost {res['cost']:.1f}"

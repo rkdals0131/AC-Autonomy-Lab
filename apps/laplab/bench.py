@@ -794,7 +794,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cand", action="append", default=[], help="candidate: name=..,driver=..,params=<json>,"
                     "transitions=..,events=skidpad+accel (repeat)")
     ap.add_argument("--candidates", default="", help="JSON file with a list of candidate dicts")
-    ap.add_argument("--event", action="append", default=[], help="skidpad:<track>:<fs|ksae|ksae_gates>, "
+    ap.add_argument("--event", action="append", default=[], help="skidpad:<track>:<fs|ksae|laps4>, "
                     "accel:<track>, circuit:<track> (repeat)")
     ap.add_argument("--env", action="append", default=[], help="dyn:<model.json> or kinematic (repeat)")
     ap.add_argument("--suite", default="smoke", help=f"condition suite: {', '.join(SUITES)}")

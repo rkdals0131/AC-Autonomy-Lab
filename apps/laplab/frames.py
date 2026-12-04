@@ -141,8 +141,9 @@ class FrameRecorder:
             arr[f"log__{safe_name(k)}"] = np.array([r[12].get(k, math.nan) for r in rows], dtype=np.float64)
         fname = f"ep{self.episode:04d}.npz"
         np.savez_compressed(self.dir / fname, **arr)
-        keep = ("status", "reason", "cost", "lap_times", "laps4", "total_time", "progress_m", "v_max",
-                "lat_acc_max", "off_course", "predicted_s", "stop_m", "post_issue")
+        keep = ("status", "reason", "cost", "record_s", "record_rule", "lap_times", "timed_sum", "laps4",
+                "total_time", "progress_m", "v_max", "lat_acc_max", "off_course", "predicted_s", "stop_m", "stopped",
+                "stop_area", "post_issue")
         summ = {k: result[k] for k in keep if k in result}
         if "cones_hit" in result:
             summ["cones"] = len(result["cones_hit"])

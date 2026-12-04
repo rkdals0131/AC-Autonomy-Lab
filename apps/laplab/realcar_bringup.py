@@ -513,6 +513,28 @@ def bench_kind(event: str) -> str:
     return bench.parse_event(event)["kind"]
 
 
+def _gt_stop_course(summary: dict):
+    """The mock's / game's skidpad layout as a course (its stop area), when that area is marked by exit-lane cones;
+    None on the car, without the layout, or with a fallback area (the layout prior then decides alone)."""
+    track = summary.get("mock") or summary.get("game")
+    if not track or not (REPO / "tracks" / f"{track}.json").exists():
+        return None
+    from driver import VehicleInfo
+    from skidpad import SkidpadCourse, SkidpadGeometry
+    try:
+        geo = SkidpadGeometry.load(track, REPO / "tracks")
+    except (ValueError, KeyError):
+        return None
+    veh = VehicleInfo()
+    try:
+        from vehicle_spec import platform_config, vehicle_from_config
+        veh = vehicle_from_config(platform_config(summary["files"]["vehicle"]).get("vehicle", {}))
+    except Exception:  # noqa: BLE001 - the default footprint
+        pass
+    course = SkidpadCourse(geo, veh, scoring="ksae")
+    return course if course.stop_area[2] == "cones" else None
+
+
 def verdict(summary: dict, record: str, n_episodes: int) -> dict:
     """Did the stack really drive? Every process stayed up until the drive was done and it exited 0; from the
     drive's frame log (bridge/recordings/frames/<record>) every episode finished (status ok, no cones), its feed
@@ -541,7 +563,8 @@ def verdict(summary: dict, record: str, n_episodes: int) -> dict:
         ep["cmd_gaps"] = r.get("cmd_gaps")
         drv = r.get("driver") or {}
         ep["mpc"] = {k: drv.get(k) for k in ("hangs", "revivals", "rearms", "rearmed", "late_returns_s", "why",
-                                             "prepared") if k in drv}
+                                             "prepared", "grip_loaded", "mu_hat", "mu_sd", "grip_end", "t_sure")
+                     if k in drv}
         f = d / f"ep{int(r.get('episode', 0)):04d}.npz"
         if f.exists():
             z = np.load(f)
@@ -562,6 +585,22 @@ def verdict(summary: dict, record: str, n_episodes: int) -> dict:
     cm = summary.get("commands") or {}
     c["commands_in_range"] = cm.get("n", 0) > 0 and -1.0 <= cm["steer_min"] and cm["steer_max"] <= 1.0 \
         and 0.0 <= cm["pedal_min"] and cm["pedal_max"] <= 1.0
+    if summary.get("event") and bench_kind(summary["event"]) == "skidpad":
+        # art. 40 (4) and the user's rule: at standstill the nose is behind the exit straight's last cone pair, the
+        # rear past the finish line, the car inside the lane (against the course the driver ended with, from the
+        # course node's cones); with the layout known (mock / game) and its exit lane marked by cones, the
+        # standstill pose of the GT frames against it too
+        gt = _gt_stop_course(summary)
+        for e, r in zip(v["episodes"], res):
+            e.update({k: r.get(k) for k in ("record_s", "record_rule", "lap_times", "timed_sum", "stopped",
+                                            "stop_area")})
+            f = d / f"ep{int(r.get('episode', 0)):04d}.npz"
+            if gt is not None and f.exists():
+                x, y, yaw = np.load(f)["true"][-1, :3]
+                e["stop_area_gt"] = gt.stop_check(float(x), float(y), float(yaw))
+        c["stopped_in_area"] = bool(res) and all(
+            bool(e.get("stopped")) and bool((e.get("stop_area") or {}).get("in"))
+            and (e.get("stop_area_gt") or {"in": True})["in"] for e in v["episodes"])
     c["mpc_drove"] = bool(res) and all(e.get("mpc_share", 0.0) >= MPC_SHARE_MIN for e in v["episodes"])
     c["closed_loop"] = bool(res) and all(e.get("distance_m", 0) > 20.0 and e.get("v_max", 0) > 3.0
                                          for e in v["episodes"])
@@ -592,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mock-plant", default="dyn", choices=["dyn", "kinematic"],
                     help="--mock: dyn_platform.py on DynEnv (default) or mock_ac + ac_relay (kinematic)")
     ap.add_argument("--plant", default="", help="--mock dyn: the plant's DynEnv model (default: the stack's model)")
+    ap.add_argument("--seed", type=int, default=0, help="--mock dyn: the platform's cone detector noise seed")
     ap.add_argument("--game", default="", help="run on the running game's relay (domain 43) with this track (the "
                                                "game's); holds the game lock")
     ap.add_argument("--scenario", default="mission", choices=["mission", "res", "heartbeat"],
@@ -681,7 +721,7 @@ def main(argv: list[str] | None = None) -> int:
             summary["plant"] = a.plant or files["model"]
             procs["platform"] = Proc("platform", [py, str(HERE / "dyn_platform.py"), "--track", a.mock, "--model",
                                                   summary["plant"], "--vehicle", files["vehicle"], "--stats",
-                                                  str(log_dir / "platform_stats.json")],
+                                                  str(log_dir / "platform_stats.json"), "--seed", str(a.seed)],
                                      env, log_dir, job, priority=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
         elif a.mock:
             exe = REPO / "ros2" / "install" / "lib" / "ac_relay"
@@ -734,7 +774,9 @@ def main(argv: list[str] | None = None) -> int:
         procs["course"] = Proc("course", [py, str(HERE / "perception_course.py"), "--event", event, "--cones", cones,
                                           "--odom", a.odom, "--vehicle", files["vehicle"], "--below-normal",
                                           "--log", str(course_log)], env, log_dir, job)
-        cand = (f"name=mpc,driver=mpc.driver:make,est=st,model={files['model']},params={files['params']}")
+        from spec_stack import SKID_TRANSITIONS
+        cand = (f"name=mpc,driver=mpc.driver:make,est=st,model={files['model']},params={files['params']}"
+                + (f",transitions={SKID_TRANSITIONS}" if bench_kind(event) == "skidpad" else ""))
         dargs = [py, str(HERE / "drive.py"), "--env", "ros", "--platform", "realcar", "--odom", a.odom, "--vehicle",
                  files["vehicle"], "--event", event, "--cand", cand, "--est-model", files["model"],
                  "--perception", f"ros:{cones},protocol=online,remote=1", "--episodes", str(a.episodes),

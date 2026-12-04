@@ -6,7 +6,7 @@
 
 | 종목 | 코스 | 점수 |
 | --- | --- | --- |
-| Skidpad (`skidpad.py`) | 콘에서 두 원의 중심·반경을 맞추고 8자 경로를 만듦 | FS: 오른쪽 2바퀴째와 왼쪽 2바퀴째의 평균 + 콘 0.2초. KSAE: 출발선→결승선 전체 시간 + 콘 0.125초 (4장) |
+| Skidpad (`skidpad.py`) | 콘에서 두 원의 중심·반경을 맞추고 8자 경로를 만듦 | FS: 오른쪽 2바퀴째와 왼쪽 2바퀴째의 평균 + 콘 0.2초. KSAE: 오른쪽 2바퀴째 + 왼쪽 2바퀴째의 합 + 콘 0.125초 (4장) |
 | Acceleration (`accel.py`) | 트랙 JSON의 `accel` 블록, 규정 배치(75 m, 폭 3 m) 합성, 또는 Skidpad 맵의 진입 축 위 짧은 발진 구간 | 출발선→결승선 시간 + 콘 2초 |
 | 닫힌 트랙 (`courses.py`) | 트랙 JSON 중심선과 콘 코리도 | 랩타임 + 콘 2초, OC 10초 |
 
@@ -45,7 +45,7 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
 | --- | --- | --- |
 | `--env` | `ros` | `ros`는 게임, `kinematic`은 오프라인 대역, `dyn`은 게임 기록으로 맞춘 경량 시뮬레이터(8장, `--dyn-model` 필요) |
 | `--driver` | `path` | Skidpad 주행기. `path`는 pure pursuit + 속도 프로파일, `trim`은 한계 선회 주행기(`trim.py`) |
-| `--scoring` | `fs` | Skidpad 채점. `fs`, `ksae`(두 원 중심을 잇는 선이 출발·결승선), `ksae_gates`(진입·탈출 게이트가 출발·결승선) |
+| `--scoring` | `fs` | Skidpad 채점. `fs`(2바퀴째 둘의 평균), `ksae`(2바퀴째 둘의 합, 공식 기록), `laps4`(옛 KSAE 해석: 네 바퀴 전체) |
 | `--transitions` | `tangent` | Skidpad 전환 구간. `tangent`는 직선·원을 바로 잇고, `clothoid`는 곡률을 선형으로 바꿈 (4.2절) |
 | `--event` | `auto` | 종목. `auto`는 트랙 이름으로 정함(`skidpad`, `accel`, 그 밖은 닫힌 트랙). `launch`는 Skidpad 맵의 발진 구간 |
 | `--params` | `auto` | 튜닝할 파라미터 (쉼표 구분). `auto`는 종목별 목록, `all`은 전부. 나머지는 기본값 또는 `--init`의 값으로 고정 |
@@ -110,10 +110,20 @@ pixi run tune -- --replay bridge/recordings/laptune/<세션>/best.json --repeats
   - 2→3번째 통과가 오른쪽 계측 랩, 4→5번째가 왼쪽 계측 랩이고, 점수는 둘의 평균입니다.
   - 각 원에서 실제로 한 바퀴(±0.4바퀴)를 돌았는지 각도로 확인합니다.
   - 콘 접촉 1개당 0.2초입니다. 차 전체가 차선(두 고리, 진입·탈출 차선) 밖으로 나가면 DNF입니다.
-- **KSAE 채점 (`--scoring ksae`, 2026 KSAE 자율주행 포뮬러 규정 제40조를 우리가 읽은 방식):**
-  - 차 앞끝을 출발선 15 m 앞에 세우고, 출발선부터 결승선까지 전체 시간을 잽니다. 콘 1개당 0.125초, 차선 이탈은 DNF입니다.
-  - 규정의 배치도가 우리가 가진 문서에 없어 출발·결승선 위치는 두 가지로 읽을 수 있습니다. `ksae`는 두 원 중심을 잇는 선(네 바퀴 전체), `ksae_gates`는 진입·탈출 게이트(진입 직선 + 네 바퀴 + 탈출 직선)입니다.
-  - FS와 달리 진입 바퀴와 교차 직후 바퀴도 계측되므로, 전환 구간을 빨리 지나는 것이 중요해집니다.
+- **KSAE 채점 (`--scoring ksae`, 2026 KSAE 자율주행 포뮬러 규정 제40조, 대회에서 쓰는 방식):**
+  - 차 앞끝을 출발선(교차점의 계측선) 15 m 앞에 세웁니다.
+  - **공식 기록은 각 원의 두 번째 바퀴, 즉 오른쪽 2바퀴째와 왼쪽 2바퀴째의 합입니다**(2→3번째 통과 + 4→5번째 통과). 각 원의 첫 바퀴는 계측하지 않습니다. 국내 최상위 팀이 9초대입니다.
+  - 콘 1개당 0.125초(진출입 게이트 콘 포함, 제40조 ⑤)이고, 차선 이탈은 DNF입니다.
+  - 결과의 `record_s`가 이 기록(완주 시 cost와 같음)이고, `record_rule`에 규칙이 적힙니다. drive.py 에피소드 줄, bench 행, realcar 보고서가 이 값을 씁니다.
+- **옛 해석과의 대응 (2026-12-04 이전 결과):**
+  - 그 전의 `ksae`는 첫 통과부터 다섯 번째 통과까지 네 바퀴 전체였습니다. 지금은 `laps4`로 남겨 두었습니다. 이 문서와 docs/04, 07, 10의 그 날짜 이전 "KSAE" 시간(예: 게임 19.07–21 s)은 `laps4` 값입니다.
+  - 같은 주행의 새 `ksae` 기록은 `laps4`의 2번째와 4번째 바퀴의 합이고, FS 점수(2바퀴째 둘의 평균)의 정확히 두 배에 콘 벌점이 다릅니다. 예: 바퀴 [5.29, 5.05, 5.15, 5.03] s이면 `laps4` 20.52 s, `ksae` 10.08 s.
+  - `ksae_gates`(진입·탈출 게이트 사이 전체)는 없앴습니다.
+- **결승 뒤 (제40조 ④):** 기록은 다섯 번째 통과에서 정해지지만 주행은 끝나지 않습니다. 차는 탈출 차선을 따라 정지 구역까지 가서 완전히 멈추고, 그 뒤에 AS Finished입니다.
+  - 정지 구역: 결승 마커 M5부터 콘이 늘어선 탈출 차선의 끝(고리에서 시작해 6 m 넘게 끊기지 않는 탈출 차선 콘의 마지막)까지, 차선 반폭 안입니다. 실차에서는 course node가 지도에 올린 콘에서 구합니다.
+  - 탈출 차선 콘이 M5보다 4 m 넘게 뻗지 않으면(FSK 배치: 콘이 M5에서 끝남, skidpad_std: 차선 콘 없음) M5 뒤 10 m를 정지 구역으로 둡니다. 이것은 가정입니다(KSAE 배치도가 우리 문서에 없음). 현장에서 실제 구역을 재야 합니다.
+  - 경로의 속도 목표는 차 앞끝이 구역 끝 1 m 앞에 오는 점에서 0이 됩니다(`a_brake`로 감속, MPC는 계획 그립의 √배). 3 m/s 아래로 내려오면 정지 단계가 차를 세웁니다.
+  - 결과의 `stop_area`: 정지 자세에서 차체 네 모서리가 모두 구역 안인지(`in`), 구역(`area_m`, `source` cones / fallback), 구역 끝까지 남은 거리, 횡 오프셋.
 - **한계 주행:** FS 채점에서는 첫 바퀴를 계측하지 않으므로, 여기서 한계에 다가갑니다.
   - `ramp0`: 횡가속 목표를 `a_lat`의 이 비율에서 시작해 첫 바퀴의 75 % 지점까지 1로 올립니다.
   - `k_dv`, `dv_band`: 코너에서 경로보다 바깥으로 `dv_band` 넘게 밀리면, 넘은 만큼 속도 목표를 낮춥니다. 접지 한계를 넘은 속도에서 스스로 물러납니다.
@@ -251,7 +261,7 @@ pure pursuit는 앞의 한 점을 보고 반응만 하므로, 한계 선회에�
 - 닫힌 트랙: `line`부터 `k_us`까지 11개.
 - Skidpad: `line, a_lat, ramp0, t_preview, la_min, la_gain, k_cte, kp_speed, k_us, k_dv, dv_band`.
 - Skidpad + `--driver trim`: `line, a_lat, alpha_cap, k_alpha, tr_lambda, tr_zeta, tr_ki, tr_preview, k_us, tr_off0, dip0`.
-- Skidpad + `--driver trim` + KSAE 채점: `line, a_lat, alpha_cap, k_alpha, tr_lambda, tr_preview, k_us, tr_off0, ramp0, dip0, a_acc` (진입·전환 바퀴가 계측되므로 진입 가속과 `ramp0`도 튜닝). `path` 주행기는 KSAE에서 `a_acc`가 더해집니다.
+- Skidpad + `--driver trim` + `laps4` 채점: `line, a_lat, alpha_cap, k_alpha, tr_lambda, tr_preview, k_us, tr_off0, ramp0, dip0, a_acc` (진입·전환 바퀴가 계측되므로 진입 가속과 `ramp0`도 튜닝). `path` 주행기는 `laps4`에서 `a_acc`가 더해집니다. 새 `ksae`는 FS와 같은 바퀴를 재므로 FS와 같은 파라미터 목록입니다.
 - Acceleration/launch: `launch_thr, launch_ramp_s, tc_slip, tc_gain, la_min, k_cte`.
 
 ## 7. 확인된 것과 한계

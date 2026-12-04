@@ -266,25 +266,51 @@ class SkidpadTests(unittest.TestCase):
                               c.start_pose(p), EpisodeConfig(traj_hz=0))
             self.assertEqual(res["status"], "ok", res)
 
-    def test_ksae_scoring_times_the_whole_run(self):
-        from skidpad import SkidpadCourse, SkidpadGeometry
-        geo = SkidpadGeometry.standard()
-        for scoring in ("ksae", "ksae_gates"):
-            c = SkidpadCourse(geo, self.env.vehicle, scoring=scoring)
-            path = c.path(default_params())
-            x, y, _ = c.start_pose(path)
-            # front of the car 15 m before the start line
-            front = (np.array([x, y]) - geo.crossing) @ geo.forward + self.env.vehicle.front_m
-            self.assertAlmostEqual(float(front), c.start_line - 15.0, places=6)
-            res = run_episode(self.env, PathDriver(path, self.env.vehicle, default_params()), c.make_timer(path),
-                              c.start_pose(path), EpisodeConfig(traj_hz=0))
-            self.assertEqual(res["status"], "ok", res)
-            self.assertEqual(len(res["laps4"]), 4)
-            if scoring == "ksae":   # start and finish on the timing line: the four laps
-                self.assertAlmostEqual(res["total_time"], sum(res["laps4"]), places=2)
-            else:                   # plus the entry and exit straights
-                self.assertGreater(res["total_time"], sum(res["laps4"]) + 1.0)
-            self.assertAlmostEqual(res["cost"], res["total_time"] + 0.125 * len(res["cones_hit"]), places=3)
+    def test_ksae_record_is_the_second_laps_and_the_car_stops_in_the_stop_area(self):
+        """One run per layout, scored the three ways: ksae = 2nd right lap + 2nd left lap (+0.125 s/cone), fs = their
+        mean (+0.2 s/cone), laps4 = all four laps; after the last crossing the car drives out through the exit lane
+        and stands in the stop area, its nose behind the last exit-lane cone pair: on the cone-lined exit lane of a
+        surveyed layout (from its cones) and on the rule template without lane cones (the documented fallback past the finish marker)."""
+        from skidpad import STOP_FALLBACK_M, SkidpadCourse, SkidpadGeometry
+        layouts = [("std", SkidpadGeometry.standard(), "fallback")]
+        if (REPO / "tracks" / "acl_proving_ground-skidpad.json").exists():
+            layouts.append(("acl", SkidpadGeometry.load("acl_proving_ground-skidpad", REPO / "tracks"), "cones"))
+        for name, geo, src in layouts:
+            with self.subTest(layout=name):
+                res = {}
+                for scoring in ("ksae", "fs", "laps4"):
+                    c = SkidpadCourse(geo, self.env.vehicle, scoring=scoring)
+                    path = c.path(default_params())
+                    if scoring != "fs":     # front of the car 15 m before the start line (the timing line)
+                        x, y, _ = c.start_pose(path)
+                        front = (np.array([x, y]) - geo.crossing) @ geo.forward + self.env.vehicle.front_m
+                        self.assertAlmostEqual(float(front), -15.0, places=6)
+                    res[scoring] = r = run_episode(self.env, PathDriver(path, self.env.vehicle, default_params()),
+                                                   c.make_timer(path), c.start_pose(path), EpisodeConfig(traj_hz=0))
+                    self.assertEqual(r["status"], "ok", r)
+                    self.assertEqual(r["record_s"], r["cost"])
+                    sa = r["stop_area"]
+                    self.assertTrue(r["stopped"] and sa["in"], sa)
+                    self.assertEqual(sa["source"], src)
+                    # the nose behind the last exit cone (the stop line), by about the braking margin, not far short
+                    self.assertGreaterEqual(sa["nose_to_last_cone_m"], 0.0, sa)
+                    self.assertLess(sa["nose_to_last_cone_m"], 5.0, sa)
+                    self.assertGreater(sa["rear_past_finish_m"], 0.0, sa)
+                    a0, a1 = sa["area_m"]
+                    if src == "fallback":
+                        self.assertAlmostEqual(a1 - a0, STOP_FALLBACK_M, places=6)
+                    else:                    # the end of the cone-lined exit lane, past the finish marker
+                        self.assertGreater(a1, a0 + 4.0)
+                k, f, l4 = res["ksae"], res["fs"], res["laps4"]
+                pen = len(k["cones_hit"])
+                self.assertEqual(len(k["lap_times"]), 2)
+                self.assertAlmostEqual(k["record_s"], sum(k["lap_times"]) + 0.125 * pen, places=3)
+                self.assertAlmostEqual(f["record_s"], sum(f["lap_times"]) / 2 + 0.2 * len(f["cones_hit"]), places=3)
+                self.assertAlmostEqual(l4["record_s"], sum(l4["laps4"]) + 0.125 * len(l4["cones_hit"]), places=2)
+                # the timed laps are the 2nd lap of each ring: laps4[1] and laps4[3] of the same run
+                self.assertAlmostEqual(k["lap_times"][0], k["laps4"][1], places=3)
+                self.assertAlmostEqual(k["lap_times"][1], k["laps4"][3], places=3)
+                self.assertLess(k["record_s"], l4["record_s"] - 5.0)
 
     @pytest.mark.slow
     def test_tuner_runs_on_the_skidpad(self):
