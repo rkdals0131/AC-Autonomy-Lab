@@ -35,7 +35,9 @@ No game lock, no teleport (each episode waits until the car stands still where p
 automatic re-arm after an unexpected disarm (--retries 0), the vehicle from --vehicle (spec or sensor fragment)
 unless the platform publishes /ac/sensors/config, the course from the course node (--perception ...,remote=1
 required; the event's track is only the layout prior, e.g. skidpad:skidpad_std:ksae / accel:accel_std) and the
-timer / cone count on that estimated course. --odom: the pose input on either platform (default the game's GT).
+timer / cone count on that estimated course. --odom: the pose input on either platform (default the game's GT); in
+the game an estimate (localization.py node, docs/07 section 8) is the driver's state while the timer and cone hits
+stay on the GT (--wheel-cal: the calibrated rolling radius for the slip ratios from the wheel speeds).
 
 Recording (--record NAME, frames.py): bridge/recordings/frames/NAME/ (meta.json + ep*.npz, 60 Hz).
 Results: one line per episode on stdout and in meta.json (with the shadow agreement: steer/pedal RMSE).
@@ -401,10 +403,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--perception", default="", help="ros: drive the course estimated from a live cone topic "
                     "(perception_live.py): ros:<topic>[,protocol=online|static,look_s=2,refit_s=1,mapper=ghost|plain,"
                     "min_conf=0]; timer and cone hits stay on the GT course")
+    ap.add_argument("--wheel-cal", default="", help="with --odom: localization.py calibrate's JSON (the effective "
+                    "rolling radius for the slip ratios from the wheel speeds)")
     ap.add_argument("--traj-hz", type=float, default=0.0, help="trajectory samples kept in the results (0 = none)")
     ap.add_argument("--platform", default="ac", choices=["ac", "realcar"],
                     help="ros: the game / mock relay (ac) or the real car's car_bridge (realcar: contract topics only)")
-    ap.add_argument("--odom", default="/ac/ground_truth/ego/odom", help="ros: odometry topic (pose input)")
+    ap.add_argument("--odom", default="/ac/ground_truth/ego/odom", help="ros: odometry topic (pose input). In the "
+                    "game an estimate (e.g. /ac/estimation/odom, localization.py node) is the driver's state and the "
+                    "in-process perception map's poses, while the timer and cone hits stay on the GT")
     ap.add_argument("--vehicle", default="", help="ros: vehicle spec or sensor fragment JSON instead of "
                                                   "/ac/sensors/config")
     args = ap.parse_args(argv)
@@ -449,8 +455,10 @@ def _run(args, cands, ros: bool) -> int:
         if args.vehicle:
             from vehicle_spec import platform_config
             pcfg = platform_config(args.vehicle)
+        from localization import wheel_cal
         session = RosSession(lambda: AcRosEnv(owner="drive", stale_s=args.stale_s, odom_topic=args.odom,
-                                              platform=args.platform, config=pcfg),
+                                              platform=args.platform, config=pcfg,
+                                              radius_scale=wheel_cal(args.wheel_cal)),
                              retries=args.retries, stale_frames=args.stale_frames)
         try:
             env = session.open()
@@ -537,7 +545,7 @@ def _run(args, cands, ros: bool) -> int:
                         e = ClientEnv(e, feed)
                         keeper = None
                     else:
-                        feed = perc.feed(e.node)
+                        feed = perc.feed(e.node, odom_topic=args.odom)
                         e = FeedEnv(e, feed)
                         keeper = LeaseKeeper(e)
                     try:
@@ -576,6 +584,8 @@ def _run(args, cands, ros: bool) -> int:
                         feed.close()
                 if hasattr(e, "frames_skipped"):
                     res["frames_skipped"] = e.frames_skipped - fs0
+                if getattr(e, "est_topic", None):
+                    res["state_est"] = dict(e.est_stats)
                 if feed is not None:
                     rf = find_refit(sd.primary)
                     res["perception"] = {"map": pdiag, "feed": feed.summary(),
@@ -605,7 +615,7 @@ def _run(args, cands, ros: bool) -> int:
             res.pop("traj_fields", None)
             row = {"episode": k, "seed": seed, **{x: res.get(x) for x in ("status", "reason", "cost", "lap_times",
                                                                           "progress_m", "attempts",
-                                                                          "frames_skipped")},
+                                                                          "frames_skipped", "state_est")},
                    "cones": len(res.get("cones_hit", [])), "shadow_errors": dict(sd.shadow_errors),
                    "shadow_last_error": dict(sd.shadow_last_error)}
             if "perception" in res:

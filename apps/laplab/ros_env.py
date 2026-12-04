@@ -11,6 +11,13 @@ the car stands still where people put it, then arms. The vehicle comes from `con
 dict of vehicle_spec.platform_config) when the platform does not publish /ac/sensors/config. odom_topic: the pose
 input (an INS or an estimated odom instead of the game's GT). Privileged channels the car reports as NaN (wheel
 slips, loads) reach the drivers as None.
+
+platform="ac" with odom_topic other than the GT (e.g. /ac/estimation/odom from localization.py, docs/07 section 8):
+the GT stays the frame clock and the harness (reset/step return the GT frame: timer, cone hits), and observe(obs)
+returns the estimate of that frame (stamp = its header stamp) without the privileged wheel signals: slip angles and
+loads are None, slip ratios come from the wheel speeds and the estimated vx (what a traction control has), with the
+wheel radius times radius_scale (the calibrated effective rolling radius, localization.py calibrate). With the GT
+as odom_topic, or on the real car (no GT: odom_topic is the frame clock), observe(obs) is obs.
 """
 from __future__ import annotations
 
@@ -54,7 +61,8 @@ def _finite(v) -> tuple | None:
 
 class AcRosEnv:
     def __init__(self, owner: str = "laplab", stale_s: float = 1.0, odom_topic: str = GT_ODOM, platform: str = "ac",
-                 config: dict | None = None, still_timeout_s: float = 30.0):
+                 config: dict | None = None, still_timeout_s: float = 30.0, radius_scale: float = 1.0,
+                 state_wait_s: float = 0.012):
         if platform not in ("ac", "realcar"):
             raise ValueError(f"platform {platform}: ac or realcar")
         self.platform, self.odom_topic, self.still_timeout_s = platform, odom_topic, still_timeout_s
@@ -77,7 +85,14 @@ class AcRosEnv:
         self.ds: DriveState | None = None
         self.config: dict | None = None
         self.sim_results: dict[int, SimCommandResult] = {}
-        n.create_subscription(Odometry, odom_topic, self._on_odom, rel)
+        # the game: the GT is the frame clock, an estimate on odom_topic is only the driver's view (observe)
+        self.est_topic = odom_topic if platform == "ac" and odom_topic != GT_ODOM else None
+        self.state_wait_s, self.radius_scale = state_wait_s, radius_scale
+        self.est: dict[float, Odometry] = {}
+        self.est_stats = {"exact": 0, "older": 0, "wait_ms_max": 0.0}
+        n.create_subscription(Odometry, GT_ODOM if self.est_topic else odom_topic, self._on_odom, rel)
+        if self.est_topic:
+            n.create_subscription(Odometry, self.est_topic, self._on_est, rel)
         n.create_subscription(VehicleState, "/ac/vehicle/state", lambda m: self._store("vs", m), rel)
         n.create_subscription(DriveState, "/ac/drive/state", lambda m: self._store("ds", m), rel)
         n.create_subscription(WheelState, "/ac/wheels/state", lambda m: self._store("wheels", m), rel)
@@ -107,6 +122,42 @@ class AcRosEnv:
         self.odom_count += 1
         self.cb_count += 1
         self.last_odom_wall = time.monotonic()
+
+    def _on_est(self, m: Odometry) -> None:
+        self.est[round(_stamp(m.header), 4)] = m
+        while len(self.est) > 120:
+            self.est.pop(next(iter(self.est)))
+        self.cb_count += 1
+
+    def observe(self, o: Obs) -> Obs:
+        """The driver's view of the frame o: o itself, or the estimate on odom_topic for o's stamp (waits up to
+        state_wait_s for it; else the newest older estimate, its stamp tells the age)."""
+        if self.est_topic is None:
+            return o
+        key = round(o.t, 4)
+        w0 = time.monotonic()
+        while key not in self.est and time.monotonic() - w0 < self.state_wait_s:
+            rclpy.spin_once(self.node, timeout_sec=0.001)
+        m = self.est.get(key)
+        if m is None:
+            old = [k for k in self.est if k <= key]
+            if not old:
+                raise Interrupted(f"no_state_estimate on {self.est_topic}")
+            m = self.est[max(old)]
+            self.est_stats["older"] += 1
+        else:
+            self.est_stats["exact"] += 1
+        self.est_stats["wait_ms_max"] = max(self.est_stats["wait_ms_max"], (time.monotonic() - w0) * 1e3)
+        tw = m.twist.twist
+        w = self.wheels
+        slip = None
+        if w is not None:
+            v = max(abs(tw.linear.x), 1.0)
+            slip = tuple(float((float(om) * float(r) * self.radius_scale - tw.linear.x) / v)
+                         for om, r in zip(w.angular_velocity_radps, w.radius_m))
+        return Obs(t=o.t, x=m.pose.pose.position.x, y=m.pose.pose.position.y, yaw=_yaw(m.pose.pose.orientation),
+                   vx=tw.linear.x, vy=tw.linear.y, yaw_rate=tw.angular.z, gear=o.gear, rpm=o.rpm, slip_ratio=slip,
+                   slip_angle_deg=None, wheel_load_n=None, stamp=_stamp(m.header), steer_meas=o.steer_meas)
 
     def _drain(self, max_callbacks: int = 200) -> None:
         """Run every callback that is already waiting, so odom/state/wheels are the newest frame. spin_once runs one

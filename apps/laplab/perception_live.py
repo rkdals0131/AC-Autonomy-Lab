@@ -3,8 +3,8 @@ instead of GT + noise: the same ConeMapper / CourseEstimator / OnlineRefit as be
 
   ConeFeed       scans (stamp, xy base_link, labels) + a pose history -> mapper.add at the pose of each scan's
                  stamp (interpolated; a scan newer than the newest pose waits for it)
-  RosConeFeed    ConeFeed on an rclpy node: subscribes the cone topic and the GT odometry (the game's localization;
-                 the pose source is the only privileged input)
+  RosConeFeed    ConeFeed on an rclpy node: subscribes the cone topic and an odometry topic (default the GT one;
+                 drive.py --odom /ac/estimation/odom: the localization.py estimate, no privileged input)
   FeedEnv        env wrapper: after every reset / step the feed is pumped (so the map grows during the run and
                  OnlineRefit refits on it)
   look()         the static protocol in the game: stand (brake) at the start for look_s of sim time, mapping
@@ -444,6 +444,8 @@ def look(env, feed: ConeFeed, start: tuple[float, float, float], look_s: float =
         dt = o.t - t0
         if settled and ((dt >= look_s and feed.scans >= min_scans) or dt >= max_s):
             break
+    seen = getattr(env, "observe", None)
+    o = seen(o) if seen is not None else o       # the driver's own pose (an estimate, with drive.py --odom)
     return (o.x, o.y, o.yaw)
 
 
@@ -682,8 +684,9 @@ class PerceptionSetup:
     def new_mapper(self):
         return make_mapper(self.mapper_kind)
 
-    def feed(self, node):
-        return RosConeFeed(node, self.topic, make_mapper(self.mapper_kind), min_conf=self.min_conf)
+    def feed(self, node, odom_topic: str = "/ac/ground_truth/ego/odom"):
+        return RosConeFeed(node, self.topic, make_mapper(self.mapper_kind), odom_topic=odom_topic,
+                           min_conf=self.min_conf)
 
     def course(self, gt_course, vehicle, params: dict, feed: ConeFeed, pose0, keeper=None):
         """(course, path, wrap or None, map diag, estimator). Raises ValueError when no course can be fitted.

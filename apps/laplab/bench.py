@@ -39,6 +39,10 @@ Estimator (estimator.py): a candidate may put a state estimator between the obse
   (`est=st+filt`, see estimator.estimator_config). It uses the NOMINAL model JSON of the environment (it does not
   know the perturbation) and the measurement stamps (as a ROS stack would use header stamps). Conditions with
   slip_est then get the estimator's slip angles (from the predicted state) instead of noise.py's.
+Localization without GT (localization.py, docs/07 section 8): conditions with `fusion` (gnss | cones | dr, '*2'
+  = twice realcar.NOISE) give the driver the EKF estimate from emulated real-car sensors (localization.FusionEnv)
+  instead of GT + noise; the run's frame is the start pose, the car stands at the start for the static look (gyro
+  calibration), the perception map and the landmarks (package cones: the static course) use the same cone scans.
 Output: results.json (every run) and REPORT.md (per condition and aggregate: mean, worst, DNF rate, CVaR 20 %).
 """
 from __future__ import annotations
@@ -114,6 +118,15 @@ for _f in (3, 5, 8):
 CONDITIONS["real mid + no vy"] = {"group": "real", "loc": "mid", "perc": "mid", "privileged": False, "slip_est": True,
                                  "protocol": "online", "vy": False}
 
+# state from real-car sensors (localization.py): the perception course (calibrated `lidar` table, ghost mapper,
+# online refits), GT state as the reference, then each sensor package at 1x and 2x realcar.NOISE
+CONDITIONS["perc lidar online"] = {"group": "fusion", "perc": "lidar", "protocol": "online", "mapper": "ghost"}
+for _pk in ("gnss", "cones", "dr"):
+    for _k in (1, 2):
+        CONDITIONS[f"fusion {_pk}" + (f" x{_k}" if _k != 1 else "")] = {
+            "group": "fusion", "perc": "lidar", "protocol": "online", "mapper": "ghost", "fusion": f"{_pk}*{_k}",
+            "privileged": False}
+
 SUITES: dict[str, list[str]] = {
     "smoke": ["nominal", "loc mid", "perc mid", "real mid"],
     "standard": (["nominal"] + robust.CHECK_SET[1:] + ["loc low", "loc mid", "loc high", "no wheel signals",
@@ -131,15 +144,19 @@ SUITES: dict[str, list[str]] = {
                   + [f"latency {f}f" for f in LATENCY_FRAMES]
                   + [f"latency {f}f + no wheel signals + slip est" for f in (3, 5, 8)]),
 }
+SUITES["fusion"] = ["perc lidar online", "fusion gnss", "fusion gnss x2", "fusion cones", "fusion cones x2",
+                     "fusion dr", "fusion dr x2"]
 SUITES["full"] = list(CONDITIONS)
 
-GROUP_ORDER = ["nominal", "model", "loc", "loc_part", "priv", "perc", "perc_proto", "real", "latency"]
+GROUP_ORDER = ["nominal", "model", "loc", "loc_part", "priv", "perc", "perc_proto", "real", "latency", "fusion"]
 
 
 def is_stochastic(c: dict) -> bool:
-    """Seeds matter: some random localization component (latency alone is deterministic) or perception noise."""
+    """Seeds matter: some random localization component (latency alone is deterministic), perception noise or
+    emulated sensors (fusion)."""
     loc = loc_noise(c.get("loc"))
-    return (not replace(loc, latency_s=0.0).is_zero) or P.perc_noise(c.get("perc")) is not None
+    return ((not replace(loc, latency_s=0.0).is_zero) or P.perc_noise(c.get("perc")) is not None
+            or bool(c.get("fusion")))
 
 
 # ----------------------------------------------------------------------------------------------- candidates
@@ -488,7 +505,17 @@ def run_job(job: dict) -> dict:
                              wrap=wrap)
     noisy = ((not lcfg.is_zero) or (not cond.get("privileged", True)) or mapping is not None
              or not cond.get("vy", True))
-    if noisy:
+    fus = cond.get("fusion")
+    if fus:
+        from localization import CourseLandmarks, FusionEnv, fusion_spec
+        fdet = det if pcfg is not None else None
+        if fdet is None and fusion_spec(fus).package == "cones":     # GT course: the calibrated detector for scans
+            cones, labels = P.gt_cones(gt)
+            fdet = P.ConeDetector(P.perc_noise("lidar"), cones, labels, r_det)
+        env = FusionEnv(env, fus, _model(envd["model"]) if envd["kind"] == "dyn" else None, seed=r_env,
+                        detector=fdet, mapping=mapping, landmarks=CourseLandmarks.from_course(course),
+                        privileged=cond.get("privileged", False))
+    elif noisy:
         # with an estimator, the estimator makes the slip-angle estimate (from its predicted state) instead of
         # noise.py's single-track estimate at the measurement time
         slip_est = cond.get("slip_est", False) and (ecfg is None or ecfg.slip == "off")
@@ -501,7 +528,7 @@ def run_job(job: dict) -> dict:
                 "time": res.get("total_time") if res.get("total_time") is not None else
                 (round(sum(res.get("lap_times", [])), 4) if res["status"] == "ok" and res.get("lap_times") else None),
                 "laps": laps, "progress_m": res.get("progress_m"), "v_max": res.get("v_max")})
-    if noisy:
+    if noisy or fus:
         row["loc"] = env.summary()
     if ecfg is not None:
         row["est"] = drv.est.summary()
