@@ -49,7 +49,9 @@ the executed one; 0 the executed), mpc_warmup (dummy solves on a fresh solver; d
 (speed cap where the path's steering needs more than this share of the rate limit,
 0 off), mpc_vref_reach (speed target capped at the speed reachable at full throttle + this, m/s; 0 off) (A4,
 docs/10 section 11), and runtime cost weights mpc_w_n / mpc_w_chi / mpc_w_v / mpc_w_r / mpc_w_ddelta /
-mpc_w_dfx / mpc_w_term / mpc_ddelta_max / mpc_dfx_max (same compiled solver).
+mpc_w_dfx / mpc_w_term / mpc_ddelta_max / mpc_dfx_max (same compiled solver); recovery (docs/10 section 15):
+mpc_recover, mpc_recover_tau, mpc_recover_max_deg, mpc_front_band, mpc_front_trim, the front-lock limit mpc_abs, and
+mpc_sim_timing (benchmarks: simulated solve latency instead of the wall clock).
 """
 from __future__ import annotations
 
@@ -119,6 +121,12 @@ DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance"
             # mpc_tc_slip (the car drives all four wheels; at low grip a full-throttle launch spins them for
             # seconds and the front loses its lateral force - the unknown-grip study's x0.7 DNFs)
             "mpc_tc_slip": 0.0, "mpc_tc_gain": 5.0,
+            # front-lock limit (ABS) on the executed brake (0 = off; docs/10 section 15.9): the brake is cut while a
+            # front wheel's braking slip ratio is past mpc_abs x the front tyre's peak slip ratio (the DynEnv model's
+            # kappa_pk; on the car the measured slip ratio, slipmeas.py), by the excess over that peak (all of it at
+            # twice the peak), at once, and given back with ABS_TAU_S. A locked front wheel has no lateral force:
+            # the trim's and the MPC's braking in an understeer locked it (docs/10 section 15.8)
+            "mpc_abs": 0.0,
             # A4 command noise (docs/10 section 13.10): the OCP's steering state starts from this driver's own
             # last command, kept within mpc_exec_band (rad of wheel angle) of the command that was really executed
             # (commit_executed); the wheel-angle lag state follows the executed one. 0 = the executed command
@@ -133,7 +141,17 @@ DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance"
             # with time constant mpc_recover_tau (s; the yaw / lateral dynamics' order of magnitude), and the solve
             # is only cut off (STATUS_SLIDE, trim) beyond a rear slip angle of mpc_recover_max_deg (a spin, the
             # benchmark's 30 deg). 0: the earlier behaviour (cut off mpc_slide_deg beyond the rear slip limit)
-            "mpc_recover": 0.0, "mpc_recover_tau": 0.3, "mpc_recover_max_deg": 30.0}
+            "mpc_recover": 0.0, "mpc_recover_tau": 0.3, "mpc_recover_max_deg": 30.0,
+            # recovery with the front past its peak slip angle (an understeer): the plan's front slip angle is held
+            # between this share of the peak and the peak (0 = off: the funnel as for the other axle)
+            # and an understeer (a front-only slide in a corner, the car turning less than the path) is left to the
+            # trim driver (mpc_front_trim 1; docs/10 section 15.10)
+            "mpc_front_band": 0.9, "mpc_front_trim": 1.0,
+            # simulated solve timing (benchmarks; docs/10 section 15.9): 1 = the solve runs on the calling thread and
+            # the time budget / deadline checks read a latency computed from the work the solve did (SQP and QP
+            # iterations, SIM_MS_*), not the wall clock, so a closed loop in DynEnv gives the same result whatever
+            # the machine's load. 0 (default; the game and the car): the wall clock and the watchdog thread
+            "mpc_sim_timing": 0.0}
 _DEFAULT_CFG: MpcConfig | None = None    # process-wide override of MpcConfig() (experiments)
 GRIP_MIN, GRIP_MAX = 0.80, 1.15                # A2 estimate
 MU_MIN, MU_MAX = 0.5, 1.7                      # posterior estimate (mpc_grip_bayes)
@@ -434,6 +452,8 @@ class MpcDriver:
             if got is not None:
                 mu, var, self.grip_loaded = got
                 self.post = [mu, var, 0.0]   # the unsaturated bound is a fact of one run: not carried
+        # the front tyre's peak slip ratio (ABS): the model's tyre (a real car: its tyre data in the model JSON)
+        self.kappa_pk_f = float((dyn or {}).get("tyre_front", {}).get("kappa_pk", 0.10) or 0.10)
         self.ay_cap1 = np.stack([self.ay_tab[0], [model_st.steady_ay_max(st, float(v), st.apk_f, st.apk_r, 1.0)
                                                   for v in self.ay_tab[0]]])   # lateral limit at grip 1, full slip
         self.warm_ms = self.warm_up(int(round(float(p["mpc_warmup"]))))
@@ -483,7 +503,7 @@ class MpcDriver:
         try:
             sol.set_model(self.st, self.limits, self.cfg)
             for _ in range(n):
-                sol.solve(x0, stage, Xg, np.zeros((N, NU)), iters=1, deadline_s=float(self.params["mpc_deadline_s"]))
+                sol.solve(x0, stage, Xg, np.zeros((N, NU)), iters=1, deadline_s=self._deadline())
                 if sol.dead:
                     return (time.perf_counter() - w0) * 1e3
             sol.solver.reset(reset_qp_solver_mem=True)
@@ -512,6 +532,10 @@ class MpcDriver:
             sol = take_spare(self.sol.cfg)
             if sol is not None:
                 self.sol = sol
+        if self._sim_timing() and isinstance(self.sol, MpcSolver) and not self.sol.dead:
+            # simulated timing (a benchmark): every run starts from the same solver memory, whichever runs this
+            # process (a pool worker) did before
+            self.sol.solver.reset(reset_qp_solver_mem=True)
         self.rearms = 0
         self.revivals = 0
         self.retired = []
@@ -537,6 +561,10 @@ class MpcDriver:
         self.own = None                   # this driver's own last command (mpc_exec_band)
         self.first = True
         self.funnel_on = False            # the recovery funnel was open last frame (mpc_recover)
+        self.band_lo = None               # the front slip band's floor per node (mpc_front_band)
+        self.front_hold = False           # front-slide state (mpc_front_band): past the peak, until under the limit
+        self.understeer = False           # the front-slide state is an understeer (mpc_front_trim)
+        self.front_only = False           # the front-slide state began with the rear under its peak
         self.dist = np.zeros(3)
         self.delta_a = None               # actual wheel angle estimate (steering lag, A4)
         p = self.params
@@ -545,6 +573,7 @@ class MpcDriver:
         self.t_mpc0 = None
         self.grip_saved = False
         self.tc_cut = 0.0
+        self.abs_cut = 0.0
         self.ay_f = None                  # (t, vy, a_meas low-passed, a_model low-passed) for mpc_grip_ay
         self.yaw_off_n = 0                # grip updates made with the yaw disturbance at its bound
         self.t_sure = None                # time into the run when the grip sd first reached mpc_grip_sigma_done
@@ -752,6 +781,8 @@ class MpcDriver:
                 cmd = self._slew(cmd, log)
         if float(self.params["mpc_tc_slip"]) > 0.0 and not self.stop_mode:
             cmd = self._tc(cmd, o, log)
+        if float(self.params["mpc_abs"]) > 0.0:
+            cmd = self._abs(cmd, o, log)
         self.last = self.own = cmd
         log["wall_ms"] = (time.perf_counter() - w0) * 1e3
         self.log = log
@@ -771,6 +802,29 @@ class MpcDriver:
             return cmd
         log["tc"] = round(self.tc_cut, 3)
         return replace(cmd, throttle=float(cmd.throttle * (1.0 - self.tc_cut)))
+
+    ABS_TAU_S = 0.05                     # the brake is given back with this time constant (a wheel's spin-up)
+
+    def _abs(self, cmd: Command, o: Obs, log: dict) -> Command:
+        """Front-lock limit (mpc_abs > 0) on the executed brake, whichever driver made it (MPC, tail, trim, stop):
+        the braking slip ratio of the more locked front wheel (wheel speeds and the estimated speed: the game's /
+        DynEnv's channel, on the car slipmeas.py) past mpc_abs x the front peak slip ratio cuts the brake by the
+        excess over the peak in units of the peak (all of it at twice the peak), at once; the cut is given back
+        with ABS_TAU_S. One brake pedal: the cut takes the rear brake with it."""
+        sr = [float(k) for k in (o.slip_ratio or ())[:2] if k == k]
+        if not sr:
+            return cmd
+        lock = max(0.0, -min(sr))
+        kpk = max(self.kappa_pk_f * float(self.params["mpc_abs"]), 1e-3)
+        target = min(1.0, max(0.0, lock - kpk) / kpk)
+        a = 1.0 - math.exp(-self.dt_step / self.ABS_TAU_S)
+        self.abs_cut = target if target > self.abs_cut else self.abs_cut + a * (target - self.abs_cut)
+        if target > 0.0:
+            log["abs_req"] = round(target, 3)
+        if self.abs_cut <= 1e-3 or cmd.brake <= 0.0:
+            return cmd
+        log["abs"] = round(self.abs_cut, 3)
+        return replace(cmd, brake=float(cmd.brake * (1.0 - self.abs_cut)))
 
     def _slew(self, cmd: Command, log: dict) -> Command:
         """Fallback to trim: the wheel angle moves at most mpc_fb_slew x the MPC's own rate limit (ddelta_max) per
@@ -912,6 +966,11 @@ class MpcDriver:
         return True
 
     def _mpc(self, o: Obs, trim_cmd: Command, log: dict) -> Command:
+        if getattr(self, "sim_revive", False):   # a simulated missed deadline last frame (mpc_sim_timing): revived
+            self.sim_revive = False
+            self.revivals += 1
+            self._shadow_restart()
+            log["revive"] = self.revivals
         if self.sol.dead and not (self._revive(log) or self._rearm(log)):
             # a solve hung earlier this episode and there is no spare (yet / any more): trim
             log.update({"mode": "trim", "why": "dead", "fallback": 1, "status": STATUS_HUNG})
@@ -942,6 +1001,7 @@ class MpcDriver:
         alpha_r = abs(math.atan2(x0[IX["vy"]] - self.st.lr * x0[IX["r"]], max(x0[IX["vx"]], 1.0)))
         recover = float(self.params["mpc_recover"]) > 0.0
         self.sol.lim_nodes = self._funnel(x0, stage, log) if recover else None
+        self.sol.slip_f_lo = self.band_lo if self.sol.lim_nodes is not None else None
         if self.sol.lim_nodes is not None and not self.funnel_on and not self.first and self.X is not None:
             # a slide begins (a disturbance the plan did not predict): the warm start is shifted by the measured
             # minus predicted state, fading with the funnel, and the step gets the iterations of a fresh start
@@ -960,14 +1020,18 @@ class MpcDriver:
         self.sol.fxsat = 1.0 if self.funnel_on else 0.0
         gate = (math.radians(float(self.params["mpc_recover_max_deg"])) if recover else
                 self.limits.alim_r + math.radians(float(self.params["mpc_slide_deg"])))
-        if alpha_r > gate:
+        # an understeer (_funnel): the trim driver steers it. The model's tyre past its peak is where the plan
+        # was least reliable (docs/10 section 15.10); the trim holds the path's steering and slows the car, the
+        # front-lock limit (mpc_abs) keeps its braking off a locked front
+        understeer = recover and float(self.params["mpc_front_trim"]) > 0.0 and self.understeer
+        if alpha_r > gate or understeer:
             # sliding far beyond the rear slip limit: outside the model's range, and the QPs from such states
             # failed (max iterations, then NaN). Leave it to the trim driver; solve again once back in range.
             status, ok_num = STATUS_SLIDE, False
             self.sol.stats = {"status": STATUS_SLIDE, "time_s": 0.0, "slack_max": 0.0}
         else:
-            deadline = float(self.params["mpc_deadline_s"])
-            if 0.0 <= float(self.params["mpc_hang_at"]) <= o.t and not self.hang_done:
+            deadline = self._deadline()
+            if not self._sim_timing() and 0.0 <= float(self.params["mpc_hang_at"]) <= o.t and not self.hang_done:
                 # test hook: a real missed deadline; the call comes back mpc_hang_s after it
                 self.sol.stall_next, self.hang_done = deadline + float(self.params["mpc_hang_s"]), True
             try:
@@ -977,16 +1041,25 @@ class MpcDriver:
                 status, ok_num = -2, False
         stats = self.sol.stats
         self.log = log
+        solve_ms = stats.get("time_s", 0.0) * 1e3      # the wall time the solve took (acados time_tot): logged
+        t_dec = solve_ms                               # the time the budget check reads
+        if self._sim_timing() and status not in (STATUS_SLIDE, STATUS_HUNG):
+            # the budget and deadline checks read the simulated latency; a simulated miss of the deadline is a hang
+            # whose call came back at once: the result is dropped and the instance solves in shadow (as _revive)
+            t_dec = log["solve_ms_sim"] = (self.SIM_MS_PER_SQP * iters
+                                           + self.SIM_MS_PER_QP_ITER * int(stats.get("qp_iter", 0)))
+            if t_dec > float(self.params["mpc_deadline_s"]) * 1e3:
+                status, ok_num = STATUS_HUNG, False
+                self.sim_revive = True
         slack_early = self._early_slack() if ok_num else float("inf")
-        solve_ms = stats.get("time_s", 0.0) * 1e3
         log.update({"status": int(status), "solve_ms": solve_ms, "slack": slack_early, "qp_iter": int(stats.get("qp_iter", 0)),
                     "slack_max": stats.get("slack_max", 0.0), "iters": iters, "s": s_abs,
                     "n": float(x0[IX["n"]]), "v_ref": float(stage[0, 5]), "vx": float(x0[IX["vx"]]),
-                    "alpha_f0": self._alpha_f(x0), "delta0": float(x0[IX["delta"]]),
+                    "alpha_f0": self._alpha_f(x0), "alpha_r0": math.degrees(alpha_r), "delta0": float(x0[IX["delta"]]),
                     "dax": float(self.dist[0]), "day": float(self.dist[1]), "dr": float(self.dist[2]),
                     "grip": float(self.grip), "mu_hat": float(self.post[0]), "mu_sd": math.sqrt(self.post[1])})
         why = ("hung" if status == STATUS_HUNG else "slide" if status == STATUS_SLIDE else "nan" if not ok_num else "status" if status not in (0, 2) else
-               "time" if solve_ms > self.params["mpc_budget_ms"] * iters else
+               "time" if t_dec > self.params["mpc_budget_ms"] * iters else
                "slack" if slack_early > self.params["mpc_slack_max"] and not self.funnel_on else "")
         healthy = not why
         if why:
@@ -1012,7 +1085,10 @@ class MpcDriver:
             self.X, self.U = self.sol.x.copy(), self.sol.u.copy()
             log["mode"] = "recover"
             return trim_cmd
-        if self.mode == "mpc" and self.X is not None and self.tail < TAIL_FRAMES:
+        # recovery: no tail while the front is past its peak slip angle: the previous plan was linearized on the
+        # tyre's falling side, and repeating it unwound the steering (docs/10 section 15.8)
+        front_slide = recover and math.radians(abs(self._alpha_f(x0))) > self.lim_info["apk_f"]
+        if self.mode == "mpc" and self.X is not None and self.tail < TAIL_FRAMES and not front_slide:
             self.tail += 1
             t = (self.tail + 1) * self.dt_meas
             d = float(np.interp(t, self.t_nodes, self.X[:, IX["delta"]]))
@@ -1024,6 +1100,24 @@ class MpcDriver:
         self.first = True
         log["mode"] = "trim"
         return trim_cmd
+
+    # simulated solve latency (mpc_sim_timing): a fixed cost per SQP iteration (linearization, condensing) plus one
+    # per QP (HPIPM) iteration, the least-squares fit of acados time_tot on this repo's solver on an idle PC
+    # (docs/10 section 15.9). Only the budget / deadline decisions read it; the logged solve_ms stays the wall time
+    SIM_MS_PER_SQP = 0.9
+    SIM_MS_PER_QP_ITER = 0.1
+
+    def _sim_timing(self) -> bool:
+        return float(self.params.get("mpc_sim_timing", 0.0)) > 0.0
+
+    SIM_HANG_S = 5.0                     # simulated timing: the watchdog only catches a call that never returns
+
+    def _deadline(self) -> float:
+        """The watchdog's wall-clock deadline (s) for a solve. With simulated timing the simulated latency is
+        checked against mpc_deadline_s instead, and the watchdog keeps only SIM_HANG_S, a hundred times any solve
+        seen under load: it catches HPIPM stuck for good (seen once in the synthetic benchmark, ring_beta-5), which
+        is then retired as in the real-time path (what follows a real hang - the spare - is not deterministic)."""
+        return self.SIM_HANG_S if self._sim_timing() else float(self.params["mpc_deadline_s"])
 
     FUNNEL_HEADROOM = 1.2                   # the measured excess x this at the first node (the slide may still grow)
 
@@ -1046,9 +1140,31 @@ class MpcDriver:
         # open only in a slide: a tyre past its peak slip angle or an axle outside its friction ellipse. Between the
         # planning limit (mpc_alpha_k x the peak) and the peak the car is still on the rising part of the curve:
         # normal driving at the limit, unchanged
-        slide = (abs(float(T["alpha_f"])) > self.lim_info["apk_f"] or abs(float(T["alpha_r"])) > self.lim_info["apk_r"]
+        self.band_lo = None
+        apk_f = float(self.lim_info["apk_f"])
+        a0 = abs(float(T["alpha_f"]))
+        front = a0 > apk_f
+        slide = (front or abs(float(T["alpha_r"])) > self.lim_info["apk_r"]
                  or max(float(T["ell_f"]), float(T["ell_r"])) > 1.0)
-        if not slide or not (ex > 0.0).any():
+        band = float(self.params["mpc_front_band"]) > 0.0
+        if band or float(self.params["mpc_front_trim"]) > 0.0:
+            # front-slide state: from past the peak until back under the planning limit (hysteresis). In between,
+            # the plan linearizes the tyre at its peak, where the force barely depends on the slip angle: released
+            # to the symmetric limit there, one RTI step swung the plan's front slip to the other side
+            if front and not self.front_hold:
+                # a front-only slide: at its onset the rear is still under its peak (else the whole car slides: a
+                # sideslip step, an oversteer)
+                self.front_only = abs(float(T["alpha_r"])) <= float(self.lim_info["apk_r"])
+            self.front_hold = front or (self.front_hold and a0 > float(lim[1]))
+        hold = band and self.front_hold and not front
+        # an understeer: a front-only slide in a corner, the front's slip angle on the corner's side (not a
+        # countersteer) and the car turning less than the path (yaw rate under vx kappa). A whole-car sideslip, on
+        # a straight or in the ring, and an oversteer the plan countersteers stay with the MPC
+        kap = float(stage[0, 0])
+        under = kap * (float(x0[IX["r"]]) - float(x0[IX["vx"]]) * kap) < 0.0
+        self.understeer = bool(self.front_hold and self.front_only and abs(kap) > 1e-3
+                               and float(T["alpha_f"]) * kap > 0.0 and under)
+        if (not slide or not (ex > 0.0).any()) and not hold:
             return None
         g = self.FUNNEL_HEADROOM * np.exp(-self.t_nodes / max(float(self.params["mpc_recover_tau"]), 1e-3))
         L = np.tile(lim, (len(self.t_nodes), 1))
@@ -1056,7 +1172,31 @@ class MpcDriver:
         # the front slip angle follows the steering: its excess closes as fast as the wheel-angle rate allows (in
         # understeer: steer back toward the peak, never more lock), not with the chassis time constant
         t_f = max(float(ex[1]) / max(float(self.cfg.ddelta_max), 1e-3), float(self.t_nodes[1]))
-        L[:, 1] += ex[1] * self.FUNNEL_HEADROOM * np.clip(1.0 - self.t_nodes / t_f, 0.0, 1.0)
+        if front and float(self.params["mpc_front_band"]) > 0.0:
+            # front past its peak slip angle: the plan holds the front's lateral force instead of the funnel. Its slip
+            # angle stays between mpc_front_band x the peak and the peak (from the measured one down at the steering
+            # rate: what the actuator can reach), for the time that takes plus the chassis time constant; beyond,
+            # the planning limit. The model's tyre falls past the peak, and its linearization there reads less slip
+            # as more force: without a floor the plan unwound the steering far below the peak, with the funnel's
+            # 1.2 x headroom it held the front past the peak frame after frame (docs/10 section 15.8)
+            a0 = abs(float(T["alpha_f"]))
+            t_hold = max(t_f, float(self.params["mpc_recover_tau"]))
+            on = self.t_nodes <= t_hold
+            up = np.maximum(apk_f, a0 - float(self.cfg.ddelta_max) * self.t_nodes)
+            L[on, 1] = up[on]
+            lo = np.zeros(len(self.t_nodes))
+            lo[on] = float(self.params["mpc_front_band"]) * apk_f / up[on]
+            self.band_lo = math.copysign(1.0, float(T["alpha_f"])) * lo     # signed, in units of the node's alim_f
+            log["front_band"] = 1
+        elif hold:
+            # back under the peak, still above the planning limit: the peak bounds the front for the chassis time
+            # constant, and its slip angle keeps the corner's sign (floor 0)
+            on = self.t_nodes <= float(self.params["mpc_recover_tau"])
+            L[on, 1] = apk_f
+            self.band_lo = np.where(on, math.copysign(1e-6, float(T["alpha_f"])), 0.0)
+            log["front_band"] = 2
+        else:
+            L[:, 1] += ex[1] * self.FUNNEL_HEADROOM * np.clip(1.0 - self.t_nodes / t_f, 0.0, 1.0)
         L[:, 2] += ex[2] * g
         log["funnel"] = [round(float(ex[0]), 3), round(math.degrees(ex[1]), 2), round(math.degrees(ex[2]), 2)]
         return L

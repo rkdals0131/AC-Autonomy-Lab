@@ -55,9 +55,11 @@ def mpc_params(mpc_cfg: dict | None) -> dict:
     lateral limit is the model's steady-state limit at the planned grip (refs.PathRef.build), not the path
     follower's default a_lat (8 m/s^2: 52 % of the model's on a skidpad, so the grip posterior never got near
     the limit it learns from; docs/10 section 13.12). mpc_tc_slip 0.3: traction control on the slip ratio (on the
-    car measured, slipmeas.py; docs/10 sections 13.3, 14): at low grip the full-throttle launch spins the wheels."""
+    car measured, slipmeas.py; docs/10 sections 13.3, 14): at low grip the full-throttle launch spins the wheels.
+    mpc_recover 1 and mpc_abs 1: the slide recovery and the front-lock limit on the brake (docs/10 sections 15,
+    15.10; the recovery benchmark on the fitted and the synthetic car)."""
     p = {"mpc_grip_bayes": 1.0, "mpc_grip_store": 1.0, "mpc_grip_k": 1.5, "mpc_grip_vref_max": 1.6,
-         "mpc_a_lat": 0.0, "mpc_tc_slip": 0.3}
+         "mpc_a_lat": 0.0, "mpc_tc_slip": 0.3, "mpc_recover": 1.0, "mpc_abs": 1.0}
     p.update((mpc_cfg or {}).get("candidate_params", {}))
     return p
 

@@ -18,7 +18,9 @@ only sees it through its estimator):
 - throttle:  the plant's throttle held at 1 for a while in the ring (power-on; the car's drivetrain decides
              whether that is oversteer: the axle torque split is reported);
 - launch:    a standing Accel start without traction control on a low-grip surface (wheelspin), no injection.
-Seeds move the injection point along the path (0-10 m).
+Seeds move the injection point along the path (0-10 m). `run` drives the MPC with simulated solve timing
+(mpc_sim_timing; --realtime: the wall clock): a run is a function of the scenario and the seed, not of the
+machine's load or of the runs a pool worker did before (docs/10 section 15.10).
 
 The game (`game`, docs/10 section 15): only the beta scenarios. The car drives the event on the game's track with the
 candidate's full stack (drive.py's live loop) and, at the injection point, the relay's SET_VELOCITY sim command sets
@@ -103,11 +105,17 @@ def scenarios() -> dict[str, Scenario]:
     return {s.name: s for s in out}
 
 
-# controllers: the real-car MPC configuration (spec_stack.mpc_params) without the grip store (no file written)
+# controllers: the real-car MPC configuration before R3 (spec_stack.mpc_params without mpc_recover / mpc_abs) without
+# the grip store (no file written); mpc_new is the real-car configuration since R3, mpc_abs the front-lock limit alone.
+# The benchmark's MPC runs with simulated solve timing (mpc_sim_timing, docs/10 section 15.9): a run's result is a
+# function of the scenario and the seed, not of the machine's load (with the wall clock, the same seed gave 0-2
+# spins of 3 in ring_throttle); run --realtime for the wall-clock budget and watchdog of the game and the car
 REAL = {"mpc_grip_bayes": 1.0, "mpc_grip_store": 0.0, "mpc_grip_k": 1.5, "mpc_grip_vref_max": 1.6,
         "mpc_a_lat": 0.0, "mpc_tc_slip": 0.3}
+SIM_TIMING = {"mpc_sim_timing": 1.0}
 CTRLS = {"mpc_old": ("mpc.driver:make", {**REAL, "mpc_recover": 0.0}),
-         "mpc_new": ("mpc.driver:make", {**REAL, "mpc_recover": 1.0}),
+         "mpc_new": ("mpc.driver:make", {**REAL, "mpc_recover": 1.0, "mpc_abs": 1.0}),
+         "mpc_abs": ("mpc.driver:make", {**REAL, "mpc_recover": 0.0, "mpc_abs": 1.0}),
          "trim": ("trim", dict(REAL))}
 
 
@@ -309,8 +317,8 @@ def inner_driver(drv, depth: int = 10):
 # ----------------------------------------------------------------------------------------------- one run
 def run_one(job: dict) -> dict:
     """One scenario x controller x seed. job: scenario, ctrl, seed, plant (model path or ''), model (MPC nominal)."""
-    if job.get("model"):
-        os.environ["LAPLAB_MPC_MODEL"] = job["model"]
+    if "model" in job:     # '' = the synthetic model (a path that does not exist), not the default fitted one
+        os.environ["LAPLAB_MPC_MODEL"] = job["model"] or "synthetic"
     import bench
     from courses import make_course
     from driver import default_params
@@ -319,7 +327,7 @@ def run_one(job: dict) -> dict:
     from envs import Interrupted
     sc = scenarios()[job["scenario"]] if isinstance(job["scenario"], str) else job["scenario"]
     drv_name, cparams = CTRLS[job["ctrl"]] if isinstance(job["ctrl"], str) else job["ctrl"]
-    params = {**cparams, **sc.params, **job.get("params", {})}
+    params = {**cparams, **({} if job.get("realtime") else SIM_TIMING), **sc.params, **job.get("params", {})}
     plant = load_params(job["plant"]) if job.get("plant") else None
     env = DynEnv(plant)
     cand = bench.Candidate(name=str(job["ctrl"]), driver=drv_name, params=params, estimator="st",
@@ -374,7 +382,7 @@ def cmd_run(a) -> int:
     model = a.model if a.model is not None else _default_model()
     plant = a.plant if a.plant is not None else model
     scs = list(scenarios()) if a.scenarios == "all" else a.scenarios.split(",")
-    jobs = [{"scenario": s, "ctrl": c, "seed": k, "plant": plant, "model": model}
+    jobs = [{"scenario": s, "ctrl": c, "seed": k, "plant": plant, "model": model, "realtime": a.realtime}
             for s in scs for c in a.ctrl.split(",") for k in range(a.seeds)
             if not (s.endswith("_nominal") and k > 0)]
     out = OUT_DIR / a.out
@@ -393,7 +401,7 @@ def cmd_run(a) -> int:
             print(f"{r['scenario']:20s} {r['ctrl']:8s} s{r['seed']} {r.get('status')} t_rec={r.get('t_rec')} "
                   f"bmax={r.get('beta_max_deg')} dev={r.get('dev_max_m')} spin={r.get('spin')} "
                   f"cones={r.get('cones')} drove={r.get('drove')}", flush=True)
-    meta = {"model": model, "plant": plant, "ctrls": {k: CTRLS[k] for k in a.ctrl.split(",")},
+    meta = {"model": model, "plant": plant, "ctrls": {k: CTRLS[k] for k in a.ctrl.split(",")}, "realtime": a.realtime,
             "thresholds": {"beta_ok_deg": BETA_OK_DEG, "r_band_g": R_BAND_G, "hold_s": HOLD_S,
                            "spin_beta_deg": SPIN_BETA_DEG, "spin_head_deg": SPIN_HEAD_DEG, "window_s": WINDOW_S}}
     (out / "results.json").write_text(json.dumps({"meta": meta, "rows": rows}, indent=1), encoding="utf-8")
@@ -574,6 +582,8 @@ def main(argv=None) -> int:
     r.add_argument("--out", default="recovery")
     r.add_argument("--model", default=None, help="MPC nominal model JSON (default: mpc.driver's; '' synthetic)")
     r.add_argument("--plant", default=None, help="plant model JSON (default: the MPC's nominal; '' synthetic)")
+    r.add_argument("--realtime", action="store_true",
+                   help="the MPC's solve budget and watchdog on the wall clock (default: simulated, deterministic)")
     g = sub.add_parser("game", help="the beta scenarios in the game (relay running; takes the game lock)")
     g.add_argument("--ctrl", default="mpc_old,mpc_new")
     g.add_argument("--scenarios", default="ring_beta-10,ring_beta+15,straight_beta10")

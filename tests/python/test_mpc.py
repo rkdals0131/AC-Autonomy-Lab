@@ -443,7 +443,10 @@ class TestOcpOval(unittest.TestCase):
         dyn = dyn_defaults()
         env = DynEnv(dyn)
         course = make_course("oval", env.vehicle, driver="trim")
-        p = default_params()
+        # simulated solve timing (mpc_sim_timing, docs/10 section 15.10): the fallbacks are the plan's own, not the
+        # machine's load (a loaded run went over the share with time-budget fallbacks); the wall time of every solve
+        # is still checked against the watchdog deadline below
+        p = {**default_params(), "mpc_sim_timing": 1.0}
         path = course.path(p)
         st = fit_st(dyn, seconds=4.0, validate=False)
         drv = MpcDriver(path, env.vehicle, p, course=course, st=st, dyn=dyn, cfg=cfg, solver=shared_solver(cfg))
@@ -454,6 +457,8 @@ class TestOcpOval(unittest.TestCase):
         self.assertLess(s["fallback_share"], 0.05)
         self.assertEqual(s["status_bad"], 0)
         self.assertLess(s["solve_ms_p50"], 20.0)
+        from contract import SOLVE_DEADLINE_MAX_S
+        self.assertLess(s["solve_ms_max"], SOLVE_DEADLINE_MAX_S * 1e3)     # no real deadline miss (wall time)
 
     def test_warm_up_neutral(self):
         """A4 13.10: the cold-start warm-up (dummy solves, then a solver memory reset) leaves the commands unchanged."""

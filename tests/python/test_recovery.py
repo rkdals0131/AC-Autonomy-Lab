@@ -2,7 +2,9 @@
 out of it, the earlier MPC (mpc_recover 0) does not; normal Skidpad driving is the same. Synthetic plant and MPC model
 (dynenv.default_params), synthetic KSAE skidpad (skidpad_std), the real-car MPC configuration (estimated state,
 grip posterior, TC). Thresholds are the benchmark's physics bands (|beta - beta_ref| < 2 deg and the yaw-rate band,
-held 0.5 s), the course rules (cones, DNF) and the 0.1 s solve deadline."""
+held 0.5 s), the course rules (cones, DNF) and the 0.1 s solve deadline. The benchmark's MPC runs with simulated solve
+timing (mpc_sim_timing): a run is a function of the scenario and the seed, not of the machine's load or of the runs a
+worker process did before (docs/10 section 15.9); test_benchmark_deterministic checks that."""
 from __future__ import annotations
 
 import os
@@ -18,10 +20,25 @@ sys.path.insert(0, str(REPO / "apps" / "laplab"))
 from mpc.ocp import acados_available  # noqa: E402
 
 
-def run(scenario: str, ctrl: str) -> dict:
+def run(scenario: str, ctrl: str, seed: int = 0, car: str = "synthetic", keep_trace: bool = False) -> dict:
     import recovery as R
-    # synthetic MPC model and plant: a model path that does not exist -> dynenv.default_params
-    return R.run_one({"scenario": scenario, "ctrl": ctrl, "seed": 0, "plant": "", "model": "synthetic"})
+    # synthetic MPC model and plant: a model path that does not exist -> dynenv.default_params; else the fitted
+    # model file is both the plant and the MPC's model (the benchmark's default)
+    plant = "" if car == "synthetic" else car
+    return R.run_one({"scenario": scenario, "ctrl": ctrl, "seed": seed, "plant": plant, "model": car,
+                      "keep_trace": keep_trace})
+
+
+def _run_job(job: tuple) -> dict:
+    r = run(*job)
+    return {**r, "job": job}
+
+
+def fitted_model() -> str | None:
+    """The fitted DynEnv model the benchmark drives by default (bridge/recordings, this PC only), or None."""
+    from mpc.driver import DEFAULT_MODEL, MODELS_DIR
+    p = MODELS_DIR / DEFAULT_MODEL
+    return str(p) if p.exists() else None
 
 
 @pytest.mark.slow
@@ -63,6 +80,49 @@ class TestRecovery(unittest.TestCase):
         self.assert_recovered(new, 3.0)
         self.assertLessEqual(new["cones"], 2)
 
+    def test_ring_throttle_no_regression(self):
+        """Power-on understeer in the ring (the plant's throttle held at 1 for 0.25 s; on this 4WD car the front
+        slides), seeds 0-2, on the synthetic car and on the fitted car where its model file is present: the recovery
+        MPC is not worse than the earlier MPC - as many runs recovered (bands held 0.5 s, no spin), no more cones,
+        no DNF where the earlier MPC had none, and its largest deviation from the path within 5 cm of the earlier's
+        (the runs are deterministic: the margin is for the two controllers' different paths, not noise)."""
+        from lowprio import low_priority_pool
+        cars = ["synthetic"] + ([fitted_model()] if fitted_model() else [])
+        jobs = [("ring_throttle", c, k, car) for car in cars for c in ("mpc_old", "mpc_new") for k in range(3)]
+        with low_priority_pool(4) as ex:
+            rows = list(ex.map(_run_job, jobs))
+        for r in rows:
+            self.assertNotEqual(r.get("status"), "crash", r)
+            self.assertIn(r.get("status"), ("ok", "dnf"), r)
+        for car in cars:
+            old = [r for r in rows if r["job"][3] == car and r["job"][1] == "mpc_old"]
+            new = [r for r in rows if r["job"][3] == car and r["job"][1] == "mpc_new"]
+
+            def rec(rs):
+                return sum(r["t_rec"] is not None and not r["spin"] for r in rs)
+            name = Path(car).stem
+            self.assertGreaterEqual(rec(new), rec(old), (name, [r["t_rec"] for r in old], [r["t_rec"] for r in new]))
+            self.assertLessEqual(sum(r["cones"] for r in new), sum(r["cones"] for r in old), name)
+            self.assertLessEqual(sum(r["status"] != "ok" for r in new), sum(r["status"] != "ok" for r in old), name)
+            self.assertLessEqual(max(r["dev_max_m"] for r in new), max(r["dev_max_m"] for r in old) + 0.05, name)
+            for r in new:
+                self.assertLess(r["solve_ms_max"], 100.0)
+
+    def test_benchmark_deterministic(self):
+        """The same scenario and seed give the same run (the whole GT trace) in a fresh worker and in one that
+        drove other scenarios before (the solver memory of a pool worker, the wall clock of a loaded machine)."""
+        from lowprio import low_priority_pool
+        with low_priority_pool(2) as ex:
+            fresh = ex.submit(_run_job, ("ring_throttle", "mpc_new", 1, "synthetic", True))
+            after = ex.submit(_seq_job, [("ring_beta-10", "mpc_new", 0), ("skid_nominal", "mpc_old", 0),
+                                         ("ring_throttle", "mpc_new", 1, "synthetic", True)])
+            a, b = fresh.result(), after.result()
+        self.assertEqual(a["status"], "ok", a.get("reason"))
+        self.assertGreater(len(a["trace"]), 300)
+        ta = [(f["t"], f["vx"], f["beta"], f["r"], f["n"]) for f in a["trace"]]
+        tb = [(f["t"], f["vx"], f["beta"], f["r"], f["n"]) for f in b["trace"]]
+        self.assertEqual(ta, tb)
+
     def test_nominal_skidpad_unchanged(self):
         """No slide: the recovery parts never engage, the run is the same (record within 0.5 %, no cones)."""
         old, new = run("skid_nominal", "mpc_old"), run("skid_nominal", "mpc_new")
@@ -70,6 +130,14 @@ class TestRecovery(unittest.TestCase):
             self.assertEqual(r["status"], "ok", r.get("reason"))
             self.assertEqual(r["cones"], 0)
         self.assertAlmostEqual(new["record_s"], old["record_s"], delta=0.005 * old["record_s"])
+
+
+def _seq_job(jobs: list) -> dict:
+    """Runs the jobs one after the other in this worker; returns the last run."""
+    out = None
+    for j in jobs:
+        out = run(*j)
+    return out
 
 
 if __name__ == "__main__":

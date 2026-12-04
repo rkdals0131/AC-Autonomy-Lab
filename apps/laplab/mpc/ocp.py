@@ -360,6 +360,9 @@ class MpcSolver:
         self.lag = np.array(LAG_OFF)      # (w_lag, k_lag), runtime (driver: mpc_steer_tau)
         self.fxsat = 0.0                  # w_fxsat, runtime (driver: mpc_recover)
         self.grip = 1.0                   # friction scale on the fitted model (online grip estimate)
+        self.slip_f_lo = None             # (N+1,) signed floor of alpha_f / alim_f per node (driver: the front slip
+        #                                   band in an understeer; 0 = none); None: the symmetric bound [-1, 1]
+        self._slip_f_set = False
         self.lim_nodes = None             # (N+1, 4) per-node [lam, alim_f, alim_r, p_drive] (driver: recovery
         #                                   funnel); None: set_model's limits at every node
         self.dead = False                 # not usable any more: a guarded solve did not return in time (hung) or a
@@ -481,6 +484,7 @@ class MpcSolver:
         sol.constraints_set(0, "lbx", x0, api="new")
         sol.constraints_set(0, "ubx", x0, api="new")
         sol.set_flat("p", P.ravel())
+        self._slip_f_bounds()
         if x_init is not None:
             sol.set_flat("x", np.ascontiguousarray(x_init, dtype=float).ravel())
         if u_init is not None:
@@ -516,6 +520,27 @@ class MpcSolver:
                 # after the reset. Retire the instance instead (dead, but nothing is stuck in it: close() frees it)
                 self.dead = True
         return status
+
+    H_LO = np.array([-1.0, -1.0, -1.0, -1.0, -1.0, -1e3])     # build_ocp's lh (runtime-changeable bounds)
+    H_UP = np.ones(NH)
+
+    def _slip_f_bounds(self) -> None:
+        """The front slip constraint's bounds per node (h[3] = alpha_f / alim_f): slip_f_lo > 0 a floor (and the
+        upper bound 1), < 0 a ceiling of the negative side at its value (and the lower bound -1); 0 or None the
+        symmetric [-1, 1]. Runtime bounds: the build is unchanged. Written only while a floor is set or to clear it."""
+        lo = self.slip_f_lo
+        if lo is None and not self._slip_f_set:
+            return
+        for k in range(1, self.N + 1):
+            l, u = self.H_LO.copy(), self.H_UP.copy()
+            v = 0.0 if lo is None else float(lo[k])
+            if v > 0.0:
+                l[3] = min(v, 1.0)
+            elif v < 0.0:
+                u[3] = max(v, -1.0)
+            self.solver.constraints_set(k, "lh", l, api="new")
+            self.solver.constraints_set(k, "uh", u, api="new")
+        self._slip_f_set = lo is not None
 
     def revive(self) -> bool:
         """A hung instance whose late call has come back (a transient miss: the machine was busy) is usable again:
