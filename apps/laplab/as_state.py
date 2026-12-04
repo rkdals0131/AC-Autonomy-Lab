@@ -233,7 +233,6 @@ def main(argv: list[str] | None = None) -> int:
     node.create_subscription(DiagnosticArray, "/diagnostics", on_diag, QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
     node.create_subscription(DriveState, "/ac/drive/state", on_ds, q)
     node.create_service(SelectMission, "/ac/as/select_mission", on_select)
-    last = [None]
 
     def tick():
         now = time.monotonic()
@@ -253,7 +252,6 @@ def main(argv: list[str] | None = None) -> int:
         s.reason, s.time_in_state_s, s.transitions = m.reason, float(now - m.since), m.transitions
         s.blocking = list(m.blocking)
         pub.publish(s)
-        last[0] = m.state
 
     node.create_timer(1.0 / a.hz, tick)
     m.since = time.monotonic()

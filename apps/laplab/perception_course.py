@@ -535,7 +535,8 @@ def main(argv: list[str] | None = None) -> int:
         if logf is not None:
             logf.close()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():                  # Ctrl+C: rclpy's handler has shut the context down already
+            rclpy.shutdown()
     return 0
 
 

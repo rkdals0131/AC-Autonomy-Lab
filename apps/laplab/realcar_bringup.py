@@ -217,6 +217,7 @@ class Monitor:
         self.armed: list = []          # [(t, armed, disarm_reason)] on every change
         self.cmds: list = []           # [(t, throttle, brake)]
         self.speed: list = []          # [(t, speed)] (~ 10 Hz)
+        self.hb_last: dict = {}        # heartbeat name -> the receive time of its newest status on /diagnostics
         latched = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         rel = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         self.node.create_subscription(CourseEstimate, "/ac/perception/course", self.courses.append, latched)
@@ -226,6 +227,9 @@ class Monitor:
         self.node.create_subscription(VehicleState, "/ac/vehicle/state", self._on_vs, rel)
         if with_as:
             from ac_msgs.msg import AsState
+            from diagnostic_msgs.msg import DiagnosticArray
+            self.node.create_subscription(DiagnosticArray, "/diagnostics", self._on_diag,
+                                          QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
             self.node.create_subscription(AsState, "/ac/as/state", self._on_as,
                                           QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                                                      durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -261,6 +265,11 @@ class Monitor:
         now = time.monotonic()
         if not self.speed or now - self.speed[-1][0] >= 0.1:
             self.speed.append((now, self.v))
+
+    def _on_diag(self, arr) -> None:
+        now = time.monotonic()
+        for st in arr.status:
+            self.hb_last[st.name] = now
 
     def _on_as(self, m) -> None:
         from as_state import STATE_NAMES
@@ -426,9 +435,15 @@ def as_verdict(mon: Monitor, car: SimCarBridge | None, scenario: str, marks: dic
         out["emergency_reason"] = t_em[1]
         out["trigger_to_emergency_s"] = None if trig is None or t_em[0] is None else round(t_em[0] - trig, 3)
         c["order"] = "DRIVING" in seq and seq[seq.index("DRIVING") + 1:seq.index("DRIVING") + 2] == ["EMERGENCY"]
-        bound = AS_RES_S if scenario == "res" else __import__("as_state").HEARTBEAT_TIMEOUT_S + 0.5
         want = "emergency_stop" if scenario == "res" else "heartbeat:perception_course"
-        c["emergency_in_time"] = trig is not None and t_em[0] is not None and 0.0 <= t_em[0] - trig <= bound
+        if scenario == "res":
+            c["emergency_in_time"] = trig is not None and t_em[0] is not None and 0.0 <= t_em[0] - trig <= AS_RES_S
+        else:                   # from the course node's last heartbeat (it stops some time after the Ctrl+C)
+            hb = mon.hb_last.get("perception_course")
+            out["last_heartbeat_s"] = rel(hb)
+            out["heartbeat_to_emergency_s"] = None if hb is None or t_em[0] is None else round(t_em[0] - hb, 3)
+            c["emergency_in_time"] = trig is not None and hb is not None and t_em[0] is not None and hb >= trig and \
+                0.0 <= t_em[0] - hb <= __import__("as_state").HEARTBEAT_TIMEOUT_S + 0.5
         c["emergency_reason"] = t_em[1] == want
         v_trig = [v for t, v in mon.speed if trig is not None and t <= trig]
         out["speed_at_trigger"] = round(v_trig[-1], 2) if v_trig else None
@@ -585,6 +600,12 @@ def main(argv: list[str] | None = None) -> int:
     if a.scenario != "mission" and not (sim and with_as):
         raise SystemExit("--scenario res / heartbeat: only on --mock / --game with the AS")
     import as_state
+    if sys.platform == "win32":
+        # A process started with Ctrl+C ignored (a background shell, some task runners) passes that on to its
+        # children: Proc.stop's Ctrl+C would then never reach them and they would be terminated after the wait
+        # (no clean DDS shutdown). Handle Ctrl+C again here, so the children are created with it.
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
     out = Path(a.out) if a.out else default_out(a.vehicle)
     log_dir = out / "logs" / time.strftime("%Y%m%d_%H%M%S")
     log_dir.mkdir(parents=True, exist_ok=True)
