@@ -59,6 +59,24 @@ pixi run build
 pixi run test
 ```
 
+Python 테스트(`tests/python`, pytest)는 기능 단위입니다. 느린 테스트(acados 코드 생성·컴파일, ONNX 내보내기·학습,
+긴 폐루프, ROS mock bring-up)에는 `@pytest.mark.slow`가 붙어 있습니다.
+
+```powershell
+pixi run test-fast      # slow 제외, 수정하면서 돌리는 용도
+pixi run test-python    # 전부 (push 전에 한 번)
+```
+
+**git worktree에서.** worktree 안에서 그냥 `pixi run`을 하면 worktree용 환경(약 13 GB)을 새로 만들고 `pixi.lock`을
+고칩니다. 항상 main checkout의 manifest를 지정하고, cwd는 worktree에 둡니다. 두 태스크는 pixi가 넘겨주는 `INIT_CWD`로
+시작한 checkout을 찾아 테스트하므로(`tools/run_pytest.py`) 이렇게 하면 worktree의 코드가 테스트됩니다.
+
+```powershell
+cd <repo>\data\wt\<name>
+pixi run --manifest-path <repo>\pixi.toml test-fast
+pixi run --manifest-path <repo>\pixi.toml python -m pytest -m "not slow" tests/python   # 같은 것, 태스크 없이
+```
+
 ## Python 환경 (pixi `default` 하나)
 
 환경은 `.pixi/envs/default` 하나뿐입니다(`.venv` 없음). 모든 Python·ROS 명령은 `pixi run ...`으로 실행합니다.

@@ -43,3 +43,6 @@ __pycache__/
 c_generated_code/
 acados_ocp*.json
 acados_sim*.json
+
+# pytest
+.pytest_cache/

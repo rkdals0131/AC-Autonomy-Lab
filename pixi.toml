@@ -50,7 +50,10 @@ driver = { cmd = "ros2/install/lib/ac_autonomy/baseline_driver_node.exe" }
 runner = { cmd = "ros2/install/lib/ac_experiments/experiment_runner.exe" }
 launcher = { cmd = "cmd /c start \"\" pythonw apps/launcher/launcher.py" }
 test-portable = { cmd = "cmake -S tests -B tests/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build tests/build && ctest --test-dir tests/build --output-on-failure" }
-test-python = { cmd = "python -m unittest discover -s tests/python -v" }
+# Python tests of the checkout pixi is started from (tools/run_pytest.py; works from a worktree with
+# --manifest-path). test-fast skips @pytest.mark.slow (acados codegen, ONNX export, long closed loops, ROS bring-up)
+test-fast = { cmd = "python tools/run_pytest.py -m \"not slow\" -q" }
+test-python = { cmd = "python tools/run_pytest.py -q" }
 # The ROS e2e tests run mock_ac + ac_relay on isolated ROS domains AND isolated shared-memory names
 # (AC_AUTONOMY_SHM_NAMESPACE), never on the game's; sequential so the mock/relay pairs never overlap.
 test = { cmd = "colcon test --merge-install --executor sequential --packages-select ac_relay ac_autonomy ac_experiments && colcon test-result --verbose", cwd = "ros2", depends-on = ["build", "test-portable", "test-python"] }
