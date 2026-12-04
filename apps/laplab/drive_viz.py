@@ -11,12 +11,14 @@ Topics (frame_id: the pose input's frame, the game's "world"):
   that is an MPC when the executed one is not. An install without the message: the debug topic is off (one warning),
   the rest runs.
 - /ac/viz/drive/plan   visualization_msgs/Marker LINE_STRIP: the MPC's predicted path, one point per node (N + 1),
-  every plan_every (3: 20 Hz) frames (a plan costs ~0.4 ms, the debug message ~0.2 ms); a DELETE while no plan of this frame drives (launch, trim, tail, stop).
+  every plan_every (3: 20 Hz) frames (a plan costs ~0.4 ms, the debug message ~0.2 ms); a DELETE while no plan of
+  this frame drives (launch, trim, tail, stop).
 - /ac/viz/drive/ref    visualization_msgs/Marker LINE_STRIP: the path the controller follows (at most REF_POINTS
   points), latched; sent again when the driver's path changed (perception refits) by more than REF_MOVE_M.
 The publishing runs in the drive loop's thread after the command is out, while the next frame is in flight (no
 thread: a second Python thread would contend for the GIL with the solver call); its wall time is the next message's
-pub_ms and stats() (per episode: p50 / p99 / max).
+pub_ms and stats() (per episode). A garbage collection of the drive process can start inside it (its allocations
+are the loop's last of the frame); stats() reports the collection time inside the publishing (docs/20 section 4).
 """
 from __future__ import annotations
 
@@ -147,6 +149,21 @@ class DriveViz:
         self.last_o = None         # the observation of the last frame shown
         self.ms: list[float] = []
         self.kinds: list[bool] = []   # per frame: the plan went out too
+        # Python's garbage collections, for the tail of stats(): any allocation can start one, and the plan's points
+        # are this loop's largest allocation burst
+        import gc
+        self._gc = [0.0, None]        # collection ms so far, start of the running one
+        self.gc_in_viz_ms = 0.0
+        self.max_at = None
+
+        def on_gc(phase, info, g=self._gc):
+            if phase == "start":
+                g[1] = time.perf_counter()
+            elif g[1] is not None:
+                g[0] += (time.perf_counter() - g[1]) * 1e3
+                g[1] = None
+        self._on_gc = on_gc
+        gc.callbacks.append(on_gc)
         self.last_ms = NAN
         self.plan_live = False
         self.sent = {"debug": 0, "plan": 0, "plan_delete": 0, "ref": 0}
@@ -158,13 +175,15 @@ class DriveViz:
         if frame_id:
             self.frame_id = frame_id
         self.source, self.ctrl = find_controller(sd)
-        self.ms, self.kinds, self.last_ms, self.k = [], [], NAN, 0
+        self.ms, self.kinds, self.last_ms, self.k, self.max_at, self.gc_in_viz_ms = [], [], NAN, 0, None, 0.0
         self.ref_id, self.ref_xy, self.last_o = None, None, None
         self.sent = dict.fromkeys(self.sent, 0)
         self._ref()
 
     def stats(self) -> dict | None:
-        """Wall time of the publishing per frame this episode (ms): p50 / p99 / max, frames; sent counts."""
+        """Wall time of the publishing per frame this episode (ms): mean, p50 / p99 / max (all frames, the frames
+        with a plan, the debug-only frames), the slowest frame (max_at: its t and the garbage collection inside it)
+        and the collections that ran inside the publishing (gc_in_viz_ms); sent counts."""
         if not self.ms:
             return None
 
@@ -176,10 +195,15 @@ class DriveViz:
             return {f"{pre}p50_ms": q(0.5), f"{pre}p99_ms": q(0.99), f"{pre}max_ms": round(a[-1], 4)}
         plan = [m for m, k in zip(self.ms, self.kinds) if k]
         only = [m for m, k in zip(self.ms, self.kinds) if not k]
-        return {"frames": len(self.ms), "mean_ms": round(sum(self.ms) / len(self.ms), 4), **qs(self.ms), **qs(plan, "plan_frames_"), **qs(only, "debug_frames_"),
+        return {"frames": len(self.ms), "mean_ms": round(sum(self.ms) / len(self.ms), 4), **qs(self.ms),
+                "max_at": self.max_at, "gc_in_viz_ms": round(self.gc_in_viz_ms, 3),
+                **qs(plan, "plan_frames_"), **qs(only, "debug_frames_"),
                 "debug_on": self.pub_dbg is not None, **self.sent}
 
     def close(self) -> None:
+        import gc
+        if self._on_gc in gc.callbacks:
+            gc.callbacks.remove(self._on_gc)
         for p in (self.pub_dbg, self.pub_plan, self.pub_ref):
             if p is not None:
                 try:
@@ -206,7 +230,7 @@ class DriveViz:
         if o is not None and o is self.last_o:
             return            # a step without a new act (the episode's final brake hold): nothing new to show
         self.last_o = o
-        w0 = time.perf_counter()
+        w0, gc0 = time.perf_counter(), self._gc[0]
         plan_frame = False
         try:
             log = sd.log
@@ -218,7 +242,8 @@ class DriveViz:
             plan_frame = self.k % self.plan_every == 0
             if plan_frame:
                 self._plan(log, stamp)
-                if self.k % 60 == 0 and driver_path(self.ctrl) is not None and id(driver_path(self.ctrl)) != self.ref_id:
+                path = driver_path(self.ctrl) if self.k % 60 == 0 else None
+                if path is not None and id(path) != self.ref_id:
                     self._ref(only_if_moved=True)
             self.k += 1
         except Exception as e:  # noqa: BLE001  (visualization only: never stop the drive)
@@ -226,6 +251,10 @@ class DriveViz:
                 self._warned = True
                 self.node.get_logger().warning(f"drive_viz: {type(e).__name__}: {e} (further errors not shown)")
         self.last_ms = (time.perf_counter() - w0) * 1e3
+        self.gc_in_viz_ms += self._gc[0] - gc0
+        if self.max_at is None or self.last_ms > self.max_at["ms"]:
+            self.max_at = {"ms": round(self.last_ms, 3), "t": round(_f(getattr(o, "t", NAN)), 3),
+                           "gc_ms": round(self._gc[0] - gc0, 3), "frame": len(self.ms)}
         self.ms.append(self.last_ms)
         self.kinds.append(plan_frame)
 

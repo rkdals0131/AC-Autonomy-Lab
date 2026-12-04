@@ -42,7 +42,8 @@ DOMAIN = 63
 FRAMES = REPO / "bridge" / "recordings" / "frames"
 # DriveDebug field -> frame log key (log__<key>)
 SAME = {"vx": "vx", "v_ref": "v_ref", "grip": "grip", "mu_hat": "mu_hat", "mu_sd": "mu_sd", "slack": "slack",
-        "slack_max": "slack_max", "solve_ms": "solve_ms", "wall_ms": "wall_ms", "tc_slip": "tc_slip", "tc_req": "tc_req",
+        "slack_max": "slack_max", "solve_ms": "solve_ms", "wall_ms": "wall_ms", "tc_slip": "tc_slip",
+        "tc_req": "tc_req",
         "tc_cut": "tc", "alpha_f0": "alpha_f0", "alpha_f_pred": "alpha_f_pred", "s": "s", "n": "n",
         "est_vx": "est_vx", "est_vy": "est_vy", "est_yaw_rate": "est_yaw_rate", "status": "status",
         "qp_iter": "qp_iter"}
@@ -235,7 +236,8 @@ class DriveVizOnTheMock(unittest.TestCase):
         cones, _ = track_cones(TRACK)
         self.assertTrue(lis.got["map"])
         arrays = {_t(m.header): m for _, m in lis.got["cones"]}
-        pairs = [(arrays[_t(mk.markers[0].header)], mk) for _, mk in lis.got["map"] if _t(mk.markers[0].header) in arrays]
+        pairs = [(arrays[_t(mk.markers[0].header)], mk) for _, mk in lis.got["map"]
+                 if _t(mk.markers[0].header) in arrays]
         self.assertGreaterEqual(len(pairs), 0.9 * len(lis.got["map"]))
         arr, mk = pairs[-1]
         self.assertEqual(mk.markers[0].action, 3)                        # DELETEALL first
