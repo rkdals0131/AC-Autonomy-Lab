@@ -940,9 +940,10 @@ class MainWindow(QMainWindow):
             run.lock.release()
             run.lock = None
         run.state = "ended"
-        codes = ", ".join(f"{k} {v}" for k, v in d["codes"].items())
+        ctrl_c = (0xC000013A, -1073741510)            # STATUS_CONTROL_C_EXIT: ended by our Ctrl+C
+        codes = ", ".join(f"{k} {'Ctrl+C' if v in ctrl_c else v}" for k, v in d["codes"].items())
         self.set_status(f"끝남 ({d['why']})" + (f": 종료 코드 {codes}" if codes else ""),
-                        OK if all(v in (0, None) for v in d["codes"].values()) else WARN)
+                        OK if all(v in (0, None) + ctrl_c for v in d["codes"].values()) else WARN)
         self._probe_now.set()
         self.update_buttons()
 

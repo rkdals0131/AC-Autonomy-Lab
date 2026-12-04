@@ -31,18 +31,22 @@ AC 설치 폴더는 Steam 라이브러리에서 자동으로 찾고, 못 찾으�
 
 | 부분 | 보여 주는 것 / 하는 일 |
 | --- | --- |
-| 상태 줄 (항상 보임) | 게임(프레임 수신, 트랙, 차, 갱신 Hz), Relay(`ac_relay.exe`, 프리셋, 센서 변형), 녹화(`ros2 bag record` 또는 `data/notes/bag_loop.sh`, bag 파일과 크기, 남은 디스크), 게임 락(비었음 / 누가 언제부터), Foxglove 브리지(켜짐/꺼짐, 시작, Foxglove에서 열기) |
-| 진행·계시 | 판정 노드의 `/ac/event/state`: Skidpad 단계 줄(진입 → 우 1 비계시 → 우 2 계시 → 좌 1 비계시 → 좌 2 계시 → 탈출 → 정지), 주행 시간, 랩 시간, 공식 기록(계시 랩 합 + 콘 페널티)을 크게, 세션 최고, 참고선 "국내 최상위 9초대 (참고)", 정지 확인(앞코–마지막 출구 콘 거리, 통과/실패), 콘·DNF 사유. Acceleration은 단계, 시간, 최고 속도, 정지 확인. AS 노드가 있으면 `/ac/as/state`(OFF / CHECK 남은 초 / READY / DRIVING / FINISHED / EMERGENCY) |
+| 상태 줄 (항상 보임) | 게임(프레임 수신, 트랙, 차, 갱신 Hz), Relay(`ac_relay.exe`, 프리셋, 센서 변형), 녹화(`ros2 bag record` 또는 `data/notes/bag_loop.sh`, bag 파일과 크기, 남은 디스크), 게임 락(비었음 / 누가 언제부터), 판정 노드(`apps/laplab/judge.py`, docs/19), Foxglove 브리지(켜짐/꺼짐, 시작, Foxglove에서 열기) |
+| 진행·계시 | 판정 노드(docs/19)의 `/ac/event/state`: Skidpad 단계 줄(진입 → 우 1 비계시 → 우 2 계시 → 좌 1 비계시 → 좌 2 계시 → 탈출 → 정지), 주행 시간, 랩 시간, 공식 기록(계시 랩 합 + 콘 페널티)을 크게, 세션 최고, 참고선 "국내 최상위 9초대 (참고)", 정지 확인(앞코–마지막 출구 콘 거리, 통과/실패), 콘·DNF 사유. Acceleration은 단계, 시간, 최고 속도, 정지 확인. AS 노드가 있으면 `/ac/as/state`(OFF / CHECK 남은 초 / READY / DRIVING / FINISHED / EMERGENCY) |
 | 주행 | 종목(Skidpad / Acceleration), 스택(실차 스택 `realcar_bringup.py --game` / 단순 주행기 `drive.py` / 계측만), 위치(GT / 추정 콘 / 추정 GNSS: `localization.py node`), 콘 입력(가상 `/ac/sensing/cones` / LiDAR L20: relay가 `lidar20` 변형일 때만, 아니면 이유 표시), 차량 사양, 모델, 에피소드. 실행할 명령을 그대로 보여 줍니다 |
 | 실행 로그 | 실행한 프로세스의 로그 끝(접었다 폄). 실차 스택이면 그 실행의 `drive.log`, `as.log` 등도 고를 수 있음 |
 
-시작하면 런처가 `/ac/event/select`(JSON `{"event", "track", "driver": "stack"/"manual"}`)를 판정 노드에 보내고, 프로세스를 각자 숨은 콘솔에서 kill-on-close job으로 띄웁니다. 게임 락(`bridge/recordings/.game.lock`)은 `realcar_bringup`·`drive.py`가 스스로 잡고, "계측만"이면 런처가 잡습니다. 다른 작업이 락을 잡고 있으면 누가 언제부터인지 보여 주고 아무것도 띄우지 않습니다("비면 시작"으로 최대 15분 기다릴 수 있음). 주 프로세스가 끝나면 함께 띄운 보조 노드(위치추정, L20 deskew·검출)도 멈춥니다. 중지는 Ctrl+C부터 보냅니다(Python은 Ctrl+Break에 finally 없이 끝나 자식이 job에 강제 종료되므로 쓰지 않음).
+판정 노드: 같은 ROS 도메인에 `judge.py`가 없으면 창을 열 때 런처가 띄우고(`--event none --tracks-dir <tracks> --vehicle data/notes/s2/game_sensors.json`), 닫을 때 멈춥니다. 이미 돌고 있으면 그것을 씁니다. "계측만"으로 사람이 모는 동안에도 살아 있습니다. 정지 판정에 실패하면 판정은 DNF(기록 없음)이고 창은 그 사유를 보여 줍니다.
+
+시작하면 런처가 `/ac/event/select`(JSON `{"event", "track", "driver": "stack"/"manual", "scoring": "ksae"}`, latched)를 판정 노드에 보내고("계측 해제"는 `event: none`), 프로세스를 각자 숨은 콘솔에서 kill-on-close job으로 띄웁니다. 게임 락(`bridge/recordings/.game.lock`)은 `realcar_bringup`·`drive.py`가 스스로 잡고, "계측만"이면 런처가 잡습니다. 다른 작업이 락을 잡고 있으면 누가 언제부터인지 보여 주고 아무것도 띄우지 않습니다("비면 시작"으로 최대 15분 기다릴 수 있음). 주 프로세스가 끝나면 함께 띄운 보조 노드(위치추정, L20 deskew·검출)도 멈춥니다. 중지는 Ctrl+C부터 보냅니다(Python은 Ctrl+Break에 finally 없이 끝나 자식이 job에 강제 종료되므로 쓰지 않음).
 
 **비상 정지 (RES)**: AS 노드가 CHECK/READY/DRIVING이면 `/ac/as/car`에 `emergency_stop`을 보내 EMERGENCY로 보내고, 동시에 `/ac/drive/control`로 `launcher_estop` 소유의 새 epoch를 arm해 스택의 명령을 relay가 버리게 한 뒤 스로틀 0·브레이크 1(스택의 마지막 조향 유지)을 50 Hz로 보냅니다. 차가 0.3 s 서 있으면(최대 8 s) disarm하고, 그다음 실행한 프로세스를 멈춥니다. 게임에서 바로 disarm하면 차가 사람 입력(놓은 페달)으로 돌아가 굴러가므로 이렇게 넘겨받습니다. 클릭 → 첫 제동 명령, → AS EMERGENCY, → 정지 시간을 창에 표시합니다.
 
 **서비스 소유 규칙**: 이미 돌고 있는 relay·녹화기·Foxglove 브리지는 상태만 보여 주고 절대 멈추지 않습니다. 꺼져 있으면 런처가 띄울 수 있고, 닫을 때는 런처가 띄운 것만 멈춥니다. 다른 ROS 도메인의 relay·녹화기는 이 런처의 것이 아닙니다.
 
-시험: `tests/python/test_launcher.py`(오프스크린, ROS 도메인 61): 실행 명령, 계측만 + 판정 대역(가짜 `/ac/event/state`)으로 계시 패널·상태 줄·락 표시, DynEnv 플랫폼(`dyn_platform.py`) + AS 노드에서 비상 정지(0.1 s 안 전제동, EMERGENCY, 정지, disarm).
+시험: `tests/python/test_launcher.py`(오프스크린, ROS 도메인 61): 실행 명령, 계측만 + 실제 판정 노드(게임 대신 GT 콘·GT odom을 보냄)로 계시 패널·DNF·상태 줄·락 표시, DynEnv 플랫폼(`dyn_platform.py`) + AS 노드에서 비상 정지(0.1 s 안 전제동, EMERGENCY, 정지, disarm).
+
+게임 점검(2026-12-04, ACL `acl_proving_ground-all`, ucm_2016, main relay): 창에서 실차 스택 Skidpad 1회(판정 R2 4.860 + L2 4.794 = 9.654 s, 스택 보고와 같음. 다만 정지 직전 드라이버 명령 간격 0.263 s로 lease가 끊겨 `disarm:TIMEOUT` EMERGENCY, 뒤끝이 M5 8 cm 앞에서 서서 판정 DNF `stop_before_finish`), 계측만 arm/해제, 5.6 m/s 주행 중 비상 정지 1회(첫 제동 명령 3 ms, AS EMERGENCY 87 ms, 정지 0.67 s, 해제, 자식 프로세스 모두 Ctrl+C로 종료).
 
 ## 주요 구성
 
