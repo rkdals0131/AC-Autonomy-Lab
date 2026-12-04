@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -50,6 +51,7 @@ class DynEnvTests(unittest.TestCase):
             self.assertAlmostEqual(last.yaw, 0.7, places=4)
             self.assertTrue(all(abs(k) < 1e-3 for k in last.slip_ratio))
 
+    @pytest.mark.slow
     def test_steady_circle_is_consistent(self):
         p = default_params()
         env = DynEnv(p)
@@ -165,6 +167,7 @@ class RobustTests(unittest.TestCase):
         self.assertAlmostEqual(y, 2.0)
         self.assertEqual(set(robust.TUNE_SET) <= set(robust.SCENARIOS), True)
 
+    @pytest.mark.slow
     def test_less_grip_is_slower_on_the_skidpad(self):
         import robust
         from driver import default_params as driver_params

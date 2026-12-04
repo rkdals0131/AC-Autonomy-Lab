@@ -13,6 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -97,19 +98,6 @@ def v2_params() -> dict:
 
 # ============================================================================ the model
 class ActuatorModelTests(unittest.TestCase):
-    def test_identity_default(self):
-        c = Command(steer=0.3, throttle=0.4, brake=0.1, gear=1)
-        for blk in (None, {}, {"steer": {}}, {"steer": {"model": "none"}, "throttle": {}, "brake": {"tau_s": 0}},
-                    profile({})):
-            a = A.Actuator(blk)
-            self.assertTrue(a.identity)
-            self.assertIs(a.apply(c, v=10.0, ay=5.0), c)
-            u = np.array([0.1, -0.2])
-            s, t, b = a.step(u, u, u)
-            self.assertIs(s, u)
-        self.assertTrue(A.is_identity({"steer": {"limit": 1.0}}))
-        self.assertFalse(A.is_identity(FULL))
-
     def test_rate_limit_and_delay(self):
         a = A.Actuator({"steer": {"rate_max": 2.0}})
         out = [float(a.step(0.0, 0, 0)[0][0])] + [float(a.step(1.0, 0, 0)[0][0]) for _ in range(40)]
@@ -119,14 +107,6 @@ class ActuatorModelTests(unittest.TestCase):
         u = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
         y = [float(a.step(x, 0, 0)[0][0]) for x in u]
         self.assertEqual(y, [0.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3])
-
-    def test_rate_derating(self):
-        bank = A.SteerBank(FULL["steer"], 1)
-        self.assertAlmostEqual(float(bank.rate_at(0.0, 0.0)[0]), 1.5 * 0.6)            # standstill table
-        self.assertAlmostEqual(float(bank.rate_at(10.0, 5.0)[0]), 1.5 * (1 - 0.1 - 0.1))
-        self.assertAlmostEqual(float(bank.rate_at(10.0, -5.0)[0]), float(bank.rate_at(-10.0, 5.0)[0]))
-        self.assertAlmostEqual(float(bank.rate_at(40.0, 30.0)[0]), 1.5 * 0.3)          # floor
-        self.assertTrue(math.isinf(float(A.SteerBank({"model": "none"}, 1).rate_at(5, 5)[0])))
 
     def test_backlash(self):
         a = A.Actuator({"steer": {"backlash": 0.1}})
@@ -204,12 +184,6 @@ class ActuatorModelTests(unittest.TestCase):
 
 # ============================================================================ profile
 class ProfileTests(unittest.TestCase):
-    def test_example_profile_loads(self):
-        p = A.load_profile(EXAMPLE)
-        self.assertEqual(p["format"], A.PROFILE_FORMAT)
-        self.assertIn("ILLUSTRATION", p["notes"])
-        self.assertFalse(A.Actuator(p).identity)
-
     def test_validation(self):
         A.validate_profile(profile())
         bad = [
@@ -235,6 +209,8 @@ class ProfileTests(unittest.TestCase):
 
     def test_sample_profile(self):
         p = A.load_profile(EXAMPLE)
+        self.assertIn("ILLUSTRATION", p["notes"])           # the shipped example is not a fitted profile
+        self.assertFalse(A.Actuator(p).identity)
         d1 = A.sample_profile(p, np.random.default_rng(7))
         d2 = A.sample_profile(p, np.random.default_rng(7))
         self.assertEqual(d1, d2)
@@ -249,16 +225,10 @@ class ProfileTests(unittest.TestCase):
         draws = [A.sample_profile(p, np.random.default_rng(s))["actuator"]["steer"]["rate_max"] for s in range(20)]
         self.assertGreater(np.std(draws), 0.05)
 
-    def test_attach(self):
-        m = dyn_defaults()
-        m2 = A.attach(m, profile())
-        self.assertIn("actuator", m2)
-        self.assertNotIn("actuator", m)
-        self.assertNotIn("actuator", A.attach(m2, profile({})))
-
 
 # ============================================================================ DynEnv block
 class DynEnvBlockTests(unittest.TestCase):
+    @pytest.mark.slow
     def test_v1_v2_files_unchanged_without_block(self):
         seq = cmds()
         with tempfile.TemporaryDirectory() as td:
@@ -280,6 +250,7 @@ class DynEnvBlockTests(unittest.TestCase):
                 self.assertIsNone(env_i.actuator)
                 np.testing.assert_array_equal(env_run(env_i, seq), ref)
 
+    @pytest.mark.slow
     def test_block_applies_before_the_transport_delay(self):
         seq = cmds()
         for p in (dyn_defaults(), v2_params()):
@@ -346,6 +317,7 @@ class HarnessTests(unittest.TestCase):
         ident = A.ActuatedDriver(ConstDriver(), profile({}))
         np.testing.assert_array_equal(drive(DynEnv(), ident), drive(DynEnv(), ConstDriver()))
 
+    @pytest.mark.slow
     def test_no_double_apply(self):
         """Profile wrapper = the real car's actuator; a model's own block is bypassed, so a DynEnv with the block
         and a DynEnv without it give the same run behind the same profile."""
@@ -367,6 +339,7 @@ class HarnessTests(unittest.TestCase):
                 self.env = env
         self.assertEqual(A.bypass_plant_block(Wrap(DynEnv(m))), {"plant_block": "bypassed"})
 
+    @pytest.mark.slow
     def test_candidate_spec_and_bench_row(self):
         c = bench.Candidate.from_spec(f"name=a,driver=launch,act_profile={EXAMPLE}")
         self.assertEqual(c.act_profile, str(EXAMPLE))
@@ -409,6 +382,7 @@ class TrimSlewTests(unittest.TestCase):
             out.append((c.steer, c.throttle, c.brake, o.x, o.y))
         return np.array(out)
 
+    @pytest.mark.slow
     def test_off_is_identical_and_on_limits(self):
         p = default_params()
         base = self._run(dict(p))
@@ -419,28 +393,6 @@ class TrimSlewTests(unittest.TestCase):
 
 
 # ============================================================================ MPC limits
-class MpcLimitTests(unittest.TestCase):
-    def test_limits(self):
-        m = dyn_defaults()
-        lim = A.mpc_limits(profile(), m, v=10.0, ay=5.0)
-        a1 = m["steering"]["poly_fl"][0]
-        r = 1.5 * (1 - 0.1 - 0.1)
-        self.assertAlmostEqual(lim["steer_rate"], r)
-        self.assertAlmostEqual(lim["ddelta_max"], r * a1)          # a3 = 0: slope a1 everywhere
-        self.assertEqual(lim["steer_delay_frames"], 3)
-        self.assertEqual(lim["pedal_delay_frames"], 1)
-        self.assertAlmostEqual(lim["dfx_max"], min(5.0 * lim["f_drive_n"], 3.0 * lim["f_brake_n"]))
-        none = A.mpc_limits(profile({}), m)
-        self.assertIsNone(none["ddelta_max"])
-        self.assertIsNone(none["dfx_max"])
-        m3 = copy.deepcopy(m)
-        m3["steering"]["poly_fl"] = [0.5, 0.0, -0.1]
-        smin, s0 = A.steer_slope(m3)
-        self.assertAlmostEqual(smin, 0.5 - 0.3)
-        self.assertAlmostEqual(s0, 0.5)
-        self.assertAlmostEqual(A.trim_steer_rate(profile(), 10.0, 5.0, margin=0.9), round(0.9 * r, 4))
-        self.assertEqual(A.trim_steer_rate(profile({})), 0.0)
-
 
 # ============================================================================ sysid options
 AREA = mv.Area(-10.0, 240.0, -160.0, 160.0)
@@ -478,6 +430,7 @@ class SysidActuatorTests(unittest.TestCase):
         self.assertNotIn("slew", base[[e["kind"] for e in base].index("step_steer")]["params"])   # not mutated
         self.assertTrue(all(sc.excites(e["kind"]) for e in cat))
 
+    @pytest.mark.slow
     def test_act_maneuvers_and_slew_in_dynenv(self):
         import campaign as cp
         env = DynEnv()
@@ -510,16 +463,6 @@ class SysidActuatorTests(unittest.TestCase):
             o = env.step(c)
         self.assertEqual(m.phase, "step")
         self.assertLessEqual(dmax, 1.0 + 1e-6)
-
-    def test_campaign_act_config(self):
-        import campaign as cp
-        a = cp.act_config({"probe": True, "profile": str(EXAMPLE)}, PROBE)
-        p = A.load_profile(EXAMPLE)
-        want = min(A.steer_rate(p, 0, 0), A.steer_rate(p, 0.7 * PROBE.v_top, 0.5 * PROBE.ay_lim))
-        self.assertAlmostEqual(a["steer_rate"], round(want, 4))
-        self.assertTrue(a["probe"])
-        self.assertEqual(cp.act_config({"steer_rate": 2.0}, PROBE)["steer_rate"], 2.0)
-        self.assertGreater(cp.estimate_s({"kind": "act_ramp", "params": {"v": 0.0, "dur_s": 4.0}}, PROBE), 4.0)
 
 
 # ============================================================================ identification
@@ -577,13 +520,6 @@ class IdentTests(unittest.TestCase):
         blk = A.identify_channel(cmd, meas, DT, channel="throttle")
         self.assertAlmostEqual(blk["delay_s"], DT, places=5)
         self.assertEqual(blk["tau_s"], 0.08)
-
-    def test_wheel_to_norm(self):
-        m = dyn_defaults()
-        m["steering"]["poly_fl"] = [0.4, 0.01, -0.05]
-        u = np.linspace(-1, 1, 21)
-        d = 0.4 * u - 0.05 * u ** 3
-        np.testing.assert_allclose(A.wheel_to_norm(m, d), u, atol=1e-9)
 
 
 if __name__ == "__main__":

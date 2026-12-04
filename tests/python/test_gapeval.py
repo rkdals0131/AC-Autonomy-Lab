@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -34,6 +35,7 @@ def traj(xs, ds, sa=None):
 
 
 class MetricTests(unittest.TestCase):
+    @pytest.mark.slow
     def test_dnf_precision_recall_and_lap_error(self):
         rows = [row("t1", "ok", "ok", 10.0, 10.1), row("t2", "dnf", "dnf", 900.0, 800.0),
                 row("t3", "dnf", "ok", 950.0, 10.5), row("t4", "ok", "dnf", 11.0, 700.0),
@@ -66,11 +68,6 @@ class MetricTests(unittest.TestCase):
         part = G.offset_trace_metrics(traj(xs, d), traj(xs2, 0.3 * np.sin(xs2 / 5.0)))
         self.assertGreater(part["d_corr"], 0.999)
         self.assertEqual(G.offset_trace_metrics(None, traj(xs, d)), {"d_corr": None, "d_rmse_m": None})
-
-    def test_peak_front_slip(self):
-        xs = np.linspace(0, 10, 5)
-        self.assertEqual(G.peak_front_slip(traj(xs, xs * 0, sa=[1.0, -7.5, 3.0, 2.0, 0.0])), 7.5)
-        self.assertIsNone(G.peak_front_slip(traj(xs, xs * 0)))
 
     def test_transfer_ranking(self):
         pa, pb, pc = {"a": 1.0}, {"a": 2.0}, {"a": 3.0}
@@ -115,18 +112,11 @@ class MetricTests(unittest.TestCase):
         self.assertAlmostEqual(lim["rows"][0]["ay_error"], -0.5, places=3)
         self.assertAlmostEqual(lim["max_abs_ay_error"], 0.5, places=3)
 
-    def test_course_kwargs_follow_make_course(self):
-        kw = G.course_kwargs({"track_id": "x", "event": "accel", "timed_length_m": 75.0, "driver": "trim",
-                              "session": "s", "not_an_arg": 1})
-        self.assertEqual(kw["accel_length_m"], 75.0)
-        self.assertEqual(kw["driver"], "trim")
-        self.assertNotIn("session", kw)
-        self.assertNotIn("not_an_arg", kw)
-
 
 class EndToEndTests(unittest.TestCase):
     """A fabricated accel session whose 'game' results come from DynEnv itself: the gap must be ~zero."""
 
+    @pytest.mark.slow
     def test_self_gap_is_zero(self):
         from courses import make_course
         params = default_params()

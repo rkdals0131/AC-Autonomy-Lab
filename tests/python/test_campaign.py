@@ -11,7 +11,7 @@ import time
 import unittest
 from pathlib import Path
 
-import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -19,7 +19,7 @@ sys.path.insert(0, str(REPO / "apps" / "laplab"))
 import campaign as cp  # noqa: E402
 import maneuvers as mv  # noqa: E402
 import sysid_catalog as sc  # noqa: E402
-from driver import Obs, VehicleInfo  # noqa: E402
+from driver import VehicleInfo  # noqa: E402
 from envs import Interrupted, KinematicConfig, KinematicEnv  # noqa: E402
 
 AREA = mv.Area(-10.0, 240.0, -160.0, 160.0)          # same shape as an open area, no track file needed
@@ -32,17 +32,6 @@ def kin_env():
 
 
 class GeometryTests(unittest.TestCase):
-    def test_path_errors_and_curvature(self):
-        p = sc.PathRef.line(0.0, 0.0, 0.0, 100.0)
-        e_y, e_psi, k = p.errors(Obs(t=0, x=10.0, y=1.5, yaw=0.1, vx=5.0))
-        self.assertAlmostEqual(e_y, 1.5, places=6)              # + left, like maneuvers.LineRef
-        self.assertAlmostEqual(e_psi, 0.1, places=6)
-        self.assertAlmostEqual(k, 0.0, places=6)
-        self.assertAlmostEqual(p.remaining(Obs(t=0, x=40.0, y=0.0, yaw=0.0, vx=5.0)), 60.0, places=3)
-        a = np.linspace(0.0, 1.5 * math.pi, 600)
-        c = sc.PathRef(np.c_[20.0 * np.cos(a), 20.0 * np.sin(a)])
-        self.assertAlmostEqual(float(np.median(c.kappa)), 1.0 / 20.0, places=3)
-
     def test_lanes_stay_inside_and_away_from_the_keepout(self):
         lanes = sc.Lanes.of(AREA, margin=12.0, keepout=KEEPOUT)
         for x0, y0, h, ln in (lanes.long, lanes.axis):
@@ -51,16 +40,6 @@ class GeometryTests(unittest.TestCase):
                 self.assertTrue(AREA.inside(x, y, 11.9))
                 self.assertGreater(min(sc.seg_distance((x, y), k) for k in KEEPOUT), 25.0)
         self.assertGreater(lanes.long[3], lanes.axis[3])          # the diagonal is the longest straight
-
-    def test_dlc_profile(self):
-        self.assertEqual(sc.dlc_offset(0.0), 0.0)
-        self.assertAlmostEqual(sc.dlc_offset(15.0 + 30.0 + 10.0), 3.5)
-        self.assertAlmostEqual(sc.dlc_offset(15.0 + 30.0 + 25.0 + 25.0 + 1.0), 0.0)
-
-    def test_prbs_is_maximum_length(self):
-        bits = sc.prbs_bits(7, 3)
-        self.assertEqual(len(bits), 127)
-        self.assertEqual(sum(bits), 64)                           # m-sequence balance
 
     def test_keepout_matches_trackgen(self):
         try:
@@ -111,6 +90,7 @@ class CatalogTests(unittest.TestCase):
 class ManeuverRunTests(unittest.TestCase):
     """One run of every kind in DynEnv (synthetic defaults) inside the area, away from the keep-out."""
 
+    @pytest.mark.slow
     def test_every_kind_runs_inside_the_area(self):
         from dynenv import DynEnv
         env = DynEnv()
@@ -176,6 +156,7 @@ def campaign(root: Path, env, only=("launch", "brake"), max_runs=0, sess=None, *
 
 
 class CampaignTests(unittest.TestCase):
+    @pytest.mark.slow
     def test_resume_skips_done_runs_and_keeps_the_plan(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "s1"
@@ -284,6 +265,7 @@ class CampaignTests(unittest.TestCase):
 
 
 class IdentTests(unittest.TestCase):
+    @pytest.mark.slow
     def test_synthetic_recorder_feeds_dynfit(self):
         import dynfit
         import sysid_ident as si

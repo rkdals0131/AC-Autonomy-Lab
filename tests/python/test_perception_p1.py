@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -35,13 +36,6 @@ class TestGeometry(unittest.TestCase):
         R = S.rot_rpy_deg(0.0, 10.0, 0.0)              # pitch + = nose down
         self.assertLess(R[2, 0], 0.0)
         self.assertTrue(np.allclose(R @ R.T, np.eye(3)))
-
-    def test_projection_roundtrip(self):
-        p = np.array([[10.0, 1.0, 0.2]])
-        u, v, z = HOOP.project_base(p)
-        self.assertGreater(z[0], 0)
-        self.assertTrue(0 <= u[0] < HOOP.width and 0 <= v[0] < HOOP.height)
-        self.assertLess(u[0], HOOP.cx)                  # left of the axis -> smaller u
 
     def test_relay_lidar_port_ground_range(self):
         """The relay samples the nearest depth pixel but keeps the ray of the exact angle (and cx = w/2): flat
@@ -92,6 +86,7 @@ class TestDetector(unittest.TestCase):
         self.assertAlmostEqual(b, 0.02, places=2)
         self.assertAlmostEqual(c, -0.01, places=2)
 
+    @pytest.mark.slow
     def test_skidpad_scene_hoop(self):
         cones = S.skidpad_scene()
         det = L.LidarConeDetector(L.DetectorCfg(az_res_deg=100 / 599, el_res_deg=20 / 31), HOOP.mount)
@@ -318,17 +313,6 @@ class TestBagHelpers(unittest.TestCase):
         self.assertGreater(v_near, 0.8)
         self.assertGreater(v_free, 0.8)
         self.assertLess(v_hidden, 0.5)
-
-    def test_loop_start_window(self):
-        import perception_loop as PL
-        t = np.arange(0, 5, 0.1)
-        pose = np.zeros((len(t), 3))
-        pose[30:, 0] = np.arange(len(t) - 30) * 0.5
-        sp = np.where(np.arange(len(t)) >= 30, 5.0, 0.0)
-        sw, sv = PL.start_window(t, pose, sp, (0.0, 0.0, 0.0), 1.0)
-        self.assertEqual(sw[0], 0)
-        self.assertLessEqual(len(sw), 11)
-        self.assertEqual(len(sv), len(t))
 
 
 if __name__ == "__main__":

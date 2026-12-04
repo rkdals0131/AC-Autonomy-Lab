@@ -14,10 +14,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 
 
 class TestSpecStack(unittest.TestCase):
+    @pytest.mark.slow
     def test_proxy_spec_builds_and_passes_accel_and_skidpad(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)

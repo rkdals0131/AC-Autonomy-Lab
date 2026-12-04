@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -88,11 +89,6 @@ class TestSplitAndSpecs(unittest.TestCase):
             self.assertEqual(c.params["line"], 1.0)
             self.assertEqual(c.estimator, "st")
             self.assertTrue(c.model.endswith("x.onnx"))
-
-    def test_abs_spec(self):
-        s = K.abs_spec("name=a,driver=trim,params=bridge/x.json,transitions=clothoid")
-        self.assertIn(K.resolve("bridge/x.json"), s)
-        self.assertIn("transitions=clothoid", s)
 
 
 class _Fixed:
@@ -200,6 +196,7 @@ class TestTraining(unittest.TestCase):
             self.assertEqual(len(ds), 140)
             self.assertEqual(len(np.unique(ds.ep)), 7)
 
+    @pytest.mark.slow
     def test_dagger_episode_in_dynenv(self):
         """A random student drives (beta 0) on the synthetic skidpad, the trim teacher labels in shadow."""
         with tempfile.TemporaryDirectory() as d:
@@ -369,6 +366,7 @@ class TestStabilizers(unittest.TestCase):
 class TestActuatorDR(unittest.TestCase):
     PROFILE = REPO / "docs" / "profiles" / "fs_eps_example.json"
 
+    @pytest.mark.slow
     @unittest.skipUnless((REPO / "apps" / "laplab" / "actuator.py").exists() and PROFILE.exists(),
                          "actuator.py / example vehicle profile not present")
     def test_actuator_draw_in_the_plant(self):

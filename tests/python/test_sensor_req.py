@@ -15,6 +15,8 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
 
@@ -32,6 +34,7 @@ class LidarMinimumTest(unittest.TestCase):
         short = R.staging_course(replace(MIN_LIDAR, max_range_m=9.0), "skidpad", scans=6)
         self.assertFalse(short["ok"], short)
 
+    @pytest.mark.slow
     def test_cones_detected_to_12m_at_minimum_and_not_below(self):
         def recall_8_12(cfg):
             r = R.run_config(cfg, "field", frames=8)

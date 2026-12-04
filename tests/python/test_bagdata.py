@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -96,6 +97,13 @@ class BagFilesTests(unittest.TestCase):
 
 @unittest.skipIf(not HAVE_ROS, "needs the ROS environment with ac_msgs built (pixi run build)")
 class ReadBagTests(unittest.TestCase):
+    def test_generated_ac_msgs_bindings_import(self):
+        """Every bag reader imports ac_msgs: a field named after a Python keyword once broke the generated module."""
+        import importlib
+        for mod in ("ac_msgs.msg", "ac_msgs.srv"):
+            importlib.import_module(mod)
+
+    @pytest.mark.slow
     def test_mcap_zstd_fast_matches_sqlite3(self):
         with tempfile.TemporaryDirectory() as td:
             mc, sq = Path(td) / "mc", Path(td) / "sq"

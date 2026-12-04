@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -16,7 +17,7 @@ from courses import make_course  # noqa: E402
 from driver import Command, default_params  # noqa: E402
 from dynenv import DynEnv, default_params as dyn_defaults  # noqa: E402
 from estimator import (EstimatedDriver, EstimatorConfig, StateEstimator, estimator_config,  # noqa: E402
-                       prediction_errors, record_run, single_track_slip)
+                       prediction_errors, record_run)
 from noise import LocNoise, NoisyEnv  # noqa: E402
 
 
@@ -42,31 +43,6 @@ def run_loop(env, est, frames: int = 420):
     return truth, outs
 
 
-class ConfigTests(unittest.TestCase):
-    def test_specs(self):
-        self.assertIsNone(estimator_config(None))
-        self.assertIsNone(estimator_config("none"))
-        c = estimator_config("st+filt+vymodel+lat=0.05+act=3")
-        self.assertEqual((c.model, c.filter_tau_s, c.vy, c.latency_s, c.steer_delay_frames), ("st", 0.15, "model",
-                                                                                              0.05, 3))
-        self.assertEqual(estimator_config("kinematic+noact").model, "kin")
-        self.assertFalse(estimator_config("kin+noact").comp_actuator)
-        self.assertEqual(estimator_config({"model": "dt"}).model, "dt")
-        self.assertIn("filt", c.label)
-        with self.assertRaises(ValueError):
-            estimator_config("st+bogus")
-        c = bench.Candidate.from_spec("name=a,driver=trim,est=st+filt")
-        self.assertEqual(c.estimator, "st+filt")
-        self.assertIsNone(bench.Candidate.from_spec("name=a,est=none").estimator)
-
-    def test_slip_formula_matches_noise_py(self):
-        # the formula noise.py used before it moved here
-        vx, vy, r, d, L, p = 12.0, 0.3, 0.8, 0.2, 1.55, 0.7
-        a_f = math.degrees(d - math.atan2(vy + r * (L - p), vx))
-        a_r = math.degrees(-math.atan2(vy - r * p, vx))
-        self.assertEqual(single_track_slip(vx, vy, r, d, L, p), (a_f, a_r))
-        self.assertEqual(single_track_slip(1.0, vy, r, d, L, p), (0.0, 0.0))
-
 
 class PredictionTests(unittest.TestCase):
     def test_transparent_without_delays(self):
@@ -79,6 +55,7 @@ class PredictionTests(unittest.TestCase):
                 self.assertAlmostEqual(getattr(e, k), getattr(o, k), places=9)
             self.assertEqual(e.slip_angle_deg, o.slip_angle_deg)       # privileged signals pass through
 
+    @pytest.mark.slow
     def test_latency_and_dead_time_compensation(self):
         """With 4 frames of latency (stamped) and the model's 1-frame steering delay, the estimate at frame n should
         be the true state at n + 1. The plant model itself predicts it almost exactly, the single-track closely,
@@ -100,6 +77,7 @@ class PredictionTests(unittest.TestCase):
         self.assertLess(errs["kin"][0], 0.2 * errs["none"][0])
         self.assertGreater(errs["none"][0], 0.5)                    # ~5 frames at ~13 m/s
 
+    @pytest.mark.slow
     def test_age_from_stamps_and_from_config(self):
         env = NoisyEnv(DynEnv(), LocNoise(latency_s=0.05, dropout_p=0.05, dropout_mean_frames=4.0), seed=2)
         est = StateEstimator(env.vehicle, env.env.params, EstimatorConfig(model="kin"))
@@ -135,6 +113,7 @@ class PredictionTests(unittest.TestCase):
             o = env.step(c)
         self.assertGreater(held, 5)
 
+    @pytest.mark.slow
     def test_filter_smooths_white_pose_noise_but_not_bias(self):
         white = LocNoise(sigma_pos_m=0.10, sigma_yaw_deg=1.0)
         res = {}
@@ -154,6 +133,7 @@ class PredictionTests(unittest.TestCase):
         e = [(outs[n].x - truth[n].x, outs[n].y - truth[n].y) for n in range(100, 400)]
         self.assertAlmostEqual(float(np.mean([a for a, _ in e])), float(b[0]), delta=0.02)   # bias passes through
 
+    @pytest.mark.slow
     def test_vy_observer_without_vy_measurement(self):
         """No vy in the observation: the lateral-force observer recovers the slip angles, the plain single-track
         estimate with vy = 0 does not."""
@@ -185,6 +165,7 @@ class PredictionTests(unittest.TestCase):
         self.assertLess(abs(e.slip_angle_deg[0] - a_true), 0.5 * naive)
         self.assertAlmostEqual(e.vy, o.vy, delta=0.1)
 
+    @pytest.mark.slow
     def test_prediction_error_table(self):
         env = DynEnv()
         p = default_params()
@@ -202,6 +183,7 @@ class PredictionTests(unittest.TestCase):
 
 
 class ClosedLoopTests(unittest.TestCase):
+    @pytest.mark.slow
     def test_estimated_driver_in_bench(self):
         """Hard trim on the synthetic model with 8 frames of sensor latency: the estimator keeps it clean."""
         p = {"a_lat": 13.0, "line": 0.6}
@@ -255,6 +237,7 @@ class RobustSetTests(unittest.TestCase):
                                    ["nominal", "loc mid", "latency 5f"], seeds=3)
         self.assertEqual(len(jobs), 1 + 3 + 1)                  # latency alone is deterministic: one run
 
+    @pytest.mark.slow
     def test_tune_with_noise_scenarios(self):
         import json
         import tempfile

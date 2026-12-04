@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "apps" / "laplab"))
@@ -69,6 +70,7 @@ def synth_log(p: dict, seconds: float = 90.0, seed: int = 0) -> dict:
     return d
 
 
+@pytest.mark.slow
 class TestRealcar(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

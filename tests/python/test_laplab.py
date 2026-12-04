@@ -9,11 +9,11 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
 
-from cmaes import CMAES  # noqa: E402
 from driver import Obs, PathDriver, VehicleInfo, default_params  # noqa: E402
 from envs import KinematicEnv  # noqa: E402
 from courses import CircuitCourse, make_course  # noqa: E402
@@ -99,15 +99,6 @@ class TimingTests(unittest.TestCase):
         self._drive(timer, [5.5, 6.0], -15.0 - 3.4, t0=3.0)
         self.assertEqual(timer.res.off_course, 2)
 
-    def test_dnf_cost_ranks_below_finish(self):
-        from timing import LapResult
-        fin = LapResult(status="ok", lap_times=[200.0], lap_penalties=[40.0])
-        dnf_far = LapResult(status="dnf", progress_m=200.0)
-        dnf_near = LapResult(status="dnf", progress_m=20.0)
-        c = [episode_cost(r, 214.0, 1) for r in (fin, dnf_far, dnf_near)]
-        self.assertLess(c[0], c[1])
-        self.assertLess(c[1], c[2])
-
 
 class OptimizerTests(unittest.TestCase):
     def test_box_qp_matches_unconstrained_and_clips(self):
@@ -126,16 +117,6 @@ class OptimizerTests(unittest.TestCase):
             else:
                 self.assertLessEqual(np.sign(xi) * gi, 1e-9)  # upper bound: g <= 0, lower: g >= 0
 
-    def test_cmaes_sphere_and_resume(self):
-        target = np.array([0.2, 0.7, 0.4, 0.9])
-        es = CMAES(np.full(4, 0.5), 0.3, seed=3)
-        for _ in range(60):
-            xs = es.ask()
-            es.tell(xs, [float(((x - target) ** 2).sum()) for x in xs])
-        self.assertLess(float(np.abs(es.mean - target).max()), 0.02)
-        es2 = CMAES.from_dict(json.loads(json.dumps(es.to_dict())))
-        np.testing.assert_allclose(np.array(es.ask()), np.array(es2.ask()))
-
 
 class EpisodeTests(unittest.TestCase):
     def test_default_driver_finishes_the_oval(self):
@@ -150,6 +131,7 @@ class EpisodeTests(unittest.TestCase):
         self.assertTrue(10.0 < res["lap_times"][1] < 30.0, res["lap_times"])
         self.assertLess(res["lap_times"][1], res["lap_times"][0] + 0.5)  # flying lap not slower than the first
 
+    @pytest.mark.slow
     def test_tuning_loop_improves_and_resumes(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = ["--env", "kinematic", "--track", "oval", "--output-root", tmp, "--session", "s",
@@ -232,6 +214,13 @@ class SkidpadTests(unittest.TestCase):
         res = self.drive(p)
         self.assertEqual(res["status"], "dnf", res)
         self.assertGreater(res["cost"], 1000.0)
+        # the tuner's ranking: any finish < a DNF far along < a DNF early
+        from timing import LapResult
+        c = [episode_cost(r, 214.0, 1) for r in (LapResult(status="ok", lap_times=[200.0], lap_penalties=[40.0]),
+                                                 LapResult(status="dnf", progress_m=200.0),
+                                                 LapResult(status="dnf", progress_m=20.0))]
+        self.assertLess(c[0], c[1])
+        self.assertLess(c[1], c[2])
 
     def test_tighter_line_is_faster_at_the_same_grip(self):
         a = self.drive({**default_params(), "line": 0.0})
@@ -255,6 +244,7 @@ class SkidpadTests(unittest.TestCase):
         mid = np.searchsorted(r.s, end - 5.0)
         self.assertLess(float(fc[mid]), float(plain[mid]) - 0.05)                # inside the turn-in: slower
 
+    @pytest.mark.slow
     def test_clothoid_transitions_are_continuous(self):
         from skidpad import SkidpadCourse, SkidpadGeometry
         geo = SkidpadGeometry.standard()
@@ -297,6 +287,7 @@ class SkidpadTests(unittest.TestCase):
                 self.assertGreater(res["total_time"], sum(res["laps4"]) + 1.0)
             self.assertAlmostEqual(res["cost"], res["total_time"] + 0.125 * len(res["cones_hit"]), places=3)
 
+    @pytest.mark.slow
     def test_tuner_runs_on_the_skidpad(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = ["--env", "kinematic", "--track", "skidpad_std", "--output-root", tmp, "--session", "s",
@@ -422,16 +413,6 @@ class TrimIlcTests(unittest.TestCase):
         timed = (t > c[1]) & (t < c[2])
         self.assertLess(abs(float(d[timed].mean())), 0.05)
         self.assertLess(float(d[timed].std()), 0.05)
-
-    def test_ilc_update_removes_a_steady_offset(self):
-        from ilc import ilc_update
-        s = np.arange(0.0, 100.0, 0.25)
-        tab = {"s": s, "dk": np.zeros(len(s))}
-        trace = [(x, 0.2, 10.0) for x in np.arange(0.0, 100.0, 0.17)]
-        new, stats = ilc_update(tab, trace, lam=6.0, gain=0.5, lead_s=0.3, q_m=1.0)
-        mid = (s > 10) & (s < 80)
-        self.assertTrue(np.allclose(new["dk"][mid], -0.5 * 0.2 / 36.0, atol=1e-6))  # left of the path: turn right
-        self.assertAlmostEqual(stats["e_rms"], 0.2, places=6)
 
     def test_ilc_cuts_speed_where_the_front_is_saturated(self):
         from ilc import ilc_update

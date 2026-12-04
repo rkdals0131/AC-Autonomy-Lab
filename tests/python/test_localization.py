@@ -20,6 +20,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -32,6 +33,7 @@ HAVE_ROS = all(importlib.util.find_spec(m) is not None for m in ("rclpy", "ac_ms
 
 
 class EstimatedStateDriving(unittest.TestCase):
+    @pytest.mark.slow
     def test_skidpad_and_accel_on_each_sensor_package(self):
         conds = {"nominal": bench.CONDITIONS["nominal"]}
         for pk in ("gnss", "cones", "dr"):
@@ -277,11 +279,13 @@ class LocalizationNode(unittest.TestCase):
         self.assertLess(summ["imu_missing"], 0.01 * summ["frames"])
         self.assertLess(summ["err_vs_gt"]["r_rms_dps"], 0.5)
 
+    @pytest.mark.slow
     def test_gnss_package(self):
         pairs, summ = self._run_node("gnss", "accel")
         self._check(pairs, summ, 0.08)
         self.assertGreater(summ["stats"]["gnss_used"], 50)
 
+    @pytest.mark.slow
     def test_cone_package_with_the_course_node(self):
         pairs, summ = self._run_node("cones", "accel")
         self._check(pairs, summ, 0.08)

@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "apps" / "laplab"))
@@ -79,6 +80,7 @@ def drive(p: dict, seconds: float, seed: int = 0) -> dict:
 
 
 class TestThermalModel(unittest.TestCase):
+    @pytest.mark.slow
     def test_disabled_block_is_bit_identical(self):
         p0 = base_params()
         p1 = copy.deepcopy(p0)
@@ -87,6 +89,7 @@ class TestThermalModel(unittest.TestCase):
         for k in ("x", "y", "vx", "vy", "r"):
             np.testing.assert_array_equal(a[k], b[k])
 
+    @pytest.mark.slow
     def test_tyres_heat_and_grip_follows(self):
         d = drive(thermal_params(), 120.0)
         T = d["tyre_core_c"]
@@ -97,6 +100,7 @@ class TestThermalModel(unittest.TestCase):
         g_ref = m.thermal_grip(np.full(4, TRUTH["grip_t_ref_c"]))
         self.assertLess(g_cold[0], g_ref[0])
 
+    @pytest.mark.slow
     def test_simulate_starts_at_measured_temperature(self):
         p = thermal_params()
         d = F.prepare(drive(p, 30.0))
@@ -106,6 +110,7 @@ class TestThermalModel(unittest.TestCase):
         self.assertTrue(np.isfinite(pred["x"]).all())
 
 
+@pytest.mark.slow
 class TestThermalFit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

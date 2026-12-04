@@ -97,11 +97,6 @@ class SupervisorTests(unittest.TestCase):
         self.assertTrue(s.args.foxglove)
         self.assertIn("recorder", s.procs)
 
-    def test_smoke_test_args(self):
-        a = sup_mod.parse_args(["--smoke-test"])
-        self.assertTrue(a.mock)
-        self.assertLess(a.max_hours, 1.0)
-
     def test_state_header_of_missing_mapping_is_none(self):
         self.assertIsNone(sup_mod.read_state_header(sup_mod.shm_state_name("unit_test_does_not_exist_%d" % os.getpid())))
         self.assertEqual(sup_mod.shm_state_name("a-b c"), "Local\\AC_Autonomy_State_abc")

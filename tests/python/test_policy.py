@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -144,7 +145,9 @@ class ContractTests(unittest.TestCase):
         v = C.build_obs(Obs(t=0.0, x=0.0, y=-15.0, yaw=0.0, vx=1.0), oval_track(), None, h)
         np.testing.assert_allclose(v[C.OBS_HIST_AT:C.OBS_PREVIEW_AT], [0.3, -0.4, 0.1, 0.2, 0.0, 0.0], atol=1e-6)
 
-    def test_metadata_rules(self):
+    def test_onnx_metadata_contract(self):
+        """The metadata a deployed model is checked against (docs/09): v3 rules, then v3 vs v2 sizes/layouts, then the
+        v2 slew key and v1 models without it."""
         m = C.onnx_metadata(C.obs_source("st"), np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE))
         self.assertEqual(C.metadata_problems(m), [])
         self.assertEqual(C.estimator_spec_of(m), "st")
@@ -156,6 +159,39 @@ class ContractTests(unittest.TestCase):
             C.check_metadata({k: v for k, v in m.items() if k != "obs_mean"})
         with self.assertRaises(ValueError):
             C.obs_source("st+bogus")
+        # v3: 76 inputs and its own layout hash; a v2 header on a v3 model is rejected
+        z, o = np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE)
+        m3 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9)
+        self.assertEqual((C.version_of(m3), m3["obs_size"], m3["obs_layout"]), (3, "76", C.obs_layout_hash(3)))
+        self.assertEqual(C.metadata_problems(m3, expect_version=3, expect_steer_rate=1.9), [])
+        with self.assertRaises(ValueError):           # a v2 model has 74 inputs
+            C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9, version=2)
+        for k, v in (("obs_size", "74"), ("obs_layout", C.obs_layout_hash(2)), ("contract_version", "2")):
+            with self.assertRaises(C.ContractError):
+                C.check_metadata({**m3, k: v})
+        with self.assertRaises(C.ContractError):
+            C.check_metadata(m3, expect_version=2)
+        # v2 carries the steering slew limit it was trained with; v1 models (no key) stay loadable
+        z, o = np.zeros(C.obs_size(2)), np.ones(C.obs_size(2))
+        v2 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.2, version=2)
+        v1 = C.onnx_metadata(C.obs_source("st"), z, o, version=1)
+        self.assertEqual((C.version_of(v2), C.act_steer_rate_of(v2)), (2, 1.2))
+        self.assertEqual((C.version_of(v1), C.act_steer_rate_of(v1)), (1, 0.0))
+        self.assertNotIn(C.ACT_STEER_RATE_KEY, v1)
+        self.assertEqual(C.metadata_problems(v1), [])                 # v1 models stay loadable
+        self.assertEqual(C.metadata_problems(v2, expect_version=2, expect_steer_rate=1.2), [])
+        self.assertEqual(C.metadata_problems(v1, expect_steer_rate=math.inf), [])   # a car without a limit
+        for meta, kw in ((v1, {"expect_version": 2}), (v2, {"expect_version": 1}), (v1, {"expect_steer_rate": 1.2}),
+                         (v2, {"expect_steer_rate": 2.0}), (v2, {"expect_steer_rate": 0.0}),
+                         ({k: v for k, v in v2.items() if k != C.ACT_STEER_RATE_KEY}, {}),
+                         ({**v2, C.ACT_STEER_RATE_KEY: "-1"}, {})):
+            with self.assertRaises(C.ContractError):
+                C.check_metadata(meta, **kw)
+        with self.assertRaises(ValueError):
+            C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.0, version=1)
+        self.assertAlmostEqual(C.slew_steer(0.9, 0.0, 1.2), 1.2 * C.DT)
+        self.assertAlmostEqual(C.slew_steer(-0.9, 0.1, 6.0), 0.0)
+        self.assertEqual(C.slew_steer(0.9, 0.0, 0.0), 0.9)
 
     def test_v3_measured_steering(self):
         """v3: inputs 74-75 are the applied steering and its frame difference; v1/v2 get the first 74 values; no
@@ -195,41 +231,6 @@ class ContractTests(unittest.TestCase):
         seen = [env.step(Command(steer=0.4, throttle=0.2, brake=0.0, gear=1)).steer_meas for _ in range(4)]
         self.assertEqual(seen[0], 0.0 if env.steer_delay >= 1 else 0.4)
         self.assertAlmostEqual(seen[-1], 0.4)
-
-    def test_v3_metadata(self):
-        z, o = np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE)
-        m3 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9)
-        self.assertEqual((C.version_of(m3), m3["obs_size"], m3["obs_layout"]), (3, "76", C.obs_layout_hash(3)))
-        self.assertEqual(C.metadata_problems(m3, expect_version=3, expect_steer_rate=1.9), [])
-        with self.assertRaises(ValueError):           # a v2 model has 74 inputs
-            C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9, version=2)
-        for k, v in (("obs_size", "74"), ("obs_layout", C.obs_layout_hash(2)), ("contract_version", "2")):
-            with self.assertRaises(C.ContractError):
-                C.check_metadata({**m3, k: v})
-        with self.assertRaises(C.ContractError):
-            C.check_metadata(m3, expect_version=2)
-
-    def test_v2_slew_metadata(self):
-        z, o = np.zeros(C.obs_size(2)), np.ones(C.obs_size(2))
-        v2 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.2, version=2)
-        v1 = C.onnx_metadata(C.obs_source("st"), z, o, version=1)
-        self.assertEqual((C.version_of(v2), C.act_steer_rate_of(v2)), (2, 1.2))
-        self.assertEqual((C.version_of(v1), C.act_steer_rate_of(v1)), (1, 0.0))
-        self.assertNotIn(C.ACT_STEER_RATE_KEY, v1)
-        self.assertEqual(C.metadata_problems(v1), [])                 # v1 models stay loadable
-        self.assertEqual(C.metadata_problems(v2, expect_version=2, expect_steer_rate=1.2), [])
-        self.assertEqual(C.metadata_problems(v1, expect_steer_rate=math.inf), [])   # a car without a limit
-        for meta, kw in ((v1, {"expect_version": 2}), (v2, {"expect_version": 1}), (v1, {"expect_steer_rate": 1.2}),
-                         (v2, {"expect_steer_rate": 2.0}), (v2, {"expect_steer_rate": 0.0}),
-                         ({k: v for k, v in v2.items() if k != C.ACT_STEER_RATE_KEY}, {}),
-                         ({**v2, C.ACT_STEER_RATE_KEY: "-1"}, {})):
-            with self.assertRaises(C.ContractError):
-                C.check_metadata(meta, **kw)
-        with self.assertRaises(ValueError):
-            C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.0, version=1)
-        self.assertAlmostEqual(C.slew_steer(0.9, 0.0, 1.2), 1.2 * C.DT)
-        self.assertAlmostEqual(C.slew_steer(-0.9, 0.1, 6.0), 0.0)
-        self.assertEqual(C.slew_steer(0.9, 0.0, 0.0), 0.9)
 
 
 @unittest.skipUnless(HAVE_ORT, "torch / onnxruntime missing")
@@ -514,6 +515,7 @@ class DatasetTests(unittest.TestCase):
             with self.assertRaises(C.ContractError):
                 D.load_dataset(root)
 
+    @pytest.mark.slow
     def test_run_episode_hook(self):
         import inspect
         from courses import make_course

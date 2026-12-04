@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools" / "trackgen"))
@@ -331,6 +332,7 @@ class LabJson(unittest.TestCase):
 
 
 class TrackFolder(unittest.TestCase):
+    @pytest.mark.slow
     def test_build_and_validate(self):
         import validate
         with tempfile.TemporaryDirectory() as tmp:

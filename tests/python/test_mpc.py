@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -21,6 +22,7 @@ from mpc.model_st import NP, Pedals, StParams, fit_st, initial_st, st_rhs, stead
 from mpc.ocp import NU, NX, MpcConfig, acados_available  # noqa: E402
 
 
+@pytest.mark.slow
 class TestModelSt(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -235,6 +237,7 @@ class TestDriverTiming(unittest.TestCase):
         small = Command(steer=drv.st.steer_cmd(0.5 * step), throttle=0.0, brake=0.2)
         self.assertIs(drv._slew(small, {}), small)
 
+    @pytest.mark.slow
     def test_set_actuator(self):
         """An actuator profile: rate bounds per solve (slower under load), estimator delay, trim slew."""
         import actuator as A
@@ -428,6 +431,7 @@ class TestSolverGuard(unittest.TestCase):
             D.shared_solver, D.prefetch_spare, D.take_spare = saved
 
 
+@pytest.mark.slow
 @unittest.skipUnless(acados_available(), "acados / acados_template not available")
 class TestOcpOval(unittest.TestCase):
     def test_build_and_drive_oval(self):

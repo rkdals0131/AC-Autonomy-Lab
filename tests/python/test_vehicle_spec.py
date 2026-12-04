@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -169,6 +170,7 @@ class TestBuild(unittest.TestCase):
         s["steering"]["ackermann_pct"] = 0.0
         self.assertEqual(VS.build_model(s)["steering"]["poly_fl"][1], 0.0)
 
+    @pytest.mark.slow
     def test_dynenv_runs(self):
         env = DynEnv(copy.deepcopy(self.m))
         o = env.reset(0.0, 0.0, 0.0)

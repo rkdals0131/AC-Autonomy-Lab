@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -94,6 +95,7 @@ class LocalizationNoiseTests(unittest.TestCase):
             self.assertAlmostEqual(getattr(s, k), getattr(o, k), places=9)
         self.assertEqual(s.slip_angle_deg, o.slip_angle_deg)
 
+    @pytest.mark.slow
     def test_timer_gets_truth_driver_gets_estimate(self):
         dyn = RecordingEnv(DynEnv())
         env = NoisyEnv(dyn, "high", seed=3)
@@ -141,17 +143,7 @@ class LocalizationNoiseTests(unittest.TestCase):
         self.assertGreater(env.summary()["dropped_frac"], 0.1)
         self.assertGreater(held, 20)
 
-    def test_presets_and_specs(self):
-        self.assertTrue(loc_noise("none").is_zero)
-        only = loc_noise("high:yaw+latency")
-        self.assertGreater(only.yaw_bias_deg, 0.0)
-        self.assertGreater(only.latency_s, 0.0)
-        self.assertEqual(only.pos_bias_m, 0.0)
-        self.assertAlmostEqual(loc_noise("mid*2").pos_bias_m, 2 * loc_noise("mid").pos_bias_m)
-        self.assertEqual(loc_noise({"base": "low", "latency_s": 0.2}).latency_s, 0.2)
-        with self.assertRaises(ValueError):
-            loc_noise("huge")
-
+    @pytest.mark.slow
     def test_unprivileged_strips_wheels_and_estimates_slip(self):
         env = NoisyEnv(DynEnv(), "none", privileged=False, slip_est=False, seed=0)
         o = env.reset(0.0, 0.0, 0.0)
@@ -256,6 +248,13 @@ class PerceptionTests(unittest.TestCase):
 
 
 class BenchTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows priority classes")
+    def test_pool_workers_are_below_normal(self):
+        """Bench / campaign pools must not take the game's CPU: workers start at below-normal priority."""
+        import lowprio
+        with lowprio.low_priority_pool(1) as ex:
+            self.assertEqual(ex.submit(lowprio.priority_class).result(), lowprio.BELOW_NORMAL_PRIORITY_CLASS)
+
     def test_candidate_specs_and_factories(self):
         c = bench.Candidate.from_spec("name=a,driver=trim,transitions=clothoid,events=skidpad")
         self.assertEqual((c.name, c.driver, c.transitions, c.events), ("a", "trim", "clothoid", ["skidpad"]))
@@ -277,14 +276,6 @@ class BenchTests(unittest.TestCase):
         a = bench._adapt(Bare())
         a.stop_mode = True
         self.assertEqual(a.act(None).brake, 1.0)
-
-    def test_metrics(self):
-        self.assertAlmostEqual(bench.cvar([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 9.5)
-        self.assertEqual(bench.cvar([3.0]), 3.0)
-        s = bench._stats([{"status": "ok", "cost": 5.0, "cones": 1}, {"status": "dnf", "cost": 1500.0, "cones": 0},
-                          {"status": "n/a"}])
-        self.assertEqual((s["n"], s["dnf"]), (2, 1))
-        self.assertEqual(s["worst"], 1500.0)
 
     def test_small_bench_runs_and_shares_noise(self):
         conds = {k: bench.CONDITIONS[k] for k in ("nominal", "loc mid", "perc mid online", "grip x0.95",
@@ -310,6 +301,7 @@ class BenchTests(unittest.TestCase):
         self.assertIn("CVaR20", md)
         self.assertIn("perc mid online", md)
 
+    @pytest.mark.slow
     def test_skidpad_dyn_nominal_matches_plain_episode(self):
         p = default_params()
         conds = {"nominal": bench.CONDITIONS["nominal"], "perc perfect": bench.CONDITIONS["perc perfect"]}

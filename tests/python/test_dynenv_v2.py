@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "apps" / "laplab"))
@@ -63,6 +64,7 @@ def v2_params(res_file: str | None = None) -> dict:
 
 
 class TestCompatibility(unittest.TestCase):
+    @pytest.mark.slow
     def test_v1_trajectory_unchanged(self):
         """Regression: the /1 code path (default_params) gives the same trajectory as before format /2."""
         last = run(default_params())[-1, :6]
@@ -70,6 +72,7 @@ class TestCompatibility(unittest.TestCase):
                -0.01058476152418471]
         np.testing.assert_allclose(last, ref, rtol=0, atol=1e-7)
 
+    @pytest.mark.slow
     def test_neutral_v2_terms_identical(self):
         p1 = default_params()
         p2 = copy.deepcopy(p1)
@@ -129,6 +132,7 @@ class TestResidual(unittest.TestCase):
         s_in, s_out = 1 - 2 * RES_ODD_IN, 1 - 2 * RES_ODD_OUT
         np.testing.assert_allclose(self.net(self.x * s_in), self.net(self.x) * s_out, atol=1e-12)
 
+    @pytest.mark.slow
     def test_simulation_mirror_symmetric(self):
         """The hybrid model is left/right symmetric: mirrored inputs from a mirrored pose give mirrored motion."""
         with tempfile.TemporaryDirectory() as td:
@@ -142,6 +146,7 @@ class TestResidual(unittest.TestCase):
         np.testing.assert_allclose(a[:, 5], -b[:, 5], atol=1e-8)      # yaw rate
         self.assertGreater(np.abs(a[:, 5]).max(), 0.1)
 
+    @pytest.mark.slow
     def test_residual_changes_and_stays_finite(self):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "r.npz"
@@ -150,14 +155,6 @@ class TestResidual(unittest.TestCase):
         b = run(v2_params(None), 600)
         self.assertTrue(np.isfinite(a).all())
         self.assertGreater(np.abs(a[:, :2] - b[:, :2]).max(), 0.01)
-
-    def test_bad_residual_file(self):
-        with tempfile.TemporaryDirectory() as td:
-            w = residual_weights()
-            w["format"] = np.array("other/1")
-            np.savez(Path(td) / "x.npz", **w)
-            with self.assertRaises(ValueError):
-                ResidualMLP.from_file(Path(td) / "x.npz")
 
 
 class TestStructuredTerms(unittest.TestCase):

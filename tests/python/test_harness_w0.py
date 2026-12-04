@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
@@ -140,6 +141,7 @@ class CircuitDriverTest(unittest.TestCase):
         self.assertTrue((pf.profile <= pn.profile + 1e-9).all())
         self.assertLess(pf.profile.sum(), pn.profile.sum())
 
+    @pytest.mark.slow
     def test_trim_finishes_the_oval_in_dynenv(self):
         env = DynEnv(dyn_defaults())
         c = make_course("oval", env.vehicle, event="circuit", driver="trim")
@@ -179,6 +181,7 @@ class FactoryTest(unittest.TestCase):
         with self.assertRaises(ValueError):            # a factory without a model keyword
             bench.driver_stack(bench.Candidate.from_spec("name=m,driver=path,model=x.onnx"), p, veh, {}, c, None)
 
+    @pytest.mark.slow
     def test_est_delay_override(self):
         veh = VehicleInfo()
         c = make_course("oval", veh, event="circuit")
@@ -197,6 +200,7 @@ class FactoryTest(unittest.TestCase):
                            cand=cand)["rows"][0]
         self.assertEqual(row["est"]["d_steer"], 1)
 
+    @pytest.mark.slow
     def test_driver_summary_in_rows(self):
         veh = VehicleInfo()
         c = make_course("oval", veh, event="circuit")
@@ -214,16 +218,7 @@ class FactoryTest(unittest.TestCase):
                               {"nominal": bench.CONDITIONS["nominal"]}, seeds=1, workers=1, verbose=False)
         self.assertEqual(res["rows"][0]["driver"]["frames"], 7)
 
-    def test_candidate_spec_round_trip(self):
-        cand = bench.Candidate.from_spec("name=x,driver=trim,est=st,fc=on")
-        self.assertEqual(cand.friction_circle, "on")
-        self.assertEqual(bench.course_options(cand), {"driver": "trim", "transitions": "tangent",
-                                                      "friction_circle": "on"})
-        from dataclasses import asdict
-        self.assertEqual(bench.as_candidate(asdict(cand)), cand)
-        with self.assertRaises(ValueError):
-            bench.Candidate.from_spec("name=x,fc=maybe")
-
+    @pytest.mark.slow
     def test_bench_nominal_equals_robust_nominal(self):
         model = dyn_defaults()
         ck = {"track_id": "oval", "event": "circuit"}

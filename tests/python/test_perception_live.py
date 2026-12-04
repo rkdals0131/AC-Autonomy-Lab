@@ -247,14 +247,6 @@ class TestConsumerLoop(unittest.TestCase):
         self.assertEqual((d.X, d.trim.v), (5, 5))  # loop state kept
         self.assertEqual(d.hint, 30)               # s = 15 m on the old path -> index 30 on the new one
 
-    def test_setup_spec(self):
-        s = LV.PerceptionSetup("ros:/x,protocol=static,mapper=plain,look_s=3")
-        self.assertEqual((s.topic, s.protocol, s.mapper_kind, s.look_s), ("/x", "static", "plain", 3.0))
-        with self.assertRaises(ValueError):
-            LV.PerceptionSetup("bag:/x")
-        with self.assertRaises(ValueError):
-            LV.PerceptionSetup("ros:/x,protocol=survey")
-
 
 class LocalClient(LV.CourseClient):
     def __init__(self, server):

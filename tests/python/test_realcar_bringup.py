@@ -29,6 +29,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 TRACK = "FSK-2026-Skidpad"
 
@@ -65,6 +67,7 @@ def _run(test: unittest.TestCase, scenario: str, timeout_s: float = 420.0) -> tu
     return s, r.stdout[-5000:], r.returncode
 
 
+@pytest.mark.slow
 @unittest.skipIf(_missing(), _missing())
 class TestRealcarBringup(unittest.TestCase):
     def test_skidpad_mission_through_the_as_states_on_the_mock(self):

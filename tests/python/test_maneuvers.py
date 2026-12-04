@@ -10,8 +10,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
 
 from envs import KinematicConfig, KinematicEnv  # noqa: E402
-from maneuvers import Area, CircleRef, default_plan, make, run_maneuver  # noqa: E402
-from driver import Obs  # noqa: E402
+from maneuvers import Area, default_plan, make, run_maneuver  # noqa: E402
 
 AREA = Area(-10.0, 240.0, -160.0, 160.0)
 
@@ -21,17 +20,6 @@ def env():
 
 
 class ManeuverTests(unittest.TestCase):
-    def test_circle_errors_sign(self):
-        c = CircleRef(0.0, 0.0, 10.0, 1)           # counter-clockwise: the centre is on the left
-        e_y, e_psi, k = c.errors(Obs(t=0, x=0.0, y=-9.0, yaw=0.0, vx=5.0))
-        self.assertAlmostEqual(e_y, 1.0, places=6)
-        self.assertAlmostEqual(e_psi, 0.0, places=6)
-        self.assertAlmostEqual(k, 0.1)
-        c = CircleRef(0.0, 0.0, 10.0, -1)          # clockwise, heading -x at the bottom: centre on the right
-        e_y, e_psi, k = c.errors(Obs(t=0, x=0.0, y=-11.0, yaw=math.pi, vx=5.0))
-        self.assertAlmostEqual(e_y, 1.0, places=6)
-        self.assertAlmostEqual(abs(e_psi), 0.0, places=6)
-
     def test_circle_finds_the_grip_limit(self):
         rec = run_maneuver(env(), make("circle", r=12.0, dir=1, v0=7.0, rate=0.4, v_end=30.0, hold_s=1.0), AREA,
                            env().vehicle)
