@@ -607,7 +607,7 @@ shadow 결과는 virtual과 비교해 재현율이 높고(0.67 대 0.52), FP가 
 제어·판단 탭은 같은 `Tab!dashboard`의 `tabs`에 붙이면 됩니다.
 
 여는 법:
-1. 런처(`apps/launcher/launcher.py`)의 "Foxglove Bridge" 체크로 `foxglove_bridge`를 띄웁니다. 주소는 `ws://127.0.0.1:8765`이고, 설정은 `bridge/config/foxglove.yaml`입니다.
+1. 런처(`pixi run launcher`) 상태 줄의 Foxglove **시작**으로 `foxglove_bridge`를 띄웁니다(이미 돌고 있으면 상태만 보임). 주소는 `ws://127.0.0.1:8765`이고, 설정은 `bridge/config/foxglove.yaml`입니다. **Foxglove에서 열기**가 그 주소로 Foxglove를 엽니다.
 2. Foxglove에서 Open connection → Foxglove WebSocket → `ws://127.0.0.1:8765`로 연결합니다.
 3. Layouts → Import from file로 위 JSON을 고릅니다.
 

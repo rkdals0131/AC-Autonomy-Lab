@@ -233,6 +233,7 @@ class DynPlatform:
         with self.mu:
             if req.arm:
                 self.epoch += 1
+                self.last_seq = 0                            # sequences count per epoch (as the game's app)
                 self.owner, self.requested = req.owner or "default", True
                 self.stats["arms"] += 1
                 res.accepted, res.epoch, res.message = True, self.epoch, f"Armed for owner {self.owner}"

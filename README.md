@@ -21,9 +21,28 @@ AC 설치 폴더는 Steam 라이브러리에서 자동으로 찾고, 못 찾으�
 
 1. Content Manager에서 차량(`m17c`, `ucm_2016`, `madformulateam_mftc3` 등)과 트랙(`FSK 2026 Endurance` 또는 `FSK 2026 Skidpad`)을 선택해 주행을 시작합니다.
    - 인게임 CSP Lua 브리지(`apps/lua/ac_autonomy_bridge`)는 `LAZY = NONE`으로 설정되어 주행 시작과 동시에 자동 실행됩니다. (앱 바의 **AC Autonomy Lab** 창으로 상태 확인 및 F5 궤도 카메라에서 3D 센서 배치 확인 가능)
-2. [apps/launch.cmd](apps/launch.cmd)를 실행하고 **Start Stack**을 누릅니다.
-   - Steam/AC 없이 테스트하려면 런처에서 **Offline Mock AC Simulator**를 체크하거나 `apps\launch.cmd --headless --mock --driver --auto-arm`으로 바로 검증할 수 있습니다.
-3. Foxglove Studio에서 `ws://127.0.0.1:8765`에 연결하고 [bridge/config/foxglove-fsk-sensors.json](bridge/config/foxglove-fsk-sensors.json) 레이아웃을 Import합니다.
+2. 런처를 띄웁니다: `pixi run launcher`(또는 [apps/launch.cmd](apps/launch.cmd)). 아래 [런처](#런처) 절을 보세요.
+   - relay가 꺼져 있으면 런처 위쪽 상태 줄의 **Relay → 시작**으로 띄울 수 있습니다. 게임 없이 스택만 시험하려면 `pixi run realcar --mock FSK-2026-Skidpad ...`(docs/16 §2)을 씁니다.
+3. Foxglove: 상태 줄의 **Foxglove → 시작**, **Foxglove에서 열기**(`ws://127.0.0.1:8765`). 레이아웃은 [bridge/config/foxglove-fsk-dashboard.json](bridge/config/foxglove-fsk-dashboard.json)을 Import합니다.
+
+## 런처
+
+`pixi run launcher`는 PySide6 창 하나입니다(`apps/launcher/`: `launcher.py` 창, `core.py` 실행 명령·프로세스·서비스, `rosworker.py` ROS 스레드). 게임 없이 켜도 되고, 그때는 모두 "끊김"으로 보입니다. ROS 도메인은 pixi가 넣는 43이며 `--domain`으로 바꿀 수 있습니다.
+
+| 부분 | 보여 주는 것 / 하는 일 |
+| --- | --- |
+| 상태 줄 (항상 보임) | 게임(프레임 수신, 트랙, 차, 갱신 Hz), Relay(`ac_relay.exe`, 프리셋, 센서 변형), 녹화(`ros2 bag record` 또는 `data/notes/bag_loop.sh`, bag 파일과 크기, 남은 디스크), 게임 락(비었음 / 누가 언제부터), Foxglove 브리지(켜짐/꺼짐, 시작, Foxglove에서 열기) |
+| 진행·계시 | 판정 노드의 `/ac/event/state`: Skidpad 단계 줄(진입 → 우 1 비계시 → 우 2 계시 → 좌 1 비계시 → 좌 2 계시 → 탈출 → 정지), 주행 시간, 랩 시간, 공식 기록(계시 랩 합 + 콘 페널티)을 크게, 세션 최고, 참고선 "국내 최상위 9초대 (참고)", 정지 확인(앞코–마지막 출구 콘 거리, 통과/실패), 콘·DNF 사유. Acceleration은 단계, 시간, 최고 속도, 정지 확인. AS 노드가 있으면 `/ac/as/state`(OFF / CHECK 남은 초 / READY / DRIVING / FINISHED / EMERGENCY) |
+| 주행 | 종목(Skidpad / Acceleration), 스택(실차 스택 `realcar_bringup.py --game` / 단순 주행기 `drive.py` / 계측만), 위치(GT / 추정 콘 / 추정 GNSS: `localization.py node`), 콘 입력(가상 `/ac/sensing/cones` / LiDAR L20: relay가 `lidar20` 변형일 때만, 아니면 이유 표시), 차량 사양, 모델, 에피소드. 실행할 명령을 그대로 보여 줍니다 |
+| 실행 로그 | 실행한 프로세스의 로그 끝(접었다 폄). 실차 스택이면 그 실행의 `drive.log`, `as.log` 등도 고를 수 있음 |
+
+시작하면 런처가 `/ac/event/select`(JSON `{"event", "track", "driver": "stack"/"manual"}`)를 판정 노드에 보내고, 프로세스를 각자 숨은 콘솔에서 kill-on-close job으로 띄웁니다. 게임 락(`bridge/recordings/.game.lock`)은 `realcar_bringup`·`drive.py`가 스스로 잡고, "계측만"이면 런처가 잡습니다. 다른 작업이 락을 잡고 있으면 누가 언제부터인지 보여 주고 아무것도 띄우지 않습니다("비면 시작"으로 최대 15분 기다릴 수 있음). 주 프로세스가 끝나면 함께 띄운 보조 노드(위치추정, L20 deskew·검출)도 멈춥니다. 중지는 Ctrl+C부터 보냅니다(Python은 Ctrl+Break에 finally 없이 끝나 자식이 job에 강제 종료되므로 쓰지 않음).
+
+**비상 정지 (RES)**: AS 노드가 CHECK/READY/DRIVING이면 `/ac/as/car`에 `emergency_stop`을 보내 EMERGENCY로 보내고, 동시에 `/ac/drive/control`로 `launcher_estop` 소유의 새 epoch를 arm해 스택의 명령을 relay가 버리게 한 뒤 스로틀 0·브레이크 1(스택의 마지막 조향 유지)을 50 Hz로 보냅니다. 차가 0.3 s 서 있으면(최대 8 s) disarm하고, 그다음 실행한 프로세스를 멈춥니다. 게임에서 바로 disarm하면 차가 사람 입력(놓은 페달)으로 돌아가 굴러가므로 이렇게 넘겨받습니다. 클릭 → 첫 제동 명령, → AS EMERGENCY, → 정지 시간을 창에 표시합니다.
+
+**서비스 소유 규칙**: 이미 돌고 있는 relay·녹화기·Foxglove 브리지는 상태만 보여 주고 절대 멈추지 않습니다. 꺼져 있으면 런처가 띄울 수 있고, 닫을 때는 런처가 띄운 것만 멈춥니다. 다른 ROS 도메인의 relay·녹화기는 이 런처의 것이 아닙니다.
+
+시험: `tests/python/test_launcher.py`(오프스크린, ROS 도메인 61): 실행 명령, 계측만 + 판정 대역(가짜 `/ac/event/state`)으로 계시 패널·상태 줄·락 표시, DynEnv 플랫폼(`dyn_platform.py`) + AS 노드에서 비상 정지(0.1 s 안 전제동, EMERGENCY, 정지, disarm).
 
 ## 주요 구성
 

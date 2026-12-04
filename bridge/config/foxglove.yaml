@@ -17,6 +17,8 @@ foxglove_bridge:
       - '^/ac/viz/.*$'
       - '^/ac/perception/.*$'
       - '^/ac/estimation/.*$'
+      - '^/ac/event/.*$'
+      - '^/ac/as/.*$'
       - '^/tf$'
       - '^/tf_static$'
       - '^/clock$'
