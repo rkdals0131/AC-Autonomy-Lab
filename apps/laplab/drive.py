@@ -224,6 +224,25 @@ def build_drivers(primary, shadows: list, kind: str, track: str, scoring: str, v
     return ShadowedDriver(prim, sh, shared), course, path
 
 
+def prepare_drivers(sd, depth: int = 8) -> dict:
+    """prepare() of every driver in the stack that has one (mpc.driver.MpcDriver: solver revived / loaded, warm,
+    spare loaded and warm), the primary and the shadows, looking through the wrappers (EstimatedDriver,
+    ActuatedDriver, OnlineRefit, ...). Called while the car is disarmed, before the episode's arm. {name: result}."""
+    out = {}
+    for name, d in [("primary", sd.primary), *sd.shadows.items()]:
+        seen = set()
+        for _ in range(depth):
+            if d is None or id(d) in seen:
+                break
+            seen.add(id(d))
+            if callable(getattr(type(d), "prepare", None)):
+                out[name] = d.prepare()
+                break
+            v = vars(d) if hasattr(d, "__dict__") else {}
+            d = v.get("inner") or v.get("driver") or v.get("drv")
+    return out
+
+
 class after_send:  # noqa: N801  (a context manager used like a function)
     """with after_send(env, fn): fn() runs right after each command is sent, where the env supports it (the
     innermost env with an after_send attribute: AcRosEnv; wrappers like StaleGuard are looked through).
@@ -432,6 +451,13 @@ def main(argv: list[str] | None = None) -> int:
         if not ros or not args.perception or "remote=1" not in args.perception or not args.event:
             print("--platform realcar needs --env ros, --event and --perception ros:...,remote=1", file=sys.stderr)
             return 2
+    if ros:
+        # the drive lease (contract.COMMAND_LEASE_S) must outlast a missed solve deadline with the rest of the frame
+        from contract import SOLVE_DEADLINE_MAX_S
+        late = [c.name for c in cands if float(c.params.get("mpc_deadline_s", 0.0)) > SOLVE_DEADLINE_MAX_S]
+        if late:
+            print(f"mpc_deadline_s above {SOLVE_DEADLINE_MAX_S} s (half the drive lease) in {late}", file=sys.stderr)
+            return 2
     if ros and args.platform == "ac":
         from gamelock import GameLock, GameLockHeld
         lock = GameLock(args.agent or f"drive.py {cands[0].name}")
@@ -440,9 +466,9 @@ def main(argv: list[str] | None = None) -> int:
         except GameLockHeld as e:
             print(f"{e}; not starting", file=sys.stderr)
             return EXIT_NOT_READY
-    else:
-        from lowprio import below_normal
-        below_normal()
+    from lowprio import above_normal, below_normal
+    # a live controller holds the lease: above the batch work (the game's own threads are normal); offline: below
+    above_normal() if ros else below_normal()
     try:
         return _run(args, cands, ros)
     finally:
@@ -584,6 +610,7 @@ def _run(args, cands, ros: bool) -> int:
                         timer = est_course.make_timer(est_course.path(params0))
                 sd.shadow_errors = {n: 0 for n in sd.shadows}
                 fs0 = getattr(e, "frames_skipped", 0)
+                prep = prepare_drivers(sd)  # solvers loaded and warm before the arm (never inside the lease)
                 if getattr(e, "as_gate", False):
                     e.mark_ready()          # the drivers are built: the next reset waits for the go
                 try:
@@ -598,6 +625,10 @@ def _run(args, cands, ros: bool) -> int:
                         feed.close()
                 if hasattr(e, "frames_skipped"):
                     res["frames_skipped"] = e.frames_skipped - fs0
+                if prep:
+                    res["prepare"] = prep
+                if getattr(e, "cmd_gaps", None) is not None:
+                    res["cmd_gaps"] = e.cmd_gap_summary()
                 if getattr(e, "as_gate", False):
                     res["as_log"] = list(e.as_log)
                 if getattr(e, "est_topic", None):
@@ -634,7 +665,7 @@ def _run(args, cands, ros: bool) -> int:
             row = {"episode": k, "seed": seed, **{x: res.get(x) for x in ("status", "reason", "cost", "lap_times",
                                                                           "progress_m", "attempts", "as_state",
                                                                           "frames_skipped", "state_est",
-                                                                          "slip")},
+                                                                          "slip", "prepare", "cmd_gaps")},
                    "cones": len(res.get("cones_hit", [])), "shadow_errors": dict(sd.shadow_errors),
                    "shadow_last_error": dict(sd.shadow_last_error)}
             if "perception" in res:

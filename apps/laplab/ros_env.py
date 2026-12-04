@@ -128,6 +128,8 @@ class AcRosEnv:
         self.last_odom_wall = 0.0
         self.cb_count = 0
         self.frames_skipped = 0   # frames older than the newest when step() returned (controller slower than the game)
+        self.cmd_gaps: list = []  # while armed: the times between two published commands (the lease's margin), s
+        self._last_pub: float | None = None
         self.static_config = config
         if config is not None:
             self._apply_config(config)
@@ -340,6 +342,19 @@ class AcRosEnv:
         msg.clutch = 1.0
         msg.requested_gear = int(max(-2, min(127, c.gear)))
         self.pub.publish(msg)
+        now = time.monotonic()
+        if self.armed and self._last_pub is not None:
+            self.cmd_gaps.append(now - self._last_pub)
+        self._last_pub = now if self.armed else None
+
+    def cmd_gap_summary(self) -> dict:
+        """The command gaps while armed (since the last arm): max / p99 (ms) and how many exceeded half the lease."""
+        from contract import COMMAND_LEASE_S
+        g = sorted(self.cmd_gaps)
+        if not g:
+            return {"n": 0}
+        return {"n": len(g), "max_ms": round(g[-1] * 1e3, 1), "p99_ms": round(g[int(0.99 * (len(g) - 1))] * 1e3, 1),
+                "over_half_lease": sum(1 for x in g if x > 0.5 * COMMAND_LEASE_S)}
 
     def _check(self) -> None:
         if self.as_gate and self.estop is None and self.armed and self._as_name() != "DRIVING":
@@ -430,6 +445,7 @@ class AcRosEnv:
         if not res.accepted:
             raise Interrupted(f"arm_rejected: {res.message}")
         self.epoch, self.seq = int(res.epoch), 0
+        self.cmd_gaps, self._last_pub = [], None
         end = time.monotonic() + 3.0
         while time.monotonic() < end:
             self._publish(Command(brake=1.0))

@@ -497,11 +497,34 @@ class MpcSolver:
             # a failed QP (max iterations, NaN) leaves its iterates / multipliers in the solver memory: start clean
             sol.reset(reset_qp_solver_mem=True)
             self.stats["reset"] = True
-            if status == STATUS_NAN or not finite:
+            qp_nan = False
+            with contextlib.suppress(Exception):
+                qp_nan = bool(np.any(np.asarray(sol.get_stats("qp_stat")) == STATUS_NAN))
+            self.stats["qp_nan"] = qp_nan
+            # a QP failure (status 4) whose QP reported NaN is the same case: on the kinematic plant the call
+            # after one hung for good (F1, 2026-12-04: it never came back)
+            if status == STATUS_NAN or not finite or qp_nan:
                 # seen twice in A2 benches: the call after a NaN QP never returned from HPIPM (spinning a core), even
                 # after the reset. Retire the instance instead (dead, but nothing is stuck in it: close() frees it)
                 self.dead = True
         return status
+
+    def revive(self) -> bool:
+        """A hung instance whose late call has come back (a transient miss: the machine was busy) is usable again:
+        its solver memory is reset and the late result dropped. False while the call is still out, for an instance
+        retired after a NaN QP (the call after one has hung HPIPM, even after a reset), or when it is not dead."""
+        j = self._job
+        if not (self.dead and getattr(self, "hung", False)) or j is None or not j["done"].is_set():
+            return False
+        if self.stats.get("status") == STATUS_NAN or not (np.isfinite(self.x).all() and np.isfinite(self.u).all()):
+            return False                  # the late call itself went NaN: retired for good
+        self.solver.reset(reset_qp_solver_mem=True)
+        self.x[:] = 0.0
+        self.u[:] = 0.0
+        self.stats = {}
+        self.dead = self.hung = False
+        self.revivals = getattr(self, "revivals", 0) + 1
+        return True
 
     def slacks(self) -> tuple[np.ndarray, np.ndarray]:
         return self.solver.get_flat("sl"), self.solver.get_flat("su")

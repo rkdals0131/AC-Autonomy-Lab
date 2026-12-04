@@ -1,7 +1,9 @@
-"""Below-normal CPU priority for offline jobs, so that the game (which may run on the same PC) keeps its frame rate.
+"""Below-normal CPU priority for offline jobs, so that the game (which may run on the same PC) keeps its frame rate;
+above normal for a live controller (drive.py --env ros), the real-time process of the car computer.
 
-    from lowprio import below_normal, low_priority_pool
+    from lowprio import above_normal, below_normal, low_priority_pool
     below_normal()                          # this process
+    above_normal()                          # a live controller (it holds the drive lease)
     with low_priority_pool(3) as ex: ...    # a ProcessPoolExecutor whose workers start at below-normal priority
 
 Windows: SetPriorityClass(BELOW_NORMAL_PRIORITY_CLASS); elsewhere: os.nice(5) once. Failures are ignored.
@@ -13,6 +15,7 @@ import sys
 from concurrent.futures import ProcessPoolExecutor
 
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+ABOVE_NORMAL_PRIORITY_CLASS = 0x8000
 _done = False
 
 
@@ -28,6 +31,16 @@ def below_normal() -> None:
             k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
         elif hasattr(os, "nice"):
             os.nice(5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def above_normal() -> None:
+    """Raise the calling process to above normal (Windows; elsewhere nothing). Never raises."""
+    try:
+        if sys.platform == "win32":
+            k32 = _kernel32()
+            k32.SetPriorityClass(k32.GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)
     except Exception:  # noqa: BLE001
         pass
 

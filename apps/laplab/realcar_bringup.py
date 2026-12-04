@@ -7,8 +7,10 @@
     pixi run realcar --vehicle <spec.json> --mission acceleration --odom <estimated odom> --cones /ac/sensing/cones
     # a contract-v1 car_bridge (no /ac/as/car): no AS node, the driver arms at standstill as before
     pixi run realcar --vehicle <spec.json> --no-as --event skidpad:skidpad_std:ksae
-    # AC-free run: mock_ac + ac_relay on ROS_DOMAIN_ID 54 (set in-process; never 43) and an isolated shared-memory
-    # namespace; the relay's virtual cone detector stands in for the car's; the car is put at the start (as people
+    # AC-free run on ROS_DOMAIN_ID 54 (set in-process, checked from inside a node; never 43): the platform is
+    # dyn_platform.py, the contract's platform topics from DynEnv physics (the spec's model, or --plant), with the
+    # relay's virtual cone detector on the track's cones (--mock-plant kinematic: mock_ac + ac_relay on an isolated
+    # shared-memory namespace instead); the car is put at the start (as people
     # would) with one sim command from here, never from the stack; a sim car_bridge (SimCarBridge) plays the car's
     # AS signals and the operators: DSMS on, an early start-button press, the mission, the go in READY, and per
     # --scenario a RES press or a stopped course node while driving; the stack's ROS graph is checked against the
@@ -58,11 +60,10 @@ AS_BRAKE_S = 0.3            # EMERGENCY -> the first full-brake, zero-throttle c
 AS_STOP_S = 6.0             # EMERGENCY -> standstill
 AS_HOLD_S = 2.0             # FINISHED / EMERGENCY must hold this long after the drive is done (latched)
 TRIGGER_MPS = 6.0           # --scenario res / heartbeat: the press comes once the car drives faster than this
-# the drive lease is 200 ms: a solve that hangs must hand over to the trim driver well before it runs out (the
-# default watchdog, 0.25 s, would cost the lease and disarm the car)
-# A re-arm loads a spare solver on a worker thread, which starved the control thread for 0.86 s on a loaded
-# machine (lease lost): on the car a hang goes to the trim driver until the next reset instead (mpc_rearm_max 0).
-REALCAR_PARAMS = {"mpc_deadline_s": 0.15, "mpc_rearm_max": 0.0}
+# The MPC's defaults are the car's: the solve deadline is half the drive lease (contract.SOLVE_DEADLINE_MAX_S), a
+# hung call that comes back is revived and one that does not gives way to the spare loaded before the arm; either
+# drives again after mpc_rearm_s of healthy shadow solves (mpc/driver.py). Nothing loads inside the lease.
+REALCAR_PARAMS: dict = {}
 MPC_SHARE_MIN = 0.5     # the MPC, not its trim fallback, drove at least this share of the frames past the launch
 COURSE_TOL_M = 0.4      # mock: static course fit vs the track layout (centres, radii)
 
@@ -88,6 +89,10 @@ def prepare(vehicle: str, out: Path, model: str = "", params: str = "") -> dict:
         raise SystemExit("--vehicle is a sensor fragment: give --model <DynEnv model JSON> too")
     from spec_stack import mpc_params            # the same MPC candidate as the spec acceptance
     p = {**mpc_params(mpc_cfg), **REALCAR_PARAMS, **(json.loads(Path(params).read_text(encoding="utf-8")).get("params", {}) if params else {})}
+    from contract import SOLVE_DEADLINE_MAX_S
+    if float(p.get("mpc_deadline_s", SOLVE_DEADLINE_MAX_S)) > SOLVE_DEADLINE_MAX_S:
+        raise SystemExit(f"mpc_deadline_s {p['mpc_deadline_s']} > {SOLVE_DEADLINE_MAX_S} s: a missed deadline would "
+                         "cost the drive lease")
     files["params"] = str(out / "realcar_mpc_params.json")
     Path(files["params"]).write_text(json.dumps({"note": "realcar_bringup", "params": p}, indent=1), encoding="utf-8")
     return files
@@ -533,6 +538,10 @@ def verdict(summary: dict, record: str, n_episodes: int) -> dict:
         perc = r.get("perception") or {}
         ep["courses_received"] = (perc.get("feed") or {}).get("received")
         ep["refits"] = perc.get("refits")
+        ep["cmd_gaps"] = r.get("cmd_gaps")
+        drv = r.get("driver") or {}
+        ep["mpc"] = {k: drv.get(k) for k in ("hangs", "revivals", "rearms", "rearmed", "late_returns_s", "why",
+                                             "prepared") if k in drv}
         f = d / f"ep{int(r.get('episode', 0)):04d}.npz"
         if f.exists():
             z = np.load(f)
@@ -579,7 +588,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--record", default="", help="frame log name (default realcar_<time>)")
     ap.add_argument("--out", default="", help="built files and logs (default data/realcar/<vehicle>)")
     ap.add_argument("--domain", default="", help="ROS_DOMAIN_ID for the stack (default: the environment's)")
-    ap.add_argument("--mock", default="", help="AC-free run on mock_ac + ac_relay with this track")
+    ap.add_argument("--mock", default="", help="AC-free run with this track (platform: --mock-plant)")
+    ap.add_argument("--mock-plant", default="dyn", choices=["dyn", "kinematic"],
+                    help="--mock: dyn_platform.py on DynEnv (default) or mock_ac + ac_relay (kinematic)")
+    ap.add_argument("--plant", default="", help="--mock dyn: the plant's DynEnv model (default: the stack's model)")
     ap.add_argument("--game", default="", help="run on the running game's relay (domain 43) with this track (the "
                                                "game's); holds the game lock")
     ap.add_argument("--scenario", default="mission", choices=["mission", "res", "heartbeat"],
@@ -664,7 +676,14 @@ def main(argv: list[str] | None = None) -> int:
                         raise RuntimeError(f"game lock held: {e}") from None
                     time.sleep(10.0)
             summary["game_lock_at"] = time.strftime("%H:%M:%S")
-        if a.mock:
+        if a.mock and a.mock_plant == "dyn":
+            # the car's platform (its own computer): above the batch work, as the drive
+            summary["plant"] = a.plant or files["model"]
+            procs["platform"] = Proc("platform", [py, str(HERE / "dyn_platform.py"), "--track", a.mock, "--model",
+                                                  summary["plant"], "--vehicle", files["vehicle"], "--stats",
+                                                  str(log_dir / "platform_stats.json")],
+                                     env, log_dir, job, priority=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
+        elif a.mock:
             exe = REPO / "ros2" / "install" / "lib" / "ac_relay"
             # the mock + relay stand for the car's platform (its own computer): above the batch work, as the drive
             hi = subprocess.ABOVE_NORMAL_PRIORITY_CLASS
@@ -760,7 +779,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:  # noqa: BLE001
         summary["error"] = f"{type(e).__name__}: {e}"
     finally:
-        for k in ("drive", "perception", "course", "as", "relay", "mock"):
+        for k in ("drive", "perception", "course", "as", "platform", "relay", "mock"):
             if k in procs:
                 summary.setdefault("exit", {})[k] = procs[k].stop()
         if mon is not None:
@@ -769,6 +788,9 @@ def main(argv: list[str] | None = None) -> int:
             lock.release()
         log = (log_dir / "drive.log").read_text(encoding="utf-8", errors="replace") if (log_dir / "drive.log").exists() else ""
         summary["drive_tail"] = log.strip().splitlines()[-6:]
+        ps = log_dir / "platform_stats.json"
+        if ps.exists():
+            summary["platform_stats"] = json.loads(ps.read_text(encoding="utf-8"))
         summary["marks"] = {k: round(v, 3) for k, v in marks.items()}
     if a.scenario == "mission":
         summary["verdict"] = verdict(summary, record, a.episodes)
@@ -796,6 +818,8 @@ def main(argv: list[str] | None = None) -> int:
               flush=True)
     print("  course topic:", json.dumps(summary.get("course")), flush=True)
     print("  drive commands:", json.dumps(summary.get("commands")), flush=True)
+    if summary.get("platform_stats"):
+        print("  platform:", json.dumps(summary["platform_stats"]), flush=True)
     for k in ("error", "early_exit", "timed_out"):
         if summary.get(k):
             print(f"  {k}: {summary[k]}", flush=True)

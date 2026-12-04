@@ -506,6 +506,33 @@ class TestOcpOval(unittest.TestCase):
         self.assertTrue(sol0.dead and drv.sol is not sol0 and not drv.sol.dead)
         self.assertLess(s["fallback_share"], 0.15)            # ~0.08 alone; CPU load lengthens the shadow phase
 
+    def test_transient_hang_revives_without_spare(self):
+        """F1: a solve that misses its deadline but comes back (a busy machine, not HPIPM stuck) gives the MPC back
+        after the shadow streak, with no spare (mpc_rearm_max 0) and nothing loaded; the trim drives meanwhile."""
+        from mpc.driver import MpcDriver
+        cfg = MpcConfig()
+        dyn = dyn_defaults()
+        env = DynEnv(dyn)
+        course = make_course("oval", env.vehicle, driver="trim")
+        p = {**default_params(), "mpc_hang_at": 3.0, "mpc_hang_s": 0.1, "mpc_rearm_max": 0.0}
+        path = course.path(p)
+        st = fit_st(dyn, seconds=4.0, validate=False)
+        drv = MpcDriver(path, env.vehicle, p, course=course, st=st, dyn=dyn, cfg=cfg)
+        self.assertTrue(drv.prepare()["warm"])
+        sol0 = drv.sol
+        res = run_episode(env, drv, course.make_timer(path), course.start_pose(path), EpisodeConfig(traj_hz=0.0))
+        self.assertEqual(res["status"], "ok", res.get("reason"))
+        s = drv.summary()
+        self.assertEqual((s["hangs"], s["revivals"], s["rearms"]), (1, 1, 0))
+        self.assertIs(drv.sol, sol0)
+        self.assertFalse(sol0.dead)
+        modes = [f["mode"] for f in drv.frames]
+        i_hang = next(i for i, f in enumerate(drv.frames) if f.get("why") == "hung")
+        back = next(i for i in range(i_hang + 1, len(modes)) if modes[i] == "mpc")
+        self.assertGreaterEqual(back - i_hang, int(0.5 / drv.st.dt))   # mpc_rearm_s of shadow solves first
+        self.assertTrue(all(f["fallback"] for f in drv.frames[i_hang + 1:back]))     # the trim drove meanwhile
+        self.assertGreater(sum(m == "mpc" for m in modes[back:]), 0.8 * (len(modes) - back))
+
 
 if __name__ == "__main__":
     unittest.main()
