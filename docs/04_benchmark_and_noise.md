@@ -38,7 +38,7 @@ pixi run bench -- --suite full --seeds 8 --workers 6 `
 | --- | --- | --- |
 | `--cand` | - | 후보: `name=..,driver=..,params=<json>,transitions=..,events=skidpad+accel,est=st` (여러 번; `est`는 07 문서) |
 | `--candidates` | - | 후보 dict 목록 JSON 파일 |
-| `--event` | `skidpad:skidpad_std:ksae` | `skidpad:<트랙>:<fs\|ksae\|ksae_gates>`, `accel:<트랙>`, `circuit:<트랙>` (여러 번) |
+| `--event` | `skidpad:skidpad_std:ksae` | `skidpad:<트랙>:<fs\|ksae\|laps4>`, `accel:<트랙>`, `circuit:<트랙>` (여러 번) |
 | `--env` | `dyn` | `dyn:<모델 JSON>`(모델 없으면 합성 기본값), `kinematic` (여러 번) |
 | `--suite` / `--only` | `smoke` | 조건 묶음, 또는 쉼표로 나열한 조건 이름 |
 | `--conditions` | - | 추가 조건 JSON `{이름: {...}}` (suite에 더함) |
@@ -148,7 +148,7 @@ GT 콘 ─▶ ConeDetector.detect(참 자세) ─▶ 차 좌표계 검출 ─▶
   - 팩토리 형식은 `factory(path, vehicle, params, course=course) -> driver`입니다(`course` 인자는 받을 때만 넘김).
   - 주행기는 `reset()`과 `act(obs) -> Command`만 있으면 됩니다. `stop_mode`와 `predicted_time()`이 없으면 하니스가 채웁니다(계측이 끝나면 정책의 조향을 유지하고 제동).
   - MPC, 모방·강화학습 정책, e2e 네트워크는 이런 팩토리로 붙습니다. `privileged` 꺼진 조건에서는 바퀴 신호를 받지 못하므로, 그 신호 없이도 동작해야 점수가 나옵니다.
-- **종목:** `skidpad`(채점 `fs`/`ksae`/`ksae_gates`), `accel`, `circuit`. 인지 조건은 skidpad와 accel에만 적용됩니다.
+- **종목:** `skidpad`(채점 `fs`/`ksae`/`laps4`; 2026-12-04 이전 결과의 `ksae`는 지금의 `laps4`, docs/03 4장), `accel`, `circuit`. 인지 조건은 skidpad와 accel에만 적용됩니다.
 - **환경:** `dyn`(맞춘 모델, `robust.py`의 모델 섭동 적용), `kinematic`(전체 그립 배율과 출발 자세 섭동만; 앞뒤 그립 균형·지연 섭동은 `n/a`).
 - **조건 (`CONDITIONS`, dict 하나):** `model`(robust.SCENARIOS 이름), `loc`, `perc`, `protocol`, `privileged`, `slip_est`. 묶음은 다음과 같습니다.
 

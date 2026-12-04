@@ -87,6 +87,15 @@ def course_from_geo(geo: dict, est: P.CourseEstimator):
     raise ValueError(f"unknown course kind {geo.get('kind')}")
 
 
+def _stop_end(geo: dict) -> float:
+    """End of a skidpad geo's stop area along the exit axis (SkidpadGeometry.stop_area)."""
+    g = P.SkidpadGeometry(c_right=np.array(geo["c_right"]), c_left=np.array(geo["c_left"]), r_inner=geo["r_inner"],
+                          r_outer=geo["r_outer"], start=np.array(geo["start"]), finish=np.array(geo["finish"]),
+                          cones_xy=np.asarray(geo.get("cones_xy") or [], float).reshape(-1, 2), cone_sides=[],
+                          entry_half_width=geo["entry_half_width"])
+    return g.stop_area()[1]
+
+
 def geo_change(a: dict | None, b: dict) -> float:
     """Largest movement of a course parameter between two geos (m; inf without a previous one)."""
     if a is None or a.get("kind") != b.get("kind"):
@@ -94,6 +103,8 @@ def geo_change(a: dict | None, b: dict) -> float:
     if b["kind"] == "skidpad":
         d = [np.linalg.norm(np.subtract(a[k], b[k])) for k in ("c_right", "c_left", "start", "finish")]
         d += [abs(a[k] - b[k]) for k in ("r_inner", "r_outer")]
+        # the stop area's end comes from the exit-lane cones the map has seen so far (skidpad.py)
+        d.append(abs(_stop_end(a) - _stop_end(b)))
     else:
         d = [np.linalg.norm(np.subtract(a["start_line"], b["start_line"])), abs(a["half_width_m"] - b["half_width_m"]),
              50.0 * float(np.linalg.norm(np.subtract(a["dir"], b["dir"])))]     # heading: as the offset 50 m out

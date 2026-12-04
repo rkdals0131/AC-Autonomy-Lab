@@ -12,7 +12,10 @@ a start-button press before any mission (must do nothing), the skidpad mission, 
 - mission: OFF -> CHECK -> READY (>= 5 s of check) -> DRIVING (the go) -> FINISHED; never armed and no throttle
   before the go; the skidpad finished with no cones, the course node's CourseEstimate (contract version, skidpad,
   the track's layout) driven, commands in range, closed loop, MPC drove; FINISHED at standstill, disarmed, latched;
-  the stack nodes used contract topics only.
+  the stack nodes used contract topics only. The car drives out through the exit lane and stands inside the stop
+  area (nose behind the last exit-lane cone pair, rear past the finish, inside the lane); the grip posterior is learned on the untimed 1st right lap (sd <= 0.05 at the start of the timed 2nd lap),
+  and the KSAE record (2nd right + 2nd left lap) is clearly under what planning at 70 % of the model's grip (the
+  prior mu 1 - 1.5 x sd 0.2, never learned) would drive.
 - res: a RES press while the car drives (> 6 m/s) -> EMERGENCY within 0.3 s, full brake + zero throttle within
   0.3 s and only that until the disarm, standstill within 6 s, EMERGENCY latched after the RES is released.
 - heartbeat: the course node stopped while the car drives -> EMERGENCY (heartbeat:perception_course) within the
@@ -82,6 +85,31 @@ class TestRealcarBringup(unittest.TestCase):
         self.assertGreaterEqual(a["check_s"], 5.0)              # KSAE art. 37 (2)
         self.assertEqual(s["graph"]["violations"], [])
         self.assertEqual(sorted(s["graph"]["nodes"]), ["as_supervisor", "laplab", "perception_course"])
+        # the stop: whole car inside the stop area (also a verdict check), at standstill before FINISHED
+        self.assertTrue(ep["stopped"] and ep["stop_area"]["in"], ep.get("stop_area"))
+        # the record against the 70 %-grip baseline on the layout's lane-centre circle
+        import math
+        import numpy as np
+        sys.path.insert(0, str(REPO / "apps" / "laplab"))
+        from driver import VehicleInfo
+        from mpc import driver as D, model_st
+        from skidpad import SkidpadCourse, SkidpadGeometry
+        st, _, lim = D.model_bundle(nominal=s["files"]["model"], limit_models=[])
+        r = SkidpadCourse(SkidpadGeometry.load(TRACK, REPO / "tracks"), VehicleInfo(), scoring="ksae").radius(0.0)
+        v = 10.0
+        for _ in range(40):
+            v = math.sqrt(0.7 * model_st.steady_ay_max(st, v, lim["apk_f"], lim["apk_r"], 1.0) * r)
+        base70 = 2 * 2 * math.pi * r / v
+        self.assertEqual(len(ep["lap_times"]), 2)
+        self.assertAlmostEqual(ep["record_s"], sum(ep["lap_times"]), places=3)
+        self.assertLess(ep["record_s"], 0.93 * base70, (ep["record_s"], base70))
+        # the grip was learned before the timed laps: sd at the 2nd crossing of the timing line (GT frames)
+        z = np.load(REPO / "bridge" / "recordings" / "frames" / "test_realcar_bringup_mission" / "ep0000.npz")
+        geo = SkidpadGeometry.load(TRACK, REPO / "tracks")
+        sig = (z["true"][:, :2] - geo.crossing) @ geo.forward
+        cr = np.flatnonzero((sig[:-1] < 0) & (sig[1:] >= 0)) + 1
+        self.assertGreaterEqual(len(cr), 5)
+        self.assertLessEqual(float(z["log__mu_sd"][cr[1]]), 0.05)
 
     def test_emergency_while_driving_on_the_mock(self):
         for scenario, reason in (("res", "emergency_stop"), ("heartbeat", "heartbeat:perception_course")):

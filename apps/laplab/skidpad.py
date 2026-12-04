@@ -4,17 +4,32 @@ Run: start -> through the crossing -> right circle 2 laps (clockwise) -> crossov
 (counter-clockwise) -> exit. The timing line goes through both circle centres at the crossing. The whole car
 outside the lanes is a DNF; a cone inside the car footprint counts as down/out.
 
-Scoring (`scoring`):
+Scoring (`scoring`); the record is `result()["record_s"]` (= the cost of a finished run):
 - "fs" (FS rules): standing start at the route marker M1; the 2nd (right) and 4th (left) laps are timed and the
   result is their mean; +0.2 s per cone.
-- "ksae" (2026 KSAE autonomous formula rules, art. 40, as we read them): the front of the car stands 15 m before
-  the start line, the time runs from the start line to the finish line, +0.125 s per cone. Here start and finish
-  line are both the timing line, so the time is all four laps (first crossing to fifth).
-- "ksae_gates": as "ksae", but the start line is the entry gate (marker M1) and the finish line the exit gate
-  (marker M5): entry straight + four laps + exit straight.
-The rules' layout figure is not in the documents we have, so which of the two KSAE readings is right is open.
+- "ksae" (2026 KSAE autonomous formula rules, art. 40, with the layout the organisers use): the front of the car
+  stands 15 m before the start line (the timing line at the crossing); the 1st lap on each ring is not timed and
+  the record is the SUM of the 2nd lap on the right ring and the 2nd lap on the left ring (crossings 2-3 and 4-5),
+  +0.125 s per cone (art. 40 (5) 1, entry / exit gate cones included). Top domestic teams: 9.x s.
+- "laps4": the old KSAE reading (until 2026-12-04 the "ksae" scoring): KSAE staging, all four laps timed (first
+  crossing to fifth), +0.125 s per cone. Kept for comparing old results; the old "ksae_gates" reading (entry gate
+  M1 to exit gate M5) is dropped.
 Lines are crossed by base_link (rear axle), not the car's front; with similar speeds at both lines the offset
 cancels.
+
+After the last timed crossing the score is decided, but the run is not over (art. 40 (4): stop completely inside
+the designated area behind the finish line, then AS Finished): the car follows the route out through the exit lane
+and brakes to a standstill in the stop area. The user's rule: the car's nose must not pass the last cone of the
+exit straight's cone lane. Stop area (`SkidpadGeometry.stop_area`): along the exit axis from the finish marker M5 to
+that stop line, the farthest exit-lane cone pair (each side's row walked from the rings with gaps <= EXIT_GAP_M; the
+nearer of the two sides' ends); from the course's cones, i.e. on the car the cones the course node mapped. When no
+exit-lane cone lies more than STOP_MIN_M past M5 (FSK: the lane cones stop at M5; skidpad_std: none) the area is
+STOP_FALLBACK_M past M5 (a documented assumption: the KSAE layout figure is not in our documents; measure the real
+area on site). route.stop_s is where the nose (vehicle.front_m, from the spec) reaches the stop line. The timer's
+drive-out hands over to the episode's stop phase once braking at STOP_HANDOVER_DECEL_MPS2 would have to start; the
+stop phase brakes along a curve to the line minus a margin from the braking-distance uncertainty at the grip in use
+(PathDriver.stop_speed), and `final(obs)` checks the standstill pose: nose behind the stop line, rear past M5, the
+whole footprint inside the lane.
 
 Driving line: concentric circles of radius r_p in both lanes (needs r_p < half the centre distance). Transitions
 (`transitions`):
@@ -39,6 +54,23 @@ from corridor import Corridor
 from driver import Obs, VehicleInfo
 from route import Route, RouteBuilder, clothoid_end
 from track import TRACKS_DIR, wrap_pi
+
+EXIT_GAP_M = 6.0           # exit-lane cones further apart than this along the axis end the lane
+STOP_MIN_M = 0.5           # exit-lane cones ending less than this past the finish marker: no stop area from them
+                           # (any row past it counts, also a partly seen one: a short area stops the car early,
+                           # the fallback could run it past a real lane end)
+STOP_FALLBACK_M = 6.0      # stop area length past the finish marker without one from the cones (assumption):
+                           # the shortest that holds the car (about 3 m) past the marker with a braking margin; a
+                           # longer one overran the real lane end when the exit cones were not in the map (game
+                           # 2026-12-04: lane end 6.5 m past the marker, 10 m fallback -> nose 2.3-3.3 m past)
+STOP_HANDOVER_MPS = 3.0    # drive-out ends below this speed: the episode's stop phase holds the car
+STOP_DECEL_MPS2 = 5.0      # braking to the standstill target (route.stop_decel), at most; the stop phase uses
+                           # STOP_GRIP_FRAC of the grip in use when it is lower
+STOP_GRIP_FRAC = 0.5       # stop braking: this share of the planned grip (mu_eff g), the rest stays for steering
+STOP_HANDOVER_DECEL_MPS2 = 2.5   # drive-out hands over when braking at this (below any stop curve) must start
+STOP_POS_TOL_M = 0.3       # stop margin floor: position error of the mapped stop line + localisation (the course
+                           # node's static fit is within 0.1-0.35 m of the layout, docs/16 2.2)
+DRIVE_OUT_MAX_S = 15.0     # drive-out ends at the latest this long after the last timed crossing
 
 
 @dataclass
@@ -73,6 +105,41 @@ class SkidpadGeometry:
         u = self.u_gate
         d = np.array([-u[1], u[0]])
         return d if float((self.finish - self.start) @ d) > 0 else -d
+
+    def exit_lane_end(self, slack: float = 0.5, lat_slack: float = 1.0) -> float | None:
+        """Distance along the driving direction from the crossing to the farthest cone pair of the exit lane: cones
+        off both rings (by more than `slack`), within the lane half width + lat_slack of the axis (the half width may
+        be a prior's, the mapped axis a little off), past the crossing; each side's row unbroken (gaps <= EXIT_GAP_M)
+        from the rings; the nearer of the two sides' ends (one side only: that side's). None without such cones."""
+        c = np.asarray(self.cones_xy, float).reshape(-1, 2)
+        if not len(c):
+            return None
+        X, f, u = self.crossing, self.forward, self.u_gate
+        on_ring = np.zeros(len(c), bool)
+        for ctr in (self.c_right, self.c_left):
+            d = np.linalg.norm(c - ctr, axis=1)
+            on_ring |= (d >= self.r_inner - slack) & (d <= self.r_outer + slack)
+        along, lat = (c - X) @ f, (c - X) @ u
+        band = ~on_ring & (np.abs(lat) <= self.entry_half_width + lat_slack) & (along > 0.0)
+        ends = []
+        for side in (lat > 0.0, lat <= 0.0):
+            end, prev = None, self.r_outer      # the row starts within a gap of the rings
+            for a in np.sort(along[band & side]):
+                if a - prev > EXIT_GAP_M:
+                    break
+                end = prev = float(a)
+            if end is not None:
+                ends.append(end)
+        return min(ends) if ends else None
+
+    def stop_area(self) -> tuple[float, float, str]:
+        """(start, end, source) of the stop area along the driving direction from the crossing: from the finish
+        marker to the end of the exit lane's cones ('cones'), or STOP_FALLBACK_M past the marker ('fallback')."""
+        a0 = float((self.finish - self.crossing) @ self.forward)
+        end = self.exit_lane_end()
+        if end is not None and end >= a0 + STOP_MIN_M:
+            return a0, end, "cones"
+        return a0, a0 + STOP_FALLBACK_M, "fallback"
 
     @staticmethod
     def from_json(j: dict, track_id: str = "") -> "SkidpadGeometry":
@@ -218,11 +285,13 @@ class SkidpadCourse:
 
     TRIM_PARAMS = ["line", "a_lat", "alpha_cap", "k_alpha", "tr_lambda", "tr_zeta", "tr_ki", "tr_preview", "k_us",
                    "tr_off0", "dip0"]
-    # whole run timed: the entry and transition laps count, so the entry speed and the ramps are tuned too
-    KSAE_TRIM_PARAMS = ["line", "a_lat", "alpha_cap", "k_alpha", "tr_lambda", "tr_preview", "k_us", "tr_off0",
-                        "ramp0", "dip0", "a_acc"]
-    SCORINGS = ("fs", "ksae", "ksae_gates")
-    STAGE_M = 15.0    # ksae: front of the car this far before the start line
+    # laps4: the whole run timed, so the entry speed and the ramps are tuned too
+    LAPS4_TRIM_PARAMS = ["line", "a_lat", "alpha_cap", "k_alpha", "tr_lambda", "tr_preview", "k_us", "tr_off0",
+                         "ramp0", "dip0", "a_acc"]
+    SCORINGS = ("fs", "ksae", "laps4")
+    RECORD_RULE = {"fs": "mean(R2, L2) + 0.2 s/cone", "ksae": "R2 + L2 + 0.125 s/cone",
+                   "laps4": "4 laps + 0.125 s/cone"}
+    STAGE_M = 15.0    # ksae / laps4: front of the car this far before the start line
 
     def __init__(self, geo: SkidpadGeometry, vehicle: VehicleInfo, clearance_m: float = 0.10,
                  cone_radius_m: float = 0.12, run_out_m: float = 25.0, driver: str = "path", scoring: str = "fs",
@@ -237,21 +306,15 @@ class SkidpadCourse:
         self.scoring = scoring
         X, fwd = geo.crossing, geo.forward
         if scoring == "fs":
-            self.start_line = self.finish_line = None
             self.start_pt = geo.start
             self.cone_penalty = 0.2
         else:
-            # start/finish lines as distances along the driving direction from the crossing
-            if scoring == "ksae":
-                self.start_line, self.finish_line = 0.0, 0.0
-            else:
-                self.start_line = float((geo.start - X) @ fwd)
-                self.finish_line = float((geo.finish - X) @ fwd)
-            self.start_pt = X + (self.start_line - self.STAGE_M - vehicle.front_m) * fwd
+            # the start line is the timing line at the crossing: the front of the car STAGE_M before it
+            self.start_pt = X + (-self.STAGE_M - vehicle.front_m) * fwd
             self.cone_penalty = 0.125
         if driver == "trim":
-            self.param_names = list(self.KSAE_TRIM_PARAMS if scoring != "fs" else self.TRIM_PARAMS)
-        elif scoring != "fs":
+            self.param_names = list(self.LAPS4_TRIM_PARAMS if scoring == "laps4" else self.TRIM_PARAMS)
+        elif scoring == "laps4":
             self.param_names = list(self.param_names) + ["a_acc"]
         self.track_id = geo.track_id
         margin = vehicle.half_width_m + cone_radius_m + clearance_m
@@ -261,7 +324,13 @@ class SkidpadCourse:
         if self.r_max < self.r_min:
             self.warnings.append(f"lane too narrow for the car: r_min {self.r_min:.2f} > r_max {self.r_max:.2f}")
             self.r_min = self.r_max
-        self.run_out_m = run_out_m
+        # stop area along the exit axis (from the crossing); the route runs on at least 5 m past its end
+        self.stop_area = geo.stop_area()
+        a_fin = float((geo.finish - X) @ fwd)
+        self.run_out_m = max(float(run_out_m), self.stop_area[1] - a_fin + 5.0)
+        # stop line for base_link: the nose at the area's end (the stop phase keeps its margin before it), at
+        # least the rear past the finish
+        self.stop_along = max(self.stop_area[1] - vehicle.front_m, self.stop_area[0] + vehicle.rear_m + 0.5)
         self._cache: dict[float, Route] = {}
         self.length = self.path({"line": 0.0}).length
 
@@ -274,7 +343,7 @@ class SkidpadCourse:
         if r in self._cache:
             return self._cache[r]
         if self.transitions == "clothoid":
-            route = self._clothoid_path(r)
+            route = self._with_stop(self._clothoid_path(r))
             if len(self._cache) > 64:
                 self._cache.clear()
             self._cache[r] = route
@@ -305,9 +374,21 @@ class SkidpadCourse:
         lap = 2 * math.pi * r
         route.ramp_windows = [("ramp0", s_right, s_right + self.RAMP_END * lap, False),
                               ("dip0", s_cross, s_cross + self.RAMP_END * lap, True)]
+        route = self._with_stop(route)
         if len(self._cache) > 64:
             self._cache.clear()
         self._cache[r] = route
+        return route
+
+    def _with_stop(self, route: Route) -> Route:
+        """route.stop_s: the arc length of the standstill target (the route's last part runs along the exit axis);
+        the speed profiles come to zero there (driver.stop_cap)."""
+        g = self.geo
+        along_end = float((np.asarray(route.xy[-1], float) - g.crossing) @ g.forward)
+        route.stop_s = float(route.length) - max(along_end - self.stop_along, 0.0)
+        route.stop_decel = STOP_DECEL_MPS2
+        route.stop_grip_frac = STOP_GRIP_FRAC
+        route.stop_pos_tol = STOP_POS_TOL_M
         return route
 
     def _clothoid_path(self, r: float) -> Route:
@@ -370,8 +451,9 @@ class SkidpadCourse:
 
     def meta(self) -> dict:
         g = self.geo
-        return {"event": "skidpad", "driver": self.driver, "scoring": self.scoring, "transitions": self.transitions, "start_line_m": self.start_line,
-                "finish_line_m": self.finish_line, "cone_penalty_s": self.cone_penalty, "c_right": g.c_right.round(3).tolist(), "c_left": g.c_left.round(3).tolist(),
+        return {"event": "skidpad", "driver": self.driver, "scoring": self.scoring, "transitions": self.transitions, "record_rule": self.RECORD_RULE[self.scoring],
+                "stop_area_m": [round(self.stop_area[0], 2), round(self.stop_area[1], 2), self.stop_area[2]],
+                "cone_penalty_s": self.cone_penalty, "c_right": g.c_right.round(3).tolist(), "c_left": g.c_left.round(3).tolist(),
                 "r_inner": round(g.r_inner, 3), "r_outer": round(g.r_outer, 3), "half_d": round(g.half_d, 3),
                 "r_path_range": [round(self.r_min, 3), round(self.r_max, 3)]}
 
@@ -392,6 +474,33 @@ class SkidpadCourse:
         sigma, tau = (p - X) @ fwd, (p - X) @ u
         ok |= (np.abs(tau) < g.entry_half_width + slack) & (sigma > -3.0) & (sigma < 3.0)
         return ok
+
+    def stop_check(self, x: float, y: float, yaw: float, exit_off: bool = False, drive_out: str = "") -> dict:
+        """A standstill pose against the stop area: the nose (base_link + front_m) behind the stop line (the last
+        exit-lane cone pair), the rear past the finish marker, the footprint (+-half_width_m) inside the lane's half
+        width. nose_to_last_cone_m > 0: the nose is that far behind the line."""
+        g, v = self.geo, self.vehicle
+        a0, a1, src = self.stop_area
+        X, f, u = g.crossing, g.forward, g.u_gate
+        h = np.array([math.cos(yaw), math.sin(yaw)])
+        n = np.array([-h[1], h[0]])
+        p = np.array([x, y])
+        corners = [p + bx * h + by * n for bx in (-v.rear_m, v.front_m) for by in (-v.half_width_m, v.half_width_m)]
+        al = [float((q - X) @ f) for q in corners]
+        la = [float((q - X) @ u) for q in corners]
+        inside = min(al) >= a0 and max(al) <= a1 and max(abs(q) for q in la) <= g.entry_half_width
+        return {"in": bool(inside and not exit_off), "area_m": [round(a0, 2), round(a1, 2)], "source": src,
+                "rear_past_finish_m": round(min(al) - a0, 2), "nose_to_last_cone_m": round(a1 - max(al), 2),
+                "lateral_m": round(float((p - X) @ u), 3), "in_lane": bool(max(abs(q) for q in la) <= g.entry_half_width),
+                "exit_off": bool(exit_off), "drive_out": drive_out, "exit_cones": self._exit_cones()}
+
+    def _exit_cones(self) -> list:
+        """[along, lateral] of the course's cones near the exit lane past the rings (what the stop line came from)."""
+        g = self.geo
+        c = np.asarray(g.cones_xy, float).reshape(-1, 2) - g.crossing
+        al, la = c @ g.forward, c @ g.u_gate
+        m = (al > 3.0) & (al < 40.0) & (np.abs(la) < g.entry_half_width + 2.0)
+        return sorted([round(float(a), 2), round(float(b), 2)] for a, b in zip(al[m], la[m]))
 
     def corridor(self, path: Route, max_m: float = 6.0, step_m: float = 0.02) -> Corridor:
         """Distance from each path point along its left / right normal to the first lane edge (the lane cones:
@@ -450,13 +559,17 @@ class SkidpadTimer:
         self.v_max = 0.0
         self.lat_acc_max = 0.0
         self.circle_ay: list[float] = []
-        self.t_start: float | None = None     # ksae: start / finish line crossings
-        self.t_finish: float | None = None
         self.laps_ok = False
+        # drive-out after the score is decided: through the exit lane to the stop area (module docstring)
+        self.t_scored: float | None = None
+        self.out_done = False
+        self.out_why = ""
+        self.exit_off = False             # left the lanes on the drive-out (after the score)
+        self.stop_s = getattr(path, "stop_s", None)
 
     @property
     def done(self) -> bool:
-        return self.status != "running"
+        return self.status == "dnf" or (self.status == "ok" and self.out_done)
 
     def lateral(self, o: Obs) -> float:
         return self.path.project(o.x, o.y, self.hint).d
@@ -492,23 +605,20 @@ class SkidpadTimer:
                 if abs(ta0 + f * (tau - ta0)) <= self.gate_half:
                     self.crossings.append(t0 + f * (o.t - t0))
                     self.angle_at_cross.append((self.angle["R"], self.angle["L"]))
-            if self.c.scoring != "fs":
-                # start line: crossed going forward on the entry (before the first lap), finish line on the exit
-                for line, attr, before in ((self.c.start_line, "t_start", len(self.crossings) <= 1),
-                                           (self.c.finish_line, "t_finish", len(self.crossings) >= 5)):
-                    if getattr(self, attr) is None and before and s0 < line <= sigma:
-                        f = (line - s0) / max(sigma - s0, 1e-9)
-                        if abs(ta0 + f * (tau - ta0)) <= self.gate_half:
-                            setattr(self, attr, t0 + f * (o.t - t0))
         self.prev = (o.t, sigma, tau)
         self._cones(o)
 
+        if self.status == "ok":
+            self._drive_out(o, pr.s)
+            return
         if len(self.crossings) >= 5 and not self.laps_ok:
             self._finish()
             if self.status != "running":
                 return
-        if self.laps_ok and (self.c.scoring == "fs" or self.t_finish is not None):
+        if self.laps_ok:
             self.status, self.reason = "ok", "finished"
+            self.t_scored = o.t
+            self._drive_out(o, pr.s)
             return
         if not self.c.inside_lanes(o.x, o.y, slack=self.veh.half_width_m):
             self._dnf("off_course")
@@ -527,6 +637,34 @@ class SkidpadTimer:
             self._dnf(f"wrong_laps (right {math.degrees(right):.0f} deg, left {math.degrees(left):.0f} deg)")
             return
         self.laps_ok = True
+
+    def _drive_out(self, o: Obs, s: float) -> None:
+        """After the score: on through the exit lane until braking at STOP_HANDOVER_DECEL_MPS2 would have to start
+        to stand at the stop line ("brake": the stop phase then brakes along its own curve to the line minus its
+        margin; game 2026-12-04: the MPC's speed tracking lagged its braking profile and overran the short ACL lane
+        by 1-3 m), the car is slow enough for the stop phase, has reached the line, leaves the lanes, or
+        DRIVE_OUT_MAX_S has passed."""
+        if self.out_done:
+            return
+        if not self.c.inside_lanes(o.x, o.y, slack=self.veh.half_width_m):
+            self.exit_off, self.out_why = True, "off_lanes"
+        elif self.stop_s is None:
+            self.out_why = "no_stop_target"
+        elif o.speed <= STOP_HANDOVER_MPS and s > self.stop_s - 15.0:
+            self.out_why = "slow"
+        elif o.speed ** 2 >= 2.0 * STOP_HANDOVER_DECEL_MPS2 * max(self.stop_s - s - 0.3 * o.speed, 0.0):
+            self.out_why = "brake"
+        elif s >= self.stop_s:
+            self.out_why = "target"
+        elif o.t - self.t_scored > DRIVE_OUT_MAX_S:
+            self.out_why = "timeout"
+        self.out_done = bool(self.out_why)
+
+    def final(self, o: Obs) -> dict:
+        """The standstill after the stop phase against the stop area (SkidpadCourse.stop_check)."""
+        if self.status != "ok":
+            return {}
+        return {"stop_area": self.c.stop_check(o.x, o.y, o.yaw, exit_off=self.exit_off, drive_out=self.out_why)}
 
     def _dnf(self, reason: str) -> None:
         self.status, self.reason = "dnf", reason
@@ -550,9 +688,11 @@ class SkidpadTimer:
         cr = self.crossings
         laps = [cr[2] - cr[1], cr[4] - cr[3]] if len(cr) >= 5 else []
         pen = self.c.cone_penalty * len(self.hit)
-        total = (self.t_finish - self.t_start) if (self.t_start is not None and self.t_finish is not None) else None
+        total = (cr[4] - cr[0]) if len(cr) >= 5 and self.c.scoring == "laps4" else None
         if self.status == "ok" and self.c.scoring == "fs":
             cost = 0.5 * (laps[0] + laps[1]) + pen
+        elif self.status == "ok" and self.c.scoring == "ksae":
+            cost = laps[0] + laps[1] + pen
         elif self.status == "ok":
             cost = total + pen
         else:
@@ -564,6 +704,9 @@ class SkidpadTimer:
                 "crossings": [round(t - self.t0, 3) for t in cr] if self.t0 is not None else [],
                 "laps4": [round(b - a, 4) for a, b in zip(cr[:4], cr[1:5])],
                 "total_time": round(total, 4) if total is not None else None, "scoring": self.c.scoring,
+                "timed_sum": round(laps[0] + laps[1], 4) if laps else None,
+                "record_s": round(cost, 4) if self.status == "ok" else None,
+                "record_rule": self.c.RECORD_RULE[self.c.scoring],
                 "cones_hit": self.hit, "off_course": int(self.reason == "off_course"),
                 "progress_m": round(self.best_s, 2), "elapsed_s": round((self.prev[0] - self.t0) if self.prev else 0, 3),
                 "v_max": round(self.v_max, 3), "lat_acc_max": round(self.lat_acc_max, 3),

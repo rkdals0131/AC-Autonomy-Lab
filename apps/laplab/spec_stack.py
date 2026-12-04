@@ -47,9 +47,17 @@ EVENTS = {"accel": ("accel", "accel_std", ""), "skidpad": ("skidpad", "skidpad_s
 GAME_LOCK = REPO / "bridge" / "recordings" / ".game.lock"
 
 
+SKID_TRANSITIONS = "clothoid"     # the skidpad route of a new car: curvature continuous (skidpad.py)
+
+
 def mpc_params(mpc_cfg: dict | None) -> dict:
-    """The MPC candidate's params for a new car (the same as realcar_bringup's)."""
-    p = {"mpc_grip_bayes": 1.0, "mpc_grip_store": 1.0, "mpc_grip_k": 1.5, "mpc_grip_vref_max": 1.6}
+    """The MPC candidate's params for a new car (the same as realcar_bringup's). mpc_a_lat 0: the speed target's
+    lateral limit is the model's steady-state limit at the planned grip (refs.PathRef.build), not the path
+    follower's default a_lat (8 m/s^2: 52 % of the model's on a skidpad, so the grip posterior never got near
+    the limit it learns from; docs/10 section 13.12). mpc_tc_slip 0.3: traction control on the slip ratio (on the
+    car measured, slipmeas.py; docs/10 sections 13.3, 14): at low grip the full-throttle launch spins the wheels."""
+    p = {"mpc_grip_bayes": 1.0, "mpc_grip_store": 1.0, "mpc_grip_k": 1.5, "mpc_grip_vref_max": 1.6,
+         "mpc_a_lat": 0.0, "mpc_tc_slip": 0.3}
     p.update((mpc_cfg or {}).get("candidate_params", {}))
     return p
 
@@ -71,7 +79,8 @@ def run_plant(job: dict) -> list[dict]:
     nominal = load_params(job["model"])
     kind, track, scoring = EVENTS[job["event"]]
     cand = bench.Candidate(name="mpc", driver="mpc.driver:make", params=dict(job["params"]), estimator="st",
-                           model=job["model"], act_profile=job.get("profile") or "")
+                           model=job["model"], act_profile=job.get("profile") or "",
+                           transitions=SKID_TRANSITIONS if kind == "skidpad" else "tangent")
     rows = []
     for r in range(job["runs"]):
         env = DynEnv(load_params(job["plant"]), vehicle=veh)

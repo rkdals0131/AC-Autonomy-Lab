@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--track", default="FSK-2026-Skidpad")
     ap.add_argument("--event", choices=EVENTS, default="auto")
     ap.add_argument("--driver", choices=["path", "trim"], default="path")
-    ap.add_argument("--scoring", choices=["fs", "ksae", "ksae_gates"], default="fs")
+    ap.add_argument("--scoring", choices=["fs", "ksae", "laps4"], default="fs")
     ap.add_argument("--transitions", choices=["tangent", "clothoid"], default="tangent")
     ap.add_argument("--friction-circle", choices=["auto", "on", "off"], default="auto",
                     help="circuits: friction-circle speed profile (auto: on for trim)")

@@ -645,6 +645,13 @@ def _run(args, cands, ros: bool) -> int:
                             res["perception"]["refit"] = rf.stats()
                         if rf.course is not None:
                             res["perception"]["map_final"] = rf.est.errors(rf.course, rf.params)
+                    sa = res.get("stop_area")
+                    if (args.platform == "realcar" and sa and rf is not None and res.get("final_pose")
+                            and hasattr(getattr(rf, "course", None), "stop_check")):
+                        # the stop area of the course the driver ended with (the refits add the exit-lane cones
+                        # the map saw while driving), not the one the timer started from
+                        res["stop_area"] = {**rf.course.stop_check(*res["final_pose"], exit_off=sa["exit_off"],
+                                                                   drive_out=sa["drive_out"]), "from": "refit"}
                 return res
 
             try:
@@ -662,7 +669,9 @@ def _run(args, cands, ros: bool) -> int:
                 continue
             res.pop("traj", None)
             res.pop("traj_fields", None)
-            row = {"episode": k, "seed": seed, **{x: res.get(x) for x in ("status", "reason", "cost", "lap_times",
+            row = {"episode": k, "seed": seed, **{x: res.get(x) for x in ("status", "reason", "cost", "record_s",
+                                                                          "record_rule", "lap_times", "timed_sum",
+                                                                          "stopped", "stop_area",
                                                                           "progress_m", "attempts", "as_state",
                                                                           "frames_skipped", "state_est",
                                                                           "slip", "prepare", "cmd_gaps")},

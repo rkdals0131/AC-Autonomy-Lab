@@ -215,7 +215,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--friction-circle", choices=["auto", "on", "off"], default="auto",
                     help="circuits: friction-circle speed profile (auto: on with --driver trim)")
     ap.add_argument("--agent", default="", help="--env ros: name written into the game lock file")
-    ap.add_argument("--scoring", choices=["fs", "ksae", "ksae_gates"], default="fs",
+    ap.add_argument("--scoring", choices=["fs", "ksae", "laps4"], default="fs",
                     help="skidpad: 'fs' (mean of the 2nd laps) or the KSAE whole-run time (skidpad.py)")
     ap.add_argument("--transitions", choices=["tangent", "clothoid"], default="tangent",
                     help="skidpad: curvature jumps at entry/crossover/exit, or clothoids (skidpad.py)")

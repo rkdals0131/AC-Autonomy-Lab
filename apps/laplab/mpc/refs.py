@@ -178,9 +178,13 @@ class PathRef:
         point over the profile speeds). steer_rate: wheel-angle rate limit (rad/s), a float or v -> rad/s;
         with rate_frac > 0 the speed is capped where the path's steering would need more than rate_frac of it."""
         p = dict(params)
+        # mpc_a_lat <= 0: no lateral limit of its own; the model's steady-state limit (ay_table) sets the speed
+        model_lat = ay_table is not None and float(p.get("mpc_a_lat", 1.0)) <= 0.0
         for k in ("a_lat", "a_acc", "a_brake", "v_max"):
-            if f"mpc_{k}" in p:
+            if f"mpc_{k}" in p and not (k == "a_lat" and model_lat):
                 p[k] = p[f"mpc_{k}"]
+        if model_lat:
+            p["a_lat"] = float(np.max(ay_table[1]))
         prof = path_profile(path, p)
         if ay_table is not None:
             a0 = float(p["a_lat"])
@@ -321,7 +325,8 @@ def path_profile(track, p: dict) -> np.ndarray:
             free = speed_profile_fast(track, a_lat_with([x for x in windows if x is not w]), p["a_acc"],
                                       p["a_brake"], p["v_max"], friction_circle=fc)
             prof = np.where(track.s < w[1], free, prof)
-    return prof
+    from driver import stop_cap
+    return stop_cap(track, prof, p["a_brake"])
 
 
 def rate_cap(path, steer_rate, rate_frac: float, wheelbase: float, k_us: float, prof: np.ndarray,

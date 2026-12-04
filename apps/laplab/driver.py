@@ -157,6 +157,7 @@ class DriverState:
     last_t: float | None = None
     proj: object = None
     v_target: float = 0.0
+    stop_plan: tuple | None = None     # stop phase: (decel, margin), fixed when it starts
 
 
 FC_FLOOR = 0.2   # friction-circle profile: at least this share of a_brake / a_acc stays available
@@ -193,6 +194,17 @@ def speed_profile(track, a_lat, a_acc: float, a_brake: float, v_max: float,
             j = (i - 1) % n
             v[i] = min(v[i], math.sqrt(v[j] ** 2 + 2.0 * a_acc * share(v[j], j) * ds[j]))
     return v
+
+
+def stop_cap(track, prof: np.ndarray, a_brake: float) -> np.ndarray:
+    """A route with a standstill target (route.stop_s, e.g. the skidpad stop area): the speed comes to zero there,
+    braking at the route's stop_decel (else a_brake), and stays zero beyond. Unchanged without one."""
+    s_stop = getattr(track, "stop_s", None)
+    if s_stop is None:
+        return prof
+    a = float(getattr(track, "stop_decel", None) or a_brake)
+    left = np.maximum(float(s_stop) - np.asarray(track.s, dtype=float), 0.0)
+    return np.minimum(prof, np.sqrt(2.0 * a * left))
 
 
 class PathDriver:
@@ -236,11 +248,38 @@ class PathDriver:
                 free = speed_profile(track, a_lat_with([x for x in windows if x is not w]), p["a_acc"], p["a_brake"],
                                      p["v_max"], friction_circle=fc)
                 prof = np.where(track.s < w[1], free, prof)
-        return prof
+        return stop_cap(track, prof, p["a_brake"])
 
     def reset(self) -> None:
         self.state = DriverState()
         self.stop_mode = False
+
+    # grip for the stop phase (MpcDriver sets it from its posterior when the stop phase starts): the planned grip
+    # as an acceleration (mu_eff x the model's limit, m/s^2), mu_hat, mu_sd, k; None: route.stop_decel and the
+    # prior's relative sd (0.2, k 1.5)
+    stop_grip: tuple[float, float, float, float] | None = None
+
+    def stop_speed(self, s: float, v: float) -> tuple[float, float]:
+        """Stop phase: (speed target, upper bound of the pedal command u). Without a stop line on the route: zero
+        and at least 0.6 brake. With one (route.stop_s, e.g. where the nose reaches the skidpad's last exit cone):
+        the car never accelerates (u <= 0) and the target follows a braking curve at
+        a = min(route.stop_decel, route.stop_grip_frac * planned grip acceleration) to the line minus a margin, fixed when the
+        stop phase starts at speed v0: the braking distance's uncertainty at the grip in use,
+        k * (sd / mu_hat) * v0^2 / (2 a) (the decel the brakes get scales with the grip), plus route.stop_pos_tol."""
+        trk, p, st = self.track, self.params, self.state
+        s_stop = getattr(trk, "stop_s", None)
+        if s_stop is None:
+            return 0.0, -0.6
+        if getattr(st, "stop_plan", None) is None:
+            a_grip, mu_hat, sd, k = self.stop_grip or (math.inf, 1.0, 0.2, 1.5)
+            a = float(getattr(trk, "stop_decel", None) or p["a_brake"])
+            frac = getattr(trk, "stop_grip_frac", None)
+            if frac and math.isfinite(a_grip):
+                a = max(min(a, float(frac) * float(a_grip)), 1.0)
+            margin = k * (sd / max(mu_hat, 0.2)) * v * v / (2.0 * a) + float(getattr(trk, "stop_pos_tol", 0.0) or 0.0)
+            st.stop_plan = (a, margin)
+        a, margin = st.stop_plan
+        return math.sqrt(2.0 * a * max(float(s_stop) - margin - s - v * p["t_preview"], 0.0)), 0.0
 
     def predicted_time(self) -> float:
         v = np.maximum(self.profile, 0.5)
@@ -264,7 +303,8 @@ class PathDriver:
         steer = max(-1.0, min(1.0, delta / veh.max_wheel_steer_rad))
 
         # speed: profile value a little ahead (actuator/latency preview), PI to throttle/brake
-        v_t = 0.0 if self.stop_mode else trk.interp(self.profile, pr.s + v * p["t_preview"])
+        v_t, u_max = self.stop_speed(pr.s, v) if self.stop_mode else (
+            trk.interp(self.profile, pr.s + v * p["t_preview"]), 1.0)
         if p["k_dv"] > 0.0 and not self.stop_mode:
             k_here = trk.interp(trk.curvature, pr.s)
             if abs(k_here) > 1e-3:  # running wide in a corner: the car is past its grip at this speed
@@ -277,8 +317,7 @@ class PathDriver:
         if 0.0 < dt < 0.2:
             st.integ = min(max(st.integ + err * dt, -4.0), 4.0)
         u = p["kp_speed"] * err + self.KI_SPEED * st.integ
-        if self.stop_mode:
-            u = min(u, -0.6)
+        u = min(u, u_max)
         throttle, brake = (min(u, 1.0), 0.0) if u >= 0.0 else (0.0, min(-u, 1.0))
 
         gear = -2
