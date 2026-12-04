@@ -39,8 +39,11 @@ def main(argv: list[str]) -> int:
         pass
     import pytest
     os.chdir(root)
-    print(f"run_pytest: testing {root}", flush=True)
-    return int(pytest.main(["-p", "no:cacheprovider", "tests/python", *argv]))
+    # test paths given (a file, a folder or file::test): run only those; otherwise all of tests/python
+    given = [a for a in argv if not a.startswith("-") and (root / a.split("::")[0]).exists()]
+    target = [] if given else ["tests/python"]
+    print(f"run_pytest: testing {root} {' '.join(given) or 'tests/python'}", flush=True)
+    return int(pytest.main(["-p", "no:cacheprovider", *target, *argv]))
 
 
 if __name__ == "__main__":
