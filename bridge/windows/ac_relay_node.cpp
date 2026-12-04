@@ -307,6 +307,19 @@ private:
         size_t source_cam_idx = 0;
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr points;
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr preview;
+        // Rotating column LiDAR (cfg.columns_per_rev > 0): every source camera's newest depth, pushed into the
+        // assembler once all of them have a new frame.
+        std::vector<size_t> src_idx;
+        std::shared_ptr<ac_core::RotatingLidar> rot;
+        std::vector<std::vector<float>> depth;
+        std::vector<uint64_t> depth_us;
+        std::vector<bool> fresh;
+        uint64_t scans = 0;
+        uint64_t frames_in_scans = 0;
+        double max_residual_s = 0.0;
+        bool wanted() const {
+            return points->get_subscription_count() > 0 || preview->get_subscription_count() > 0;
+        }
     };
 
     void load_config(const std::filesystem::path& config_path) {
@@ -365,6 +378,10 @@ private:
 
         for (const auto& l : preset_.lidars) {
             if (!l.enabled) continue;
+            if (l.columns_per_rev > 0) {
+                setup_rotating_lidar(l, qos_be);
+                continue;
+            }
             for (size_t i = 0; i < cam_pubs_.size(); ++i) {
                 if (cam_pubs_[i].cfg.name == l.source_camera) {
                     LidarPubs lp{};
@@ -378,6 +395,54 @@ private:
                 }
             }
         }
+    }
+
+    // The rotating column LiDAR of a preset entry with columns_per_rev (e.g. fsk_e_ucm2016 variant lidar20): the
+    // source cameras must be co-located with the LiDAR mount; their axes relative to it give the ray tables.
+    void setup_rotating_lidar(const ac_core::LidarMountConfig& l, const rclcpp::QoS& qos) {
+        LidarPubs lp{};
+        lp.cfg = l;
+        std::vector<ac_core::LidarSourceCamera> cams;
+        const auto lidar_axes = ac_core::basis_from_rpy_deg(l.mount_rpy_deg.x, l.mount_rpy_deg.y, l.mount_rpy_deg.z);
+        for (const auto& name : l.source_cameras) {
+            bool found = false;
+            for (size_t i = 0; i < cam_pubs_.size(); ++i) {
+                const auto& c = cam_pubs_[i].cfg;
+                if (c.name != name) continue;
+                found = true;
+                if (ac_core::norm(c.mount_pos_base_m - l.mount_pos_base_m) > 0.01) {
+                    RCLCPP_WARN(get_logger(), "LiDAR %s: camera %s is not at the LiDAR mount (parallax)",
+                                l.name.c_str(), name.c_str());
+                }
+                const auto b = ac_core::basis_from_rpy_deg(c.mount_rpy_deg.x, c.mount_rpy_deg.y, c.mount_rpy_deg.z);
+                ac_core::LidarSourceCamera sc{c.width, c.height, c.fov_deg, {}};
+                sc.axes_in_lidar = {lidar_axes.to_local(b.fwd), lidar_axes.to_local(b.left), lidar_axes.to_local(b.up)};
+                cams.push_back(sc);
+                lp.src_idx.push_back(i);
+            }
+            if (!found) {
+                RCLCPP_WARN(get_logger(), "LiDAR %s: source camera %s missing or disabled (max %zu cameras); LiDAR off",
+                            l.name.c_str(), name.c_str(), ac_ipc::kMaxCameras);
+                return;
+            }
+        }
+        lp.rot = std::make_shared<ac_core::RotatingLidar>();
+        std::string err;
+        if (!lp.rot->configure(l, cams, &err)) {
+            RCLCPP_WARN(get_logger(), "LiDAR %s: %s; LiDAR off", l.name.c_str(), err.c_str());
+            return;
+        }
+        lp.source_cam_idx = lp.src_idx.front();
+        lp.depth.resize(cams.size());
+        lp.depth_us.assign(cams.size(), 0);
+        lp.fresh.assign(cams.size(), false);
+        const std::string base = "/ac/lidar/" + l.name;
+        lp.points = create_publisher<sensor_msgs::msg::PointCloud2>(base + "/points", qos);
+        lp.preview = create_publisher<sensor_msgs::msg::PointCloud2>(base + "/preview/points", qos);
+        RCLCPP_INFO(get_logger(), "LiDAR %s: rotating, %u columns / %.0f ms, %u rings, %u columns in [%.0f, %.0f] deg "
+                    "from %zu cameras", l.name.c_str(), l.columns_per_rev, 1e3 * l.scan_period_s, l.rings,
+                    lp.rot->sector_columns(), l.az_min_deg, l.az_max_deg, cams.size());
+        lidar_pubs_.push_back(lp);
     }
 
     void publish_static_tf() {
@@ -416,6 +481,11 @@ private:
         }
 
         for (const auto& lp : lidar_pubs_) {
+            if (lp.cfg.has_mount) {
+                add_tf("base_link", lp.cfg.frame_id, lp.cfg.mount_pos_base_m,
+                       ac_core::quat_from_rpy_deg(lp.cfg.mount_rpy_deg.x, lp.cfg.mount_rpy_deg.y, lp.cfg.mount_rpy_deg.z));
+                continue;
+            }
             const auto& src_cam = cam_pubs_[lp.source_cam_idx].cfg;
             const auto q_mount = ac_core::quat_from_rpy_deg(
                 src_cam.mount_rpy_deg.x, src_cam.mount_rpy_deg.y, src_cam.mount_rpy_deg.z);
@@ -459,9 +529,24 @@ private:
         j["sensor_mount_variants"] = preset_.mount_variants;
         nlohmann::json lidars = nlohmann::json::array();
         for (const auto& lp : lidar_pubs_) {
-            lidars.push_back({{"name", lp.cfg.name}, {"frame_id", lp.cfg.frame_id},
-                              {"scan_period_s", lp.cfg.scan_period_s}, {"self_mask", lp.cfg.self_mask},
-                              {"time_field", "time"}});
+            nlohmann::json e = {{"name", lp.cfg.name}, {"frame_id", lp.cfg.frame_id},
+                                {"scan_period_s", lp.cfg.scan_period_s}, {"self_mask", lp.cfg.self_mask},
+                                {"time_field", "time"}, {"rings", lp.cfg.rings},
+                                {"min_elev_deg", lp.cfg.min_elev_deg}, {"max_elev_deg", lp.cfg.max_elev_deg}};
+            if (lp.rot) {
+                // docs/17 section 11: stamp = revolution start, time = s after it; column c at azimuth
+                // 180 - c * 360 / columns_per_rev deg (clockwise from above), only [az_min_deg, az_max_deg]
+                e["model"] = "rotating_columns";
+                e["columns_per_rev"] = lp.cfg.columns_per_rev;
+                e["az_min_deg"] = lp.cfg.az_min_deg;
+                e["az_max_deg"] = lp.cfg.az_max_deg;
+                e["column0_az_deg"] = 180.0;
+                e["rotation"] = "cw";
+                e["stamp"] = "revolution_start";
+                e["ring0"] = "lowest";
+                e["source_cameras"] = lp.cfg.source_cameras;
+            }
+            lidars.push_back(e);
         }
         j["lidars"] = lidars;
         std_msgs::msg::String msg{};
@@ -486,6 +571,7 @@ private:
             for (const auto& lp : lidar_pubs_) {
                 if (lp.points->get_subscription_count() > 0 || lp.preview->get_subscription_count() > 0) {
                     want_depth[lp.source_cam_idx] = true;
+                    for (const size_t k : lp.src_idx) want_depth[k] = true;
                 }
             }
         }
@@ -666,16 +752,16 @@ private:
             const auto& slot = st.cameras[i];
             if (!slot.enabled || slot.frame_id == 0 || slot.frame_id == cp.last_frame_id) continue;
             cp.last_frame_id = slot.frame_id;
-            const auto stamp = stamp_from_us(ac_core::capture_stamp_us(frame.stamp_us, slot.capture_age_us));
+            const uint64_t capture_us = ac_core::capture_stamp_us(frame.stamp_us, slot.capture_age_us);
+            const auto stamp = stamp_from_us(capture_us);
 
             const bool need_rgb = cp.rgb->get_subscription_count() > 0;
             const bool need_preview = cp.preview->get_subscription_count() > 0;
             bool need_depth = cp.depth->get_subscription_count() > 0;
             for (const auto& lp : lidar_pubs_) {
-                if (lp.source_cam_idx == i &&
-                    (lp.points->get_subscription_count() > 0 || lp.preview->get_subscription_count() > 0)) {
-                    need_depth = true;
-                }
+                if (!lp.wanted()) continue;
+                if (lp.source_cam_idx == i) need_depth = true;
+                for (const size_t k : lp.src_idx) need_depth = need_depth || k == i;
             }
 
             if (cp.info->get_subscription_count() > 0 && slot.width > 0 && slot.height > 0) {
@@ -742,7 +828,16 @@ private:
                         std::memcpy(dimg.data.data(), depth_buf.data(), dimg.data.size());
                         cp.depth->publish(dimg);
                     }
-                    for (const auto& lp : lidar_pubs_) {
+                    for (auto& lp : lidar_pubs_) {
+                        if (lp.rot) {
+                            for (size_t k = 0; k < lp.src_idx.size(); ++k) {
+                                if (lp.src_idx[k] != i || w != cp.cfg.width || h != cp.cfg.height) continue;
+                                lp.depth[k] = depth_buf;
+                                lp.depth_us[k] = capture_us;
+                                lp.fresh[k] = true;
+                            }
+                            continue;
+                        }
                         if (lp.source_cam_idx != i) continue;
                         const auto sweep = ac_core::make_sweep_context(
                             cp.cfg.mount_pos_base_m, cp.cfg.mount_rpy_deg, frame.vel_base, r_ref, frame.omega_base);
@@ -758,6 +853,42 @@ private:
                         }
                     }
                 }
+            }
+        }
+        publish_rotating_lidars(frame, r_ref);
+    }
+
+    // One push per game frame once every source camera of a rotating LiDAR has a new depth frame; a completed
+    // revolution is published (stamp = revolution start, per-point time after it).
+    void publish_rotating_lidars(const ac_core::SynthesizedFrame& frame, const ac_core::Vec3& r_ref) {
+        for (auto& lp : lidar_pubs_) {
+            if (!lp.rot || !lp.wanted()) continue;
+            if (std::find(lp.fresh.begin(), lp.fresh.end(), false) != lp.fresh.end()) continue;
+            std::vector<const float*> ptrs;
+            for (const auto& d : lp.depth) ptrs.push_back(d.data());
+            std::fill(lp.fresh.begin(), lp.fresh.end(), false);
+            const auto sweep = ac_core::make_sweep_context(lp.cfg.mount_pos_base_m, lp.cfg.mount_rpy_deg,
+                                                           frame.vel_base, r_ref, frame.omega_base);
+            ac_core::RotatingScan scan{};
+            if (!lp.rot->push_frame(ptrs, lp.depth_us, &sweep, scan)) continue;
+            lp.scans += 1;
+            lp.frames_in_scans += scan.frames_used;
+            lp.max_residual_s = std::max(lp.max_residual_s, scan.max_residual_s);
+            const auto stamp = stamp_from_us(scan.stamp_us);
+            if (lp.points->get_subscription_count() > 0) {
+                lp.points->publish(make_lidar_cloud(scan.points, lp.cfg.frame_id, stamp));
+            }
+            if (lp.preview->get_subscription_count() > 0) {
+                std::vector<ac_core::LidarPoint> sub;
+                const size_t k = std::max<uint32_t>(1, lp.cfg.preview_stride);
+                for (size_t j = 0; j < scan.points.size(); j += k) sub.push_back(scan.points[j]);
+                lp.preview->publish(make_lidar_cloud(sub, lp.cfg.frame_id, stamp));
+            }
+            if (lp.scans % 200 == 0) {
+                RCLCPP_INFO(get_logger(), "LiDAR %s: %llu scans, %.2f depth frames per scan, max residual %.1f ms",
+                            lp.cfg.name.c_str(), static_cast<unsigned long long>(lp.scans),
+                            static_cast<double>(lp.frames_in_scans) / static_cast<double>(lp.scans),
+                            1e3 * lp.max_residual_s);
             }
         }
     }

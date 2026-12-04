@@ -64,6 +64,7 @@ class Detections:
     ground: tuple = (0.0, 0.0, 0.0)                     # plane a, b, c (z = a + b x + c y, base_link)
     timing_ms: dict = field(default_factory=dict)
     rejected: dict = field(default_factory=dict)
+    rejected_clusters: list = field(default_factory=list)   # (x, y, n_pts, reason) base_link, for visualisation
 
     def __len__(self) -> int:
         return len(self.xy)
@@ -172,6 +173,7 @@ class LidarConeDetector:
         t3 = time.perf_counter()
         out = Detections(ground=(a, b, cc))
         rej = {"radius": 0, "top": 0, "n_pts": 0}
+        rej_cl = []
         if len(lab):
             order = np.argsort(lab, kind="stable")
             bounds = np.flatnonzero(np.diff(lab[order])) + 1
@@ -184,14 +186,11 @@ class LidarConeDetector:
                 rad = float(np.max(np.linalg.norm(q[:, :2] - ctr, axis=1)))
                 top = float(hq.max())
                 rng_ = float(np.linalg.norm(ctr - sensor))
-                if rad > c.max_radius_m:
-                    rej["radius"] += 1
-                    continue
-                if not (c.min_top_m <= top <= c.max_top_m):
-                    rej["top"] += 1
-                    continue
-                if len(g) < n_min(rng_, c):
-                    rej["n_pts"] += 1
+                reason = ("radius" if rad > c.max_radius_m else "top" if not (c.min_top_m <= top <= c.max_top_m)
+                          else "n_pts" if len(g) < n_min(rng_, c) else "")
+                if reason:
+                    rej[reason] += 1
+                    rej_cl.append((float(ctr[0]), float(ctr[1]), len(g), reason))
                     continue
                 large = top > c.large_top_m
                 if c.centre_shift:
@@ -214,6 +213,7 @@ class LidarConeDetector:
                 out.clusters = cl
         t4 = time.perf_counter()
         out.rejected = rej
+        out.rejected_clusters = rej_cl
         out.timing_ms = {"roi": 1e3 * (t1 - t0), "ground": 1e3 * (t2 - t1), "cluster": 1e3 * (t3 - t2),
                          "check": 1e3 * (t4 - t3), "total": 1e3 * (t4 - t0)}
         return out

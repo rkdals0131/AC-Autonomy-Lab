@@ -440,3 +440,93 @@ def accel_scene(length: float = 75.0, half_w: float = 1.5, spacing: float = 5.0)
         for y in (half_w + 0.5, -half_w - 0.5):
             out.append(SceneCone(float(x), y, "orange_large"))
     return out
+
+
+# ----------------------------------------------------------------------------------------------- rotating sweep
+@dataclass
+class RotatingSpec:
+    """A rotating column LiDAR (the relay's lidar20 model, docs/17 section 11): columns_per_rev columns per
+    revolution of period_s, column c at time c * period_s / columns_per_rev after the revolution start and azimuth
+    180 - c * 360 / columns_per_rev deg (clockwise from above), rings uniform in [min_elev_deg, max_elev_deg]
+    (ring 0 lowest); only azimuths in [az_min_deg, az_max_deg] are emitted."""
+    rings: int = 32
+    min_elev_deg: float = -22.5
+    max_elev_deg: float = 0.0
+    columns_per_rev: int = 1024
+    period_s: float = 0.05
+    az_min_deg: float = -90.0
+    az_max_deg: float = 90.0
+    min_range_m: float = 0.3
+    max_range_m: float = 60.0
+
+    def columns(self) -> tuple[np.ndarray, np.ndarray]:
+        c = np.arange(self.columns_per_rev)
+        az = (180.0 - 360.0 * c / self.columns_per_rev + 180.0) % 360.0 - 180.0
+        az = np.where(az <= -180.0, az + 360.0, az)
+        keep = (az >= self.az_min_deg - 1e-9) & (az <= self.az_max_deg + 1e-9)
+        return c[keep], az[keep]
+
+    def elevations(self) -> np.ndarray:
+        return np.linspace(self.min_elev_deg, self.max_elev_deg, self.rings)
+
+
+def _ray_cone_multi(o: np.ndarray, d: np.ndarray, c: SceneCone) -> np.ndarray:
+    """_ray_cone with one origin per ray: distance along unit rays d (N, 3) from origins o (N, 3), inf if missed."""
+    H, side, r0, r1 = cone_shape(c.colour)
+    k = (r0 - r1) / (H - PLATE_T)
+    za = PLATE_T + r0 / k
+    ox, oy, dz_ = o[:, 0] - c.x, o[:, 1] - c.y, za - o[:, 2]
+    ux, uy, uz = d[:, 0], d[:, 1], d[:, 2]
+    A = ux * ux + uy * uy - k * k * uz * uz
+    B = 2.0 * (ox * ux + oy * uy + k * k * dz_ * uz)
+    C = ox * ox + oy * oy - k * k * dz_ * dz_
+    disc = B * B - 4 * A * C
+    s_best = np.full(len(d), np.inf)
+    ok = disc >= 0
+    sq = np.sqrt(np.where(ok, disc, 0.0))
+    As = np.where(np.abs(A) > 1e-12, A, 1e-12)
+    for s in ((-B - sq) / (2 * As), (-B + sq) / (2 * As)):
+        z = o[:, 2] + s * uz
+        hit = ok & (s > 1e-6) & (z >= 0.0) & (z <= H) & (s < s_best)
+        s_best = np.where(hit, s, s_best)
+    hs = 0.5 * side
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s_top = (PLATE_T - o[:, 2]) / uz
+        px, py = ox + s_top * ux, oy + s_top * uy
+        hit = (s_top > 0) & (np.abs(px) <= hs) & (np.abs(py) <= hs) & (s_top < s_best)
+    return np.where(hit, s_top, s_best)
+
+
+def rotating_sweep(cones: list[SceneCone], pose_at, t_rev: float, mount: Mount, spec: RotatingSpec | None = None,
+                   ground_z: float = 0.0) -> np.ndarray:
+    """One revolution of an ideal rotating LiDAR on a moving car: every column ray-cast from the sensor pose of its
+    own time (flat ground + cone bodies, world coordinates). pose_at(t) -> (x, y, yaw) of base_link (arrays ok).
+    Returns (N, 7) float32 as perception_data.cloud_to_array: x, y, z (LiDAR frame at the column time), range,
+    ring, intensity NaN, time (s after t_rev), column-major."""
+    spec = spec or RotatingSpec()
+    cols, az = spec.columns()
+    tc = cols * spec.period_s / spec.columns_per_rev
+    el = np.radians(spec.elevations())
+    A, E = np.meshgrid(np.radians(az), el, indexing="ij")                    # (C, R)
+    d_l = np.stack([np.cos(E) * np.cos(A), np.cos(E) * np.sin(A), np.sin(E)], -1).reshape(-1, 3)
+    x, y, yaw = (np.asarray(v, float) for v in pose_at(t_rev + tc))
+    nr = len(el)
+    cy, sy = np.repeat(np.cos(yaw), nr), np.repeat(np.sin(yaw), nr)
+    d_b = d_l @ mount.R.T
+    d_w = np.stack([cy * d_b[:, 0] - sy * d_b[:, 1], sy * d_b[:, 0] + cy * d_b[:, 1], d_b[:, 2]], 1)
+    mt = mount.t
+    o_w = np.stack([np.repeat(x, nr) + cy * mt[0] - sy * mt[1], np.repeat(y, nr) + sy * mt[0] + cy * mt[1],
+                    np.full(len(d_w), mt[2])], 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        best = np.where(d_w[:, 2] < -1e-9, (ground_z - o_w[:, 2]) / d_w[:, 2], np.inf)
+    c0 = o_w.mean(axis=0)
+    for c in cones:
+        if math.hypot(c.x - c0[0], c.y - c0[1]) > spec.max_range_m + 2.0:
+            continue
+        best = np.minimum(best, _ray_cone_multi(o_w, d_w, c))
+    ok = np.isfinite(best) & (best >= spec.min_range_m) & (best <= spec.max_range_m)
+    p = d_l * np.where(ok, best, 0.0)[:, None]
+    ring = np.tile(np.arange(nr), len(cols))
+    t = np.repeat(tc, nr)
+    out = np.column_stack([p, best, ring, np.full(len(p), np.nan), t])[ok]
+    return out.astype(np.float32)

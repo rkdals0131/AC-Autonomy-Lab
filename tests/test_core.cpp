@@ -390,7 +390,7 @@ void test_preset_mount_variants() {
     CHECK(ac_core::load_rig_preset(p, base, &err));
     CHECK(err.empty());
     CHECK(base.mount_variant.empty());
-    CHECK(base.mount_variants.size() == 2);
+    CHECK(base.mount_variants.size() == 3);
     CHECK(ac_core::load_rig_preset(p, nose, &err, "nose_front"));
     CHECK(ac_core::load_rig_preset(p, hoop, &err, "hoop"));
     CHECK(nose.mount_variant == "nose_front");
@@ -503,6 +503,118 @@ void test_producer_clock_and_stamp_age() {
     CHECK(drift.offset_ns() == static_cast<int64_t>(3 * kMs));
 }
 
+
+// The 20 Hz rotating LiDAR (RotatingLidar, the preset's lidar20 rig): a car at 20 m/s turning at 1.2 rad/s inside
+// a walled box, its two co-located depth cameras rendered every game frame (60 Hz with jitter and one dropped
+// frame). Every emitted point, moved into the world with the sensor's TRUE pose at its column time, must lie on a
+// wall: the scan is what a spinning sensor measures (real sweep distortion). With the pose of one instant instead
+// (no deskew) the walls smear by v x the column's time offset. Column times are c * T / 1024.
+void test_rotating_lidar_sweep() {
+    const std::filesystem::path root = AC_LAB_ROOT;
+    ac_core::RigPreset rig{};
+    std::string err;
+    CHECK(ac_core::load_rig_preset(root / "bridge" / "presets" / "fsk_e_ucm2016.json", rig, &err, "lidar20"));
+    const ac_core::LidarMountConfig* lc = nullptr;
+    for (const auto& l : rig.lidars) if (l.columns_per_rev > 0) lc = &l;
+    CHECK(lc != nullptr);
+    if (!lc) return;
+    std::vector<ac_core::LidarSourceCamera> cams;
+    const ac_core::Basis3 lidar_axes = ac_core::basis_from_rpy_deg(lc->mount_rpy_deg.x, lc->mount_rpy_deg.y,
+                                                                  lc->mount_rpy_deg.z);
+    for (const auto& name : lc->source_cameras) {
+        for (const auto& c : rig.cameras) {
+            if (c.name != name) continue;
+            CHECK_NEAR(ac_core::norm(c.mount_pos_base_m - lc->mount_pos_base_m), 0.0, 1e-9);  // co-located
+            const auto b = ac_core::basis_from_rpy_deg(c.mount_rpy_deg.x, c.mount_rpy_deg.y, c.mount_rpy_deg.z);
+            ac_core::LidarSourceCamera sc{c.width, c.height, c.fov_deg, {}};
+            sc.axes_in_lidar = {lidar_axes.to_local(b.fwd), lidar_axes.to_local(b.left), lidar_axes.to_local(b.up)};
+            cams.push_back(sc);
+        }
+    }
+    CHECK(cams.size() == lc->source_cameras.size() && cams.size() >= 2);
+    ac_core::RotatingLidar lidar;
+    CHECK(lidar.configure(*lc, cams, &err));
+    CHECK(lc->columns_per_rev == 1024 && lc->rings >= 32);
+    const double T = lc->scan_period_s;
+    const double v = 20.0, w = 1.2;
+    const ac_core::Vec3 mpos = lc->mount_pos_base_m;
+    // base_link world pose at t (an arc from the origin, heading +x)
+    auto yaw_at = [&](double t) { return w * t; };
+    auto pos_at = [&](double t) { return ac_core::Vec3{v / w * std::sin(w * t), v / w * (1.0 - std::cos(w * t)), 0.0}; };
+    auto rotz = [](const ac_core::Vec3& p, double a) {
+        return ac_core::Vec3{std::cos(a) * p.x - std::sin(a) * p.y, std::sin(a) * p.x + std::cos(a) * p.y, p.z};
+    };
+    auto sensor_to_world = [&](const ac_core::Vec3& p_l, double t) {
+        return pos_at(t) + rotz(mpos + lidar_axes.to_world(p_l), yaw_at(t));
+    };
+    const double X0 = -30.0, X1 = 22.0, Y = 13.0;   // walls of the box (and ground z = 0)
+    auto wall_residual = [&](const ac_core::Vec3& q) {
+        return std::min({std::abs(q.x - X0), std::abs(q.x - X1), std::abs(q.y - Y), std::abs(q.y + Y)});
+    };
+    auto render = [&](const ac_core::LidarSourceCamera& cam, double t) {
+        std::vector<float> d(static_cast<size_t>(cam.width) * cam.height, 0.0f);
+        const double f = 0.5 * cam.height / std::tan(0.5 * cam.vfov_deg * ac_core::kDegToRad);
+        const ac_core::Vec3 o = sensor_to_world({0, 0, 0}, t);
+        for (uint32_t vi = 0; vi < cam.height; ++vi) {
+            for (uint32_t ui = 0; ui < cam.width; ++ui) {
+                const ac_core::Vec3 dc = ac_core::normalize({1.0, -(ui - 0.5 * cam.width) / f, -(vi - 0.5 * cam.height) / f});
+                const ac_core::Vec3 dw = rotz(lidar_axes.to_world(cam.axes_in_lidar.to_world(dc)), yaw_at(t));
+                double s = 1e9;
+                if (dw.z < -1e-6) s = std::min(s, -o.z / dw.z);
+                if (dw.x > 1e-6) s = std::min(s, (X1 - o.x) / dw.x);
+                if (dw.x < -1e-6) s = std::min(s, (X0 - o.x) / dw.x);
+                if (dw.y > 1e-6) s = std::min(s, (Y - o.y) / dw.y);
+                if (dw.y < -1e-6) s = std::min(s, (-Y - o.y) / dw.y);
+                if (s < 80.0) d[static_cast<size_t>(vi) * cam.width + ui] = static_cast<float>(s * dc.x);
+            }
+        }
+        return d;
+    };
+    const auto ctx = ac_core::make_sweep_context(mpos, lc->mount_rpy_deg, {v, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, w});
+    const uint64_t t0_us = 1'000'000'000ULL;   // stamp clock
+    std::vector<ac_core::RotatingScan> scans;
+    for (int k = 0; k < 30; ++k) {
+        if (k == 13) continue;                                       // a dropped game frame
+        const int jitter = (k % 3 == 0) ? 900 : (k % 3 == 1 ? -700 : 0);
+        const uint64_t tf = t0_us + static_cast<uint64_t>(k) * 16667 + jitter;
+        const double t = static_cast<double>(tf - t0_us) * 1e-6;
+        std::vector<std::vector<float>> frames;
+        for (const auto& c : cams) frames.push_back(render(c, t));
+        std::vector<const float*> ptrs;
+        for (const auto& fr : frames) ptrs.push_back(fr.data());
+        ac_core::RotatingScan sc{};
+        if (lidar.push_frame(ptrs, std::vector<uint64_t>(cams.size(), tf), &ctx, sc)) scans.push_back(std::move(sc));
+    }
+    CHECK(scans.size() >= 7);                                        // ~0.48 s at 20 Hz, the first one partial
+    double worst_true = 0.0;
+    std::vector<double> res_true, res_inst;
+    for (const auto& sc : scans) {
+        CHECK(sc.stamp_us % 50000 == 0);                             // phase-locked revolution start
+        CHECK(sc.frames_used >= 1 && sc.frames_used <= 3);
+        const double t_ref = static_cast<double>(sc.last_column_us - t0_us) * 1e-6;
+        for (const auto& pt : sc.points) {
+            const double cols = pt.time / T * 1024.0;
+            CHECK_NEAR(cols, std::round(cols), 0.025);               // column time = c * T / 1024 (1 us steps)
+            const double t = static_cast<double>(sc.stamp_us - t0_us) * 1e-6 + pt.time;
+            const ac_core::Vec3 q = sensor_to_world({pt.x, pt.y, pt.z}, t);
+            if (q.z < 0.25 || pt.range > 25.0f) continue;            // wall points
+            res_true.push_back(wall_residual(q));
+            worst_true = std::max(worst_true, res_true.back());
+            res_inst.push_back(wall_residual(sensor_to_world({pt.x, pt.y, pt.z}, t_ref)));
+        }
+    }
+    CHECK(res_true.size() > 2000);
+    auto pct = [](std::vector<double> a, double q) {
+        std::sort(a.begin(), a.end());
+        return a.empty() ? 0.0 : a[static_cast<size_t>(q * (a.size() - 1))];
+    };
+    // Nearest-pixel sampling (~0.2 deg/px) and the first-order residual shift: a few cm on oblique walls.
+    CHECK(pct(res_true, 0.95) < 0.04);
+    // One instant: the 25 ms sector at 20 m/s smears the walls by up to 0.5 m (median ~v * T/8).
+    CHECK(pct(res_inst, 0.5) > 0.08);
+    std::cout << "  rotating lidar: scans " << scans.size() << ", wall residual p95 true pose "
+              << pct(res_true, 0.95) << " m, one instant p50 " << pct(res_inst, 0.5) << " m\n";
+}
 }  // namespace
 
 int main() {
@@ -515,6 +627,7 @@ int main() {
     test_depth_lidar_self_mask();
     test_camera_capture_stamp();
     test_preset_mount_variants();
+    test_rotating_lidar_sweep();
     test_path_follower_closed_loop_skidpad();
     test_producer_clock_and_stamp_age();
     if (g_failures == 0) {

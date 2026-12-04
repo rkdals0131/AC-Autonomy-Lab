@@ -1,0 +1,150 @@
+{
+  "configById": {
+    "3D!lidar_raw": {
+      "cameraState": {
+        "perspective": true,
+        "distance": 30,
+        "phi": 50,
+        "thetaOffset": 90,
+        "targetOffset": [
+          8,
+          0,
+          0
+        ],
+        "fovy": 45
+      },
+      "followTf": "base_link",
+      "followMode": "follow-pose",
+      "scene": {
+        "transforms": {
+          "showLabel": false,
+          "axisScale": 0.5
+        }
+      },
+      "topics": {
+        "/ac/lidar/L20/points": {
+          "visible": true,
+          "pointSize": 3,
+          "colorMode": "colormap",
+          "colorField": "time",
+          "colorMap": "turbo",
+          "minValue": 0.0,
+          "maxValue": 0.05
+        },
+        "/ac/ground_truth/cone_markers": {
+          "visible": true
+        },
+        "/ac/lidar/L20/deskewed": {
+          "visible": false
+        }
+      }
+    },
+    "3D!lidar_deskewed": {
+      "cameraState": {
+        "perspective": true,
+        "distance": 30,
+        "phi": 50,
+        "thetaOffset": 90,
+        "targetOffset": [
+          8,
+          0,
+          0
+        ],
+        "fovy": 45
+      },
+      "followTf": "base_link",
+      "followMode": "follow-pose",
+      "scene": {
+        "transforms": {
+          "showLabel": false,
+          "axisScale": 0.5
+        }
+      },
+      "topics": {
+        "/ac/lidar/L20/deskewed": {
+          "visible": true,
+          "pointSize": 3,
+          "colorMode": "colormap",
+          "colorField": "z",
+          "colorMap": "turbo",
+          "minValue": -1.3,
+          "maxValue": -0.6
+        },
+        "/ac/viz/lidar/clusters": {
+          "visible": true
+        },
+        "/ac/viz/lidar/gt_cones": {
+          "visible": true
+        },
+        "/ac/lidar/L20/points": {
+          "visible": false
+        }
+      }
+    },
+    "RawMessages!deskew_stats": {
+      "topicPath": "/ac/viz/lidar/deskew_stats.data",
+      "diffEnabled": false,
+      "expansion": "all"
+    },
+    "RawMessages!cone_stats": {
+      "topicPath": "/ac/perception/stats.data",
+      "diffEnabled": false,
+      "expansion": "all"
+    },
+    "Plot!vehicle_motion": {
+      "title": "Speed & yaw rate (deskew input)",
+      "paths": [
+        {
+          "value": "/ac/ground_truth/ego/odom.twist.twist.linear.x",
+          "enabled": true,
+          "label": "GT vx (m/s)"
+        },
+        {
+          "value": "/ac/estimation/odom.twist.twist.linear.x",
+          "enabled": true,
+          "label": "est vx (m/s)"
+        },
+        {
+          "value": "/ac/imu/data_raw.angular_velocity.z",
+          "enabled": true,
+          "label": "gyro z (rad/s)"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Tab!dashboard": {
+      "activeTabIdx": 0,
+      "tabs": [
+        {
+          "title": "LiDAR",
+          "layout": {
+            "first": {
+              "first": "3D!lidar_raw",
+              "second": "3D!lidar_deskewed",
+              "direction": "row",
+              "splitPercentage": 50
+            },
+            "second": {
+              "first": "RawMessages!deskew_stats",
+              "second": "RawMessages!cone_stats",
+              "direction": "row"
+            },
+            "direction": "column",
+            "splitPercentage": 78
+          }
+        },
+        {
+          "title": "Vehicle",
+          "layout": "Plot!vehicle_motion"
+        }
+      ]
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": "Tab!dashboard"
+}

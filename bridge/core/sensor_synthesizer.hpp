@@ -66,6 +66,19 @@ struct LidarMountConfig {
     bool self_mask = false;
     Vec3 self_mask_min_base_m{-0.8, -0.8, -0.5};
     Vec3 self_mask_max_base_m{2.5, 0.8, 1.3};
+    // Rotating column model (columns_per_rev > 0, docs/17 section 11): a spinning LiDAR with columns_per_rev
+    // columns per revolution of scan_period_s, column c at time c * scan_period_s / columns_per_rev after the
+    // revolution start and azimuth 180 - c * 360 / columns_per_rev deg (column 0 points backwards, clockwise seen
+    // from above); only the columns with azimuth in [az_min_deg, az_max_deg] are emitted. The rays are sampled
+    // from the depth of every source_cameras entry (co-located with the LiDAR), each column from the frame
+    // nearest its time. The LiDAR frame is its own mount (mount_pos_base_m / mount_rpy_deg).
+    uint32_t columns_per_rev = 0;
+    std::vector<std::string> source_cameras;
+    double az_min_deg = -90.0;
+    double az_max_deg = 90.0;
+    bool has_mount = false;
+    Vec3 mount_pos_base_m{};
+    Vec3 mount_rpy_deg{};
 };
 
 // Virtual cone detector fed by track GT. Every realism option defaults to "off" so that a preset

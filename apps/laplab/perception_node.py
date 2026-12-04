@@ -10,7 +10,13 @@ Sources:
          'hoop_real' detector of docs/17 (deskew with the twist). Works with the default rig: the relay renders
          C_FRONT depth while someone subscribes. No relay change.
   lidar  the relay's /ac/lidar/<name>/points (sensor_mount_variant 'hoop' puts L_NOSE at the hoop with a
-         sweep time field); the detector's resolution is taken from the cloud (rings, samples).
+         sweep time field); the detector's resolution is taken from the cloud (rings, samples), or for a rotating
+         column LiDAR (variant 'lidar20', L20) from its /ac/sensors/config entry (360 deg / columns, ring spacing).
+         --cloud-topic reads another cloud of that LiDAR, e.g. lidar_deskew.py's /ac/lidar/L20/deskewed (its
+         `time` is 0, so the constant-twist deskew is a no-op); --deskew none skips the twist deskew.
+--markers publishes the clusters for Foxglove (/ac/viz/lidar/clusters, MarkerArray in base_link at the scan stamp):
+accepted cones as cylinders in their colour (grey = unknown) with "id n=<points>", rejected clusters as small red
+cubes with the reason (radius / top / n_pts) and point count.
 Colour: the camera net (perception_cam, ONNX, on C_FRONT RGB; LiDAR + camera fusion with its ghost rejection),
 else / for the detections no camera box took the HSV patch classifier (--clf), else unknown.
 
@@ -28,6 +34,13 @@ exit): processed rate, processing time per stage (p50 / p95), the scan's age whe
 The core (`ConePipeline`) is plain numpy (tested on bag frames, docs/17 section 10).
 """
 from __future__ import annotations
+
+import os
+
+# One BLAS thread: the per-scan arrays are small, and several numpy nodes with a thread pool each (16 threads that
+# spin between calls) starve each other: detection 7 ms alone, seconds with three nodes (docs/17 section 11).
+for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_k, "1")
 
 import argparse
 import json
@@ -55,8 +68,11 @@ def front_detector_cfg() -> L.DetectorCfg:
     return L.DetectorCfg(az_res_deg=0.35, el_res_deg=45.0 / 63.0, h_min_m=0.06, self_box=SELF_BOX)
 
 
-def cloud_detector_cfg(pts: np.ndarray, hfov_deg: float = 100.0) -> L.DetectorCfg:
-    """Resolution from a relay cloud: rings = distinct ring ids, samples per ring over hfov_deg."""
+def cloud_detector_cfg(pts: np.ndarray, hfov_deg: float = 100.0, res: tuple | None = None) -> L.DetectorCfg:
+    """Resolution from a relay cloud: rings = distinct ring ids, samples per ring over hfov_deg; res = (azimuth,
+    elevation) deg per column / ring when the sensor says it (a rotating column LiDAR's config entry)."""
+    if res is not None:
+        return L.DetectorCfg(az_res_deg=res[0], el_res_deg=res[1], self_box=SELF_BOX)
     rings = np.unique(pts[:, 4]) if len(pts) else np.arange(16)
     n_r = max(2, len(rings))
     per_ring = max(2, int(round(len(pts) / n_r))) if len(pts) else 320
@@ -111,13 +127,14 @@ class ConePipeline:
         return xy, cls, score, {"emulate": 1e3 * (t1 - t0), **tm}
 
     def from_cloud(self, pts: np.ndarray, mount, twist, rgb: np.ndarray | None = None, cam=None,
-                   hfov_deg: float = 100.0):
-        return self._detect(pts, cloud_detector_cfg(pts, hfov_deg), mount, twist, rgb, cam)
+                   hfov_deg: float = 100.0, res: tuple | None = None):
+        return self._detect(pts, cloud_detector_cfg(pts, hfov_deg, res), mount, twist, rgb, cam)
 
     def _detect(self, scan, cfg, mount, twist, rgb, cam):
         t0 = time.perf_counter()
         det = self._detector(cfg, mount)
         out = det.detect(scan, twist=twist)
+        self.last = out                          # the raw detections (accepted + rejected clusters), for markers
         t1 = time.perf_counter()
         n = len(out)
         xy = np.asarray(out.xy, float).reshape(-1, 2)
@@ -145,7 +162,63 @@ class ConePipeline:
         score = np.asarray(getattr(out, "score", []), float).reshape(-1)
         if len(score) != n:
             score = np.ones(n)
+        self.last_keep = keep
         return xy[keep], cls[keep], score[keep], tm
+
+
+MARKER_RGB = {-1: (0.6, 0.6, 0.6), 0: (0.1, 0.3, 1.0), 1: (1.0, 0.85, 0.05), 2: (1.0, 0.45, 0.0), 3: (1.0, 0.3, 0.0)}
+
+
+def cluster_markers(marker_cls, header, det, keep, cls, max_rejected: int = 300):
+    """MarkerArray of one scan's clusters (base_link): accepted cones (cylinder + "id n=<pts>"), rejected clusters
+    (red cube + reason), nearest first; the first marker clears the previous scan's."""
+    out = []
+    m = marker_cls()
+    m.header = header
+    m.action = 3                              # DELETEALL
+    out.append(m)
+    xy = np.asarray(det.xy, float).reshape(-1, 2)
+    n_pts = np.asarray(det.n_pts).reshape(-1)
+    acc = np.nonzero(keep)[0] if len(xy) else []
+    for j, i in enumerate(acc):
+        c = int(cls[j]) if j < len(cls) else -1
+        r, g, b = MARKER_RGB.get(c, MARKER_RGB[-1])
+        for kind in ("cyl", "txt"):
+            m = marker_cls()
+            m.header, m.ns, m.id = header, f"cone_{kind}", int(i)
+            m.type = 3 if kind == "cyl" else 9    # CYLINDER / TEXT_VIEW_FACING
+            m.pose.position.x, m.pose.position.y = float(xy[i, 0]), float(xy[i, 1])
+            m.pose.orientation.w = 1.0
+            if kind == "cyl":
+                m.pose.position.z = 0.17
+                m.scale.x = m.scale.y = 0.25
+                m.scale.z = 0.33
+                m.color.r, m.color.g, m.color.b, m.color.a = r, g, b, 0.8
+            else:
+                m.pose.position.z = 0.6
+                m.scale.z = 0.25
+                m.text = f"{int(i)} n={int(n_pts[i])}"
+                m.color.r = m.color.g = m.color.b = m.color.a = 1.0
+            out.append(m)
+    rej = sorted(getattr(det, "rejected_clusters", []), key=lambda q: q[0] * q[0] + q[1] * q[1])[:max_rejected]
+    for k, (x, y, n, why) in enumerate(rej):
+        for kind in ("box", "txt"):
+            m = marker_cls()
+            m.header, m.ns, m.id = header, f"rejected_{kind}", k
+            m.type = 1 if kind == "box" else 9    # CUBE / TEXT_VIEW_FACING
+            m.pose.position.x, m.pose.position.y = float(x), float(y)
+            m.pose.orientation.w = 1.0
+            if kind == "box":
+                m.pose.position.z = 0.1
+                m.scale.x = m.scale.y = m.scale.z = 0.15
+                m.color.r, m.color.g, m.color.b, m.color.a = 0.9, 0.1, 0.1, 0.6
+            else:
+                m.pose.position.z = 0.4
+                m.scale.z = 0.18
+                m.text = f"{why} n={int(n)}"
+                m.color.r, m.color.g, m.color.b, m.color.a = 1.0, 0.5, 0.5, 0.8
+            out.append(m)
+    return out
 
 
 class Stats:
@@ -205,6 +278,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--camera", default="C_FRONT")
     ap.add_argument("--lidar", default="L_NOSE")
     ap.add_argument("--lidar-hfov", type=float, default=100.0)
+    ap.add_argument("--cloud-topic", default="", help="lidar source: cloud topic (default /ac/lidar/<lidar>/points)")
+    ap.add_argument("--deskew", choices=["twist", "none"], default="twist",
+                    help="lidar source: constant-twist deskew from /ac/vehicle/state (a cloud with a sweep time "
+                         "field) or none")
+    ap.add_argument("--markers", action="store_true", help="publish /ac/viz/lidar/clusters (MarkerArray)")
     ap.add_argument("--cam-model", default="")
     ap.add_argument("--clf", default="")
     ap.add_argument("--hsv-min-prob", type=float, default=HSV_MIN_PROB,
@@ -239,7 +317,11 @@ def main(argv: list[str] | None = None) -> int:
     pub = node.create_publisher(ConeArray, a.topic, QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE))
     pub_stats = node.create_publisher(String, "/ac/perception/stats", QoSProfile(depth=1))
     st = {"tf": {}, "info": None, "vs": None, "vs_t": None, "depth": None, "rgb": {}, "cloud": None, "last": 0.0,
-          "stamp_off": None}
+          "stamp_off": None, "res": None}
+    pub_markers = None
+    if a.markers:
+        from visualization_msgs.msg import Marker, MarkerArray
+        pub_markers = node.create_publisher(MarkerArray, "/ac/viz/lidar/clusters", QoSProfile(depth=2))
 
     def stamp(h) -> float:
         return h.stamp.sec + h.stamp.nanosec * 1e-9
@@ -299,6 +381,10 @@ def main(argv: list[str] | None = None) -> int:
             return
         # older relays stamp a camera frame one game frame after its render (docs/17 section 9.1)
         st["stamp_off"] = 0.0 if cfg.get("camera_stamp") == "capture" else -1.0 / 60.0
+        for e in cfg.get("lidars", []):         # a rotating column LiDAR states its resolution
+            if e.get("name") == a.lidar and e.get("columns_per_rev"):
+                st["res"] = (360.0 / float(e["columns_per_rev"]),
+                             (float(e["max_elev_deg"]) - float(e["min_elev_deg"])) / max(1, int(e["rings"]) - 1))
 
     node.create_subscription(TFMessage, "/tf_static", on_tf, tl)
     node.create_subscription(String, "/ac/sensors/config", on_config,
@@ -312,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.source == "front":
         node.create_subscription(Image, f"/ac/camera/{a.camera}/depth/image_raw", on_depth, be)
     else:
-        node.create_subscription(PointCloud2, f"/ac/lidar/{a.lidar}/points", on_cloud, be)
+        node.create_subscription(PointCloud2, a.cloud_topic or f"/ac/lidar/{a.lidar}/points", on_cloud, be)
 
     def twist_at(mt):
         vs = st["vs"]
@@ -348,7 +434,8 @@ def main(argv: list[str] | None = None) -> int:
                 return
             pts = cloud_to_array(m)
             stages = {"decode": 1e3 * (time.perf_counter() - t0)}
-            xy, cls, score, tm = pipe.from_cloud(pts, lm, twist_at(lm.t), rgb, cam, a.lidar_hfov)
+            tw = twist_at(lm.t) if a.deskew == "twist" else None
+            xy, cls, score, tm = pipe.from_cloud(pts, lm, tw, rgb, cam, a.lidar_hfov, st["res"])
         stages.update(tm)
         hdr = m.header
         off = st["stamp_off"] or 0.0
@@ -357,6 +444,11 @@ def main(argv: list[str] | None = None) -> int:
             ns = hdr.stamp.sec * 1_000_000_000 + hdr.stamp.nanosec + int(round(off * 1e9))
             hdr.stamp = Time(sec=ns // 1_000_000_000, nanosec=ns % 1_000_000_000)
         pub.publish(cone_array(ConeArray, Cone, hdr, xy, cls, score))
+        if pub_markers is not None and getattr(pipe, "last", None) is not None:
+            from copy import deepcopy
+            mh = deepcopy(hdr)
+            mh.frame_id = "base_link"
+            pub_markers.publish(MarkerArray(markers=cluster_markers(Marker, mh, pipe.last, pipe.last_keep, cls)))
         proc = 1e3 * (time.perf_counter() - t0)
         age = 1e3 * (st["vs_t"] - stamp(hdr)) if st["vs_t"] is not None else None
         stats.add(proc, stages, age, len(xy))
