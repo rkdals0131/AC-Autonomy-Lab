@@ -3,6 +3,7 @@
 
 #include "ac_ipc_layout.hpp"
 #include "coord_frames.hpp"
+#include "depth_frame_tag.hpp"
 #include "depth_lidar.hpp"
 #include "gpu_texture_reader.hpp"
 #include "producer_clock.hpp"
@@ -307,6 +308,7 @@ private:
         rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr info;
         uint64_t last_frame_id = 0;
         uint64_t last_preview_ns = 0;
+        ac_ipc::DepthStampTracker depth_tag{};
     };
 
     struct LidarPubs {
@@ -823,9 +825,27 @@ private:
                 uint32_t w = 0, h = 0;
                 std::string err;
                 if (gpu_reader_.read_r32f_depth(slot.depth_shared_handle, st.producer_pid, w, h, depth_buf, &err)) {
+                    // EXT(CSP): the app's shared texture has no cross-process GPU sync; the read may hold another
+                    // render than the announced one, so the stamp is the render time tagged in its pixels.
+                    uint64_t depth_us = capture_us;
+                    auto& tr = cp.depth_tag;
+                    const uint64_t n0 = tr.tagged();
+                    if (!tr.stamp(depth_buf.data(), w, h, slot.frame_id, capture_us, depth_us)) {
+                        continue;
+                    }
+                    if (tr.tagged() != n0 && tr.tagged() % 1200 == 0) {
+                        RCLCPP_INFO(get_logger(),
+                                    "depth %s: read = announced frame %llu, next %llu, previous %llu, other %llu; "
+                                    "repeats %llu, torn %llu; mean (pixel stamp - announced) %.2f ms",
+                                    cp.cfg.name.c_str(), static_cast<unsigned long long>(tr.same),
+                                    static_cast<unsigned long long>(tr.newer), static_cast<unsigned long long>(tr.older),
+                                    static_cast<unsigned long long>(tr.other), static_cast<unsigned long long>(tr.repeats),
+                                    static_cast<unsigned long long>(tr.torn), tr.mean_offset_ms());
+                    }
+                    const auto depth_stamp = stamp_from_us(depth_us);
                     if (cp.depth->get_subscription_count() > 0) {
                         sensor_msgs::msg::Image dimg{};
-                        dimg.header.stamp = stamp;
+                        dimg.header.stamp = depth_stamp;
                         dimg.header.frame_id = cp.cfg.frame_id;
                         dimg.width = w;
                         dimg.height = h;
@@ -840,7 +860,7 @@ private:
                             for (size_t k = 0; k < lp.src_idx.size(); ++k) {
                                 if (lp.src_idx[k] != i || w != cp.cfg.width || h != cp.cfg.height) continue;
                                 lp.depth[k] = depth_buf;
-                                lp.depth_us[k] = capture_us;
+                                lp.depth_us[k] = depth_us;
                                 lp.fresh[k] = true;
                             }
                             continue;
@@ -851,12 +871,12 @@ private:
                         if (lp.points->get_subscription_count() > 0) {
                             auto pts = ac_core::sample_lidar_from_depth(
                                 depth_buf.data(), w, h, slot.fov_deg, lp.cfg, 1, &sweep);
-                            lp.points->publish(make_lidar_cloud(pts, lp.cfg.frame_id, stamp));
+                            lp.points->publish(make_lidar_cloud(pts, lp.cfg.frame_id, depth_stamp));
                         }
                         if (lp.preview->get_subscription_count() > 0) {
                             auto pts = ac_core::sample_lidar_from_depth(
                                 depth_buf.data(), w, h, slot.fov_deg, lp.cfg, lp.cfg.preview_stride, &sweep);
-                            lp.preview->publish(make_lidar_cloud(pts, lp.cfg.frame_id, stamp));
+                            lp.preview->publish(make_lidar_cloud(pts, lp.cfg.frame_id, depth_stamp));
                         }
                     }
                 }
@@ -1300,7 +1320,10 @@ private:
             last_frame_index_ = 0;
             last_seen_frame_index_ = 0;
             synth_->reset();
-            for (auto& cp : cam_pubs_) cp.last_frame_id = 0;
+            for (auto& cp : cam_pubs_) {
+                cp.last_frame_id = 0;
+                cp.depth_tag.reset();
+            }
             RCLCPP_INFO(get_logger(), "Connected to AC producer PID=%u session=%llu",
                         st.producer_pid, static_cast<unsigned long long>(st.session_id));
         }

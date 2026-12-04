@@ -1,5 +1,6 @@
 #include "ac_ipc_layout.hpp"
 #include "coord_frames.hpp"
+#include "depth_frame_tag.hpp"
 #include "depth_lidar.hpp"
 #include "path_follower.hpp"
 #include "producer_clock.hpp"
@@ -665,6 +666,153 @@ void test_rotating_lidar_sweep() {
     std::cout << "  rotating lidar: scans " << scans.size() << ", wall residual p95 true pose "
               << pct(res_true, 0.95) << " m, one instant p50 " << pct(res_inst, 0.5) << " m\n";
 }
+
+// 27 m/s toward a wall; the relay's depth reads return the announced render, then the next one, one torn copy, then the
+// previous one. Through DepthStampTracker + RotatingLidar, the wall seen with the true pose at each point time must be
+// in place (one frame of stamp error = 27 m/s x 16.7 ms = 0.45 m); stamped with the announced time it must not be.
+void test_rotating_lidar_racy_readback_stamp() {
+    const std::filesystem::path root = AC_LAB_ROOT;
+    ac_core::RigPreset rig{};
+    std::string err;
+    CHECK(ac_core::load_rig_preset(root / "bridge" / "presets" / "fsk_e_ucm2016.json", rig, &err, "lidar20"));
+    const ac_core::LidarMountConfig* lc = nullptr;
+    for (const auto& l : rig.lidars) if (l.columns_per_rev > 0) lc = &l;
+    CHECK(lc != nullptr);
+    if (!lc) return;
+    const ac_core::Basis3 lidar_axes = ac_core::basis_from_rpy_deg(lc->mount_rpy_deg.x, lc->mount_rpy_deg.y,
+                                                                  lc->mount_rpy_deg.z);
+    std::vector<ac_core::LidarSourceCamera> cams;
+    for (const auto& name : lc->source_cameras) {
+        for (const auto& c : rig.cameras) {
+            if (c.name != name) continue;
+            const auto b = ac_core::basis_from_rpy_deg(c.mount_rpy_deg.x, c.mount_rpy_deg.y, c.mount_rpy_deg.z);
+            ac_core::LidarSourceCamera sc{c.width, c.height, c.fov_deg, {}};
+            sc.axes_in_lidar = {lidar_axes.to_local(b.fwd), lidar_axes.to_local(b.left), lidar_axes.to_local(b.up)};
+            cams.push_back(sc);
+        }
+    }
+    CHECK(cams.size() >= 2);
+    const double v = 27.0;
+    const ac_core::Vec3 mpos = lc->mount_pos_base_m;
+    const double X1 = 40.0, Y = 5.0;
+    auto sensor_to_world = [&](const ac_core::Vec3& p_l, double t) {
+        return ac_core::Vec3{v * t, 0.0, 0.0} + mpos + lidar_axes.to_world(p_l);
+    };
+    auto render = [&](const ac_core::LidarSourceCamera& cam, double t) {
+        std::vector<float> d(static_cast<size_t>(cam.width) * cam.height, 0.0f);
+        const double f = 0.5 * cam.height / std::tan(0.5 * cam.vfov_deg * ac_core::kDegToRad);
+        const ac_core::Vec3 o = sensor_to_world({0, 0, 0}, t);
+        for (uint32_t vi = 0; vi < cam.height; ++vi) {
+            for (uint32_t ui = 0; ui < cam.width; ++ui) {
+                const ac_core::Vec3 dc = ac_core::normalize({1.0, -(ui - 0.5 * cam.width) / f, -(vi - 0.5 * cam.height) / f});
+                const ac_core::Vec3 dw = lidar_axes.to_world(cam.axes_in_lidar.to_world(dc));
+                double s = 1e9;
+                if (dw.z < -1e-6) s = std::min(s, -o.z / dw.z);
+                if (dw.x > 1e-6) s = std::min(s, (X1 - o.x) / dw.x);
+                if (dw.y > 1e-6) s = std::min(s, (Y - o.y) / dw.y);
+                if (dw.y < -1e-6) s = std::min(s, (-Y - o.y) / dw.y);
+                if (s < 80.0) d[static_cast<size_t>(vi) * cam.width + ui] = static_cast<float>(s * dc.x);
+            }
+        }
+        return d;
+    };
+    const uint64_t t0_us = 1'000'000'000ULL;
+    const int n_frames = 40;
+    std::vector<uint64_t> t_render(n_frames + 1);
+    for (int k = 0; k <= n_frames; ++k) {
+        const int jitter = (k % 3 == 0) ? 900 : (k % 3 == 1 ? -700 : 0);
+        t_render[k] = t0_us + static_cast<uint64_t>(k) * 16667 + jitter;
+    }
+    enum class Read { Same, Next, Torn, Prev };
+    auto read_kind = [](int k) {
+        return k < 12 ? Read::Same : (k < 27 ? Read::Next : (k == 27 ? Read::Torn : Read::Prev));
+    };
+    const auto ctx = ac_core::make_sweep_context(mpos, lc->mount_rpy_deg, {v, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
+
+    struct Run { std::vector<ac_core::RotatingScan> scans; std::vector<ac_ipc::DepthStampTracker> trk; };
+    auto run = [&](bool use_tag) {
+        Run r;
+        r.trk.resize(cams.size());
+        ac_core::RotatingLidar lidar;
+        CHECK(lidar.configure(*lc, cams, &err));
+        std::vector<std::vector<float>> depth(cams.size());
+        std::vector<uint64_t> depth_us(cams.size(), 0);
+        std::vector<bool> fresh(cams.size(), false);
+        for (int k = 0; k < n_frames; ++k) {
+            const Read kind = read_kind(k);
+            const int j = (kind == Read::Next || kind == Read::Torn) ? k + 1 : (kind == Read::Prev ? k - 1 : k);
+            const uint64_t announced_id = static_cast<uint64_t>(k) + 1;     // IPC-ABI: frame_id 0 = no frame
+            for (size_t c = 0; c < cams.size(); ++c) {
+                std::vector<float> buf = render(cams[c], static_cast<double>(t_render[j] - t0_us) * 1e-6);
+                const auto w = cams[c].width, h = cams[c].height;
+                ac_ipc::write_depth_frame_tag(buf.data(), w, h, static_cast<uint64_t>(j) + 1, t_render[j]);
+                if (kind == Read::Torn) {
+                    std::vector<float> old = render(cams[c], static_cast<double>(t_render[k] - t0_us) * 1e-6);
+                    ac_ipc::write_depth_frame_tag(old.data(), w, h, announced_id, t_render[k]);
+                    std::copy(old.end() - static_cast<long>(w) * 40, old.end(), buf.end() - static_cast<long>(w) * 40);
+                }
+                uint64_t us = t_render[k];
+                if (use_tag) {
+                    if (!r.trk[c].stamp(buf.data(), w, h, announced_id, t_render[k], us)) continue;
+                }
+                depth[c] = std::move(buf);
+                depth_us[c] = us;
+                fresh[c] = true;
+            }
+            if (std::find(fresh.begin(), fresh.end(), false) != fresh.end()) continue;
+            std::fill(fresh.begin(), fresh.end(), false);
+            std::vector<const float*> ptrs;
+            for (const auto& d : depth) ptrs.push_back(d.data());
+            ac_core::RotatingScan sc{};
+            if (lidar.push_frame(ptrs, depth_us, &ctx, sc)) r.scans.push_back(std::move(sc));
+        }
+        return r;
+    };
+    auto wall_bias = [&](const ac_core::RotatingScan& sc, size_t& n) {
+        std::vector<double> e;
+        for (const auto& pt : sc.points) {
+            const double t = static_cast<double>(sc.stamp_us - t0_us) * 1e-6 + pt.time;
+            const ac_core::Vec3 q = sensor_to_world({pt.x, pt.y, pt.z}, t);
+            if (q.z > 0.05 && std::abs(q.y) < Y - 1.0 && std::abs(q.x - X1) < 1.5) e.push_back(q.x - X1);
+        }
+        n = e.size();
+        if (e.empty()) return 0.0;
+        std::nth_element(e.begin(), e.begin() + static_cast<long>(e.size() / 2), e.end());
+        return e[e.size() / 2];
+    };
+    const Run fixed = run(true);
+    const Run announced = run(false);
+    CHECK(fixed.scans.size() >= 9 && announced.scans.size() >= 9);
+    double worst_fixed = 0.0, worst_announced = 0.0;
+    size_t pts_fixed = 0;
+    for (const auto& sc : fixed.scans) {
+        size_t n = 0;
+        const double b = wall_bias(sc, n);
+        if (n >= 20) worst_fixed = std::max(worst_fixed, std::abs(b));
+        pts_fixed += n;
+    }
+    for (const auto& sc : announced.scans) {
+        size_t n = 0;
+        const double b = wall_bias(sc, n);
+        if (n >= 20) worst_announced = std::max(worst_announced, std::abs(b));
+    }
+    CHECK(pts_fixed > 500);
+    CHECK(worst_fixed < 0.03);
+    CHECK(worst_announced > 0.3);
+    for (const auto& t : fixed.trk) {
+        CHECK(t.newer >= 12 && t.same >= 10 && t.older >= 8 && t.torn == 1 && t.repeats >= 1 && t.absent == 0);
+    }
+    {
+        ac_ipc::DepthStampTracker t;
+        std::vector<float> d(64 * 8, 5.0f);
+        uint64_t us = 0;
+        CHECK(t.stamp(d.data(), 64, 8, 7, 123456, us) && us == 123456 && t.absent == 1 && d[0] == 5.0f);
+    }
+    std::cout << "  racy readback: wall bias worst scan, pixel stamp " << worst_fixed << " m, announced stamp "
+              << worst_announced << " m; reads next " << fixed.trk[0].newer << ", same " << fixed.trk[0].same
+              << ", previous " << fixed.trk[0].older << ", repeats " << fixed.trk[0].repeats << ", torn "
+              << fixed.trk[0].torn << "\n";
+}
 }  // namespace
 
 int main() {
@@ -678,6 +826,7 @@ int main() {
     test_camera_capture_stamp();
     test_preset_mount_variants();
     test_rotating_lidar_sweep();
+    test_rotating_lidar_racy_readback_stamp();
     test_path_follower_closed_loop_skidpad();
     test_producer_clock_and_stamp_age();
     test_sim_command_velocity_extension();

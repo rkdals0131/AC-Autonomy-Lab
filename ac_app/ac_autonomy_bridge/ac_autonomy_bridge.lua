@@ -116,8 +116,15 @@ local relayAlive = false
 local lastRelayHeartbeatSeen = 0
 local lastRelayHeartbeatLocalTime = 0.0
 
+-- EXT(CSP): a shared canvas has no cross-process GPU sync, so the relay's copy may hold another render than the
+-- state announces. Tag pixels (layout: bridge/common/depth_frame_tag.hpp) carry this render's frame id and time.
 local DEPTH_LINEARIZE_SHADER = [[
 float4 main(PS_IN pin) {
+  int2 px = int2(pin.PosH.xy);
+  int k = -1;
+  if (px.y == 0 && px.x < 4) k = px.x;
+  else if (px.y == int(gH) - 1 && px.x >= int(gW) - 4) k = px.x - (int(gW) - 4);
+  if (k >= 0) return float4(k == 0 ? gTag0 : (k == 1 ? gTag1 : (k == 2 ? gTag2 : gTag3)), 0.0, 0.0, 1.0);
   float d = txDepth.SampleLevel(samPointClamp, pin.Tex, 0).r;
   float denom = d * gM34 - gM33;
   float z = (abs(denom) > 1e-6) ? abs((gM43 - d * gM44) / denom) : 0.0;
@@ -383,6 +390,13 @@ render.onSceneReady(function()
           pm.row4.x, pm.row4.y, pm.row4.z, pm.row4.w,
         }
 
+        -- Render time on the paused-sim timeline: the car pose this frame was rendered with. publishState()
+        -- runs before the render, so the frame reaches the relay with the next state (capture_age_us).
+        local simNowMs = sim.time or lastSimTimeMs
+        local ahead = (not sim.isPaused and simNowMs > lastSimTimeMs) and math.floor((simNowMs - lastSimTimeMs) * 1000.0) or 0
+        local captureUs = pausedSimTimeUs + ahead
+        local nextId = slot.frameId + 1
+
         if slot.wantDepth and slot.depthCanvas then
           slot.depthCanvas:updateWithShader({
             async = true,
@@ -394,18 +408,20 @@ render.onSceneReady(function()
               gM44 = pm.row4.w,
               gNear = slot.nearM,
               gFar = slot.farM,
+              gW = slot.width,
+              gH = slot.height,
+              gTag0 = -1234567.0,
+              gTag1 = -(nextId % 16777216) - 1,
+              gTag2 = -(math.floor(captureUs / 1048576) % 16777216) - 1,
+              gTag3 = -(captureUs % 1048576) - 1,
             },
             shader = DEPTH_LINEARIZE_SHADER,
           })
           slot.depthHandle = tonumber(slot.depthCanvas:sharedHandle(true)) or slot.depthHandle
         end
         slot.rgbHandle = tonumber(slot.shot:sharedHandle(true)) or slot.rgbHandle
-        -- Render time on the paused-sim timeline: the car pose this frame was rendered with. publishState()
-        -- runs before the render, so the frame reaches the relay with the next state (capture_age_us).
-        local simNowMs = sim.time or lastSimTimeMs
-        local ahead = (not sim.isPaused and simNowMs > lastSimTimeMs) and math.floor((simNowMs - lastSimTimeMs) * 1000.0) or 0
-        slot.captureSimUs = pausedSimTimeUs + ahead
-        slot.frameId = slot.frameId + 1
+        slot.captureSimUs = captureUs
+        slot.frameId = nextId
       end
     end
   end
