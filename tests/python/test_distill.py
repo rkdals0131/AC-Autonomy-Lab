@@ -1,13 +1,6 @@
-"""The distilled student (privileged distillation phase 1, docs/10 section 16): the exported ONNX student (contract
-ac-drive-policy v4, real-car signals only) driving through the safety gate (policy/gate.py, the real-car MPC as its
-reference) in DynEnv completes the nominal KSAE Skidpad without a cone and recovers the ring's understeer attitude
-(ring_beta-10) on the synthetic test car and on the fitted car where its model file is present. The runs are the
-recovery benchmark's (recovery.run_one, deterministic simulated solve timing); the thresholds are the benchmark's
-physics bands (|beta - beta_ref| < 2 deg and the yaw-rate band held 0.5 s, no spin) and the course rules (cones,
-DNF). The policy's inference must fit the 60 Hz frame with room for the estimator and the gate (p99 < 2 ms).
-
-The model is trained outside the test suite (policy/distill.py, policy/train.py) and is never in git; without the
-file the test skips and says where it looks."""
+"""The exported ONNX student under the safety gate (real-car MPC as reference) in the deterministic recovery
+benchmark: nominal KSAE Skidpad without a cone and back inside the sideslip / yaw-rate bands after ring_beta-10, on
+the synthetic car and the fitted car when its file is present; inference p99 under 2 ms. Skips without the model."""
 from __future__ import annotations
 
 import os
@@ -53,18 +46,16 @@ class TestDistilledStudent(unittest.TestCase):
             rows = list(ex.map(_run, jobs))
         for r in rows:
             name = f"{r['job'][0]} {Path(r['job'][1]).stem}"
-            self.assertEqual(r["status"], "ok", (name, r.get("reason")))      # a crash raises in map()
+            self.assertEqual(r["status"], "ok", (name, r.get("reason")))
             self.assertEqual(r["cones"], 0, name)
-            self.assertIn("gate", r, name)                                    # the student drove through the gate
+            self.assertIn("gate", r, name)
             self.assertGreater(r["gate"]["policy_share"], 0.5, (name, r["gate"]))
             if r["job"][0] == "ring_beta-10":
                 self.assertFalse(r["spin"], name)
                 self.assertIsNotNone(r["t_rec"], f"{name}: never back inside the sideslip / yaw-rate bands")
-                self.assertLess(r["dev_max_m"], 0.75, name)                  # inside the 3 m lane
+                self.assertLess(r["dev_max_m"], 0.75, name)                  # EXT(KSAE rules): 3 m lane, car half width
 
     def test_inference_fits_the_frame(self):
-        """The ONNX student itself on the CPU (one thread, as deployed): p99 of one inference well under the 16.7 ms
-        frame, < 2 ms (the estimator, the observation and the gate's MPC share the frame)."""
         import numpy as np
         from policy import contract as C
         from policy.driver import make_session

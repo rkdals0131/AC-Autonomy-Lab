@@ -87,7 +87,6 @@ def export(net: nn.Module, path, mean, std, obs_source: str, extra: dict | None 
 
 
 def random_obs(n: int, rng: np.random.Generator, size: int = C.OBS_SIZE) -> np.ndarray:
-    """Observations in the contract's value ranges (for parity checks); size 74 / 76: the v1/v2 / v3 layout."""
     x = np.zeros((n, C.OBS_SIZE), dtype=np.float32)
     x[:, 0] = rng.uniform(0.0, 30.0, n)
     x[:, 1:5] = rng.normal(0.0, [0.5, 0.6, 3.0, 8.0], (n, 4))

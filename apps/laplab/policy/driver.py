@@ -29,7 +29,7 @@ from policy import contract as C
 
 ENV_MODEL = "LAPLAB_POLICY_ONNX"
 ENV_EST = "LAPLAB_POLICY_EST"
-ENV_CONTRACT = "LAPLAB_POLICY_CONTRACT"          # the contract version the deployment runs (1-4)
+ENV_CONTRACT = "LAPLAB_POLICY_CONTRACT"
 ENV_STEER_RATE = "LAPLAB_POLICY_STEER_RATE"      # the car's steering slew limit, normalized steer / s (0: none)
 ENV_PROFILE = "LAPLAB_POLICY_PROFILE"            # or the car's vehicle profile (laplab-vehicle-profile/1 JSON)
 
@@ -77,7 +77,7 @@ class PolicyDriver:
                                      expect_version=expect_version, expect_steer_rate=expect_steer_rate)
         self.contract_version = C.version_of(self.meta)
         self.steer_rate = C.act_steer_rate_of(self.meta)      # 0: no slew limit (v1, or a v2 car without one)
-        self.obs_size = C.obs_size(self.contract_version)      # v1/v2: 74 inputs, v3: 76 (+ measured steering), v4: 92
+        self.obs_size = C.obs_size(self.contract_version)
         ins, outs = self.sess.get_inputs(), self.sess.get_outputs()
         names = ([i.name for i in ins], [o.name for o in outs])
         if (names != ([C.ONNX_OBS], [C.ONNX_ACT]) or ins[0].shape[-1] != self.obs_size

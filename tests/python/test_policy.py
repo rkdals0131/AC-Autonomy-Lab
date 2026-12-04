@@ -37,8 +37,8 @@ except ImportError:      # pragma: no cover
 
 
 def game_format(o: Obs, t_offset: float = 1234.5) -> Obs:
-    """The same state as the relay's Obs would carry it: another clock origin, the wheel slip ratios (WheelState, as
-    plain floats; v4 reads them) but no slip angles or loads, gear/rpm from the vehicle state, plain floats."""
+    """The same state as the relay's Obs would carry it: another clock origin, wheel slip ratios but no slip angles
+    or loads, gear/rpm from the vehicle state, plain floats from the message."""
     sr = None if o.slip_ratio is None else tuple(float(v) for v in o.slip_ratio)
     return Obs(t=o.t + t_offset, x=float(np.float64(o.x)), y=float(o.y), yaw=float(o.yaw), vx=float(o.vx),
                vy=float(o.vy), yaw_rate=float(o.yaw_rate), gear=3, rpm=7000.0, slip_ratio=sr, slip_angle_deg=None,
@@ -70,7 +70,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(C.OBS_NAMES[C.OBS_MEAS_AT:C.OBS_V4_AT], ("steer_meas", "steer_meas_rate"))
         self.assertEqual(C.OBS_NAMES[C.OBS_V4_AT:C.OBS_V4_AT + 5], ("sr_fl", "sr_fr", "sr_rl", "sr_rr", "vy@-6"))
         self.assertEqual(C.obs_layout_hash(2), "b4f1433a9e7c")      # the v1/v2 layout as exported before v3
-        self.assertEqual(C.obs_layout_hash(3), "cb512676bf6a")      # the v3 layout as exported before v4
+        self.assertEqual(C.obs_layout_hash(3), "cb512676bf6a")
         self.assertEqual(C.obs_layout_hash(1), C.obs_layout_hash(2))
         self.assertNotEqual(C.obs_layout_hash(3), C.obs_layout_hash(2))
         self.assertNotEqual(C.obs_layout_hash(4), C.obs_layout_hash(3))
@@ -163,7 +163,6 @@ class ContractTests(unittest.TestCase):
             C.check_metadata({k: v for k, v in m.items() if k != "obs_mean"})
         with self.assertRaises(ValueError):
             C.obs_source("st+bogus")
-        # v4: 92 inputs and its own layout hash; a v3 header on a v4 model is rejected
         z, o = np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE)
         m4 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9)
         self.assertEqual((C.version_of(m4), m4["obs_size"], m4["obs_layout"]), (4, "92", C.obs_layout_hash(4)))
@@ -244,8 +243,8 @@ class ContractTests(unittest.TestCase):
         self.assertAlmostEqual(seen[-1], 0.4)
 
     def test_v4_wheel_slip_and_history(self):
-        """v4: inputs 76-79 are the wheel slip ratios of the Obs (missing: zeros, counted), 80-91 the (vy, r, ax, ay)
-        of 6 / 12 / 24 frames ago (the oldest frame before that, a repeated frame adds nothing); v3 = the first 76."""
+        """v4: wheel slip ratios (missing: zeros, counted) and (vy, r, ax, ay) 6 / 12 / 24 frames ago (the oldest
+        frame before that; a repeated frame adds nothing); the v3 vector is its first 76 values."""
         trk = oval_track()
         x0, y0 = trk.point_at(5.0)
         h, h3 = C.ObsHistory(event="skidpad"), C.ObsHistory(event="skidpad")
@@ -255,14 +254,14 @@ class ContractTests(unittest.TestCase):
                     slip_ratio=(0.01, 0.02, 0.05, 0.4 + k))
             v = C.build_obs(o, trk, None, h)
             self.assertTrue(np.array_equal(v[:76], C.build_obs(o, trk, None, h3, version=3)))
-            if k == 3:                                    # the history reaches back to the first frame only
+            if k == 3:
                 self.assertAlmostEqual(float(v[C.OBS_V4_AT + 4]), vys[0], places=6)
         self.assertEqual(v.shape, (92,))
-        np.testing.assert_allclose(v[C.OBS_V4_AT:C.OBS_V4_AT + 4], [0.01, 0.02, 0.05, 1.0], atol=1e-6)  # clipped
+        np.testing.assert_allclose(v[C.OBS_V4_AT:C.OBS_V4_AT + 4], [0.01, 0.02, 0.05, 1.0], atol=1e-6)
         for j, lag in enumerate(C.HIST_LAGS):
             self.assertAlmostEqual(float(v[C.OBS_V4_AT + 4 + 4 * j]), vys[-1 - lag], places=6)
             self.assertAlmostEqual(float(v[C.OBS_V4_AT + 5 + 4 * j]), 0.2, places=6)
-        again = C.build_obs(o, trk, None, h)              # the same frame again: the history does not move
+        again = C.build_obs(o, trk, None, h)
         self.assertTrue(np.array_equal(again[C.OBS_V4_AT + 4:], v[C.OBS_V4_AT + 4:]))
         self.assertEqual(h.sr_missing, 0)
         C.build_obs(Obs(t=4.0, x=x0, y=y0, yaw=0.1, vx=8.0), trk, None, h)

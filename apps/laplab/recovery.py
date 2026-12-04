@@ -117,15 +117,9 @@ CTRLS = {"mpc_old": ("mpc.driver:make", {**REAL, "mpc_recover": 0.0}),
          "mpc_new": ("mpc.driver:make", {**REAL, "mpc_recover": 1.0, "mpc_abs": 1.0}),
          "mpc_abs": ("mpc.driver:make", {**REAL, "mpc_recover": 0.0, "mpc_abs": 1.0}),
          "trim": ("trim", dict(REAL)),
-         # privileged teachers (policy distillation, docs/10 section 16; DynEnv only): mpc_new with the plant's true
-         # grip instead of the grip posterior. teacher: through the estimator like mpc_new (its input here is the
-         # plant's exact state: true vy, yaw rate, slip ratios; it only predicts over the actuator dead time);
-         # teacher_gt: the raw GT observation, no estimator
          "teacher": ("mpc.driver:make", {**REAL, "mpc_recover": 1.0, "mpc_abs": 1.0}),
          "teacher_gt": ("mpc.driver:make", {**REAL, "mpc_recover": 1.0, "mpc_abs": 1.0})}
 PRIVILEGED = {"teacher": "st", "teacher_gt": None}
-# the distilled student (policy/distill.py; job cand_model=<onnx>, est st): under the safety gate with the real-car MPC
-# (mpc_new) as its reference, or alone (student_raw, diagnosis only)
 CTRLS["student"] = ("policy.gate:make", dict(CTRLS["mpc_new"][1]))
 CTRLS["student_raw"] = ("policy.driver:make", {})
 
@@ -372,14 +366,14 @@ def run_one(job: dict) -> dict:
                          **bench.course_options(cand))
     path = course.path(p0)
     est_model = load_params(job["model"]) if job.get("model") and Path(job["model"]).exists() else None
-    if job["ctrl"] == "student":       # the gate's reference: the real-car MPC; its prediction model: the car's
+    if job["ctrl"] == "student":
         os.environ["LAPLAB_GATE_REF"] = "mpc"
         os.environ["LAPLAB_GATE_MODEL"] = job["model"] if est_model is not None else "default"
     drv, _ = bench.driver_stack(cand, path, env.vehicle, p0, course, est_model)
     seed = int(job.get("seed", 0))
     s_inj = sc.s_inj + float(np.random.default_rng(seed).uniform(0.0, 10.0)) if sc.s_inj > 0 else 0.0
     pe = PerturbEnv(env, path, sc, s_inj)
-    if priv:        # the plant's surface grip (patch, launch surface) over its own nominal = the MPC model's
+    if priv:        # EXT(DynEnv): the plant's true grip; no real car can measure it
         inner_driver(drv).mu_truth = lambda: float(pe.env.model.grip) / pe.grip0
     w0 = time.time()
     try:
@@ -394,7 +388,7 @@ def run_one(job: dict) -> dict:
            "cones": len(res.get("cones_hit", []) or []), "record_s": res.get("record_s"), "cost": res.get("cost"),
            "wall_s": round(time.time() - w0, 1)}
     out.update(metrics(pe.trace, pe.t_inj, frames))
-    if gate is not None:               # the gated student: who drove (policy weight) in the window, the gate's counts
+    if gate is not None:
         t0 = pe.t_inj if pe.t_inj is not None else -1e9
         win = [(w, ok) for t, w, ok in inner.trace if t0 <= t <= t0 + WINDOW_S]
         share = float(np.mean([w for w, _ in win])) if win else 0.0

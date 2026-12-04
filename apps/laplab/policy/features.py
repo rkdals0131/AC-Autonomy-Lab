@@ -154,7 +154,7 @@ def export_x(net, path, mean, std, obs_source: str, groups, extra: dict | None =
     from policy.export import Normalized, _cpu
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     n_in = len(np.asarray(mean).reshape(-1))
-    base = n_in - group_width(groups)                 # the dataset's observation: 74 (v1/v2), 76 (v3), 92 (v4)
+    base = n_in - group_width(groups)
     sizes = {C.obs_size(v): v for v in (2, 3, 4)}
     if base not in sizes:
         raise ValueError(f"{n_in} inputs - {group_width(groups)} extras is not a contract observation")

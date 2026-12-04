@@ -198,8 +198,6 @@ def dataset_problems(meta: dict) -> list[str]:
 
 
 def layout_version(meta: dict) -> int:
-    """The observation layout a dataset has: 4 for v4 (92 inputs), 3 for v3 (76), 2 for v1/v2 (74; their models
-    export as v2)."""
     v = int(meta.get("contract_version", C.CONTRACT_VERSION))
     return 4 if v >= 4 else 3 if v == 3 else 2
 

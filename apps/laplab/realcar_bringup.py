@@ -786,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
                  files["vehicle"], "--event", event, "--cand", cand, "--est-model", files["model"],
                  "--perception", f"ros:{cones},protocol=online,remote=1", "--episodes", str(a.episodes),
                  "--record", record, "--overwrite"] + (["--as-gate"] if with_as else [])
-        for sh in a.shadow:            # shadow candidates: they compute every frame, the MPC drives (drive.py --shadow)
+        for sh in a.shadow:
             dargs += ["--shadow", sh]
         # the controller is the real-time process (the car computer's first task): above the batch work
         procs["drive"] = Proc("drive", dargs, env, log_dir, job, priority=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)

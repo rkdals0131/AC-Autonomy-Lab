@@ -1,23 +1,9 @@
-"""Privileged distillation, phase 1 (docs/10 section 16): a privileged teacher (the real-car MPC, mpc_new, given the
-plant's true grip; recovery.py's 'teacher') teaches a student policy (contract ac-drive-policy v4, docs/09: the
-estimator output, wheel slip ratios, measured steering, executed commands, a short ego history, the path ahead) to
-drive and to recover from slides. The student only sees what the car senses.
+"""Privileged distillation: the real-car MPC told the plant's true grip (teacher) labels a policy that sees only
+the car's sensors (student, contract ac-drive-policy v4), on the recovery benchmark's disturbances.
 
-    # BC: the teacher drives with DART noise; recovery disturbances mixed with nominal runs; domain randomization
-    pixi run python apps/laplab/policy/distill.py collect --name p2_bc --episodes 40 --car v2
-    # train + ONNX (policy/train.py, contract v4)
-    pixi run python apps/laplab/policy/train.py --data p2_bc --name p2_it0 --out-dir data/recordings/models/p2
-    # DAgger: the student drives (beta: share of 0.5 s segments the teacher drives), the teacher labels in shadow
-    pixi run python apps/laplab/policy/distill.py collect --name p2_dg1 --episodes 30 --student <it0.onnx> --beta 0.5
-
-Episodes (sample): the benchmark's synthetic KSAE courses (skidpad_std / accel_std, recovery.py), one disturbance of
-recovery.py's kinds with a random size and place (or none: a nominal run), the surface grip x U(0.85, 1.1), the mass
-(and yaw inertia) x U(0.95, 1.05), a sensing condition (localization noise; the wheel signals stay), the start pose.
-The plant chain is TrueTap(NoisyEnv(PerturbEnv(DynEnv))): the disturbance hits the plant's state, the car senses it
-through the noise, the teacher sees the true frame. The teacher is told the plant's true grip (surface x patch) every
-frame (MpcDriver.mu_truth) and nothing about the mass. Labels are the teacher's commands (clean); with beta < 1 the
-student drives, the teacher labels in shadow (collect.ImitationDriver, --sync exec as for every MPC teacher).
-Output: bridge/recordings/datasets/<name>/ (never in git). CPU: <= 4 workers, below-normal priority.
+    pixi run python apps/laplab/policy/distill.py collect --name p2_bc --episodes 48
+    pixi run python apps/laplab/policy/train.py --data p2_bc --name p2_it0 --out-dir <dir> --hist-noise 0.05
+    pixi run python apps/laplab/policy/distill.py collect --name p2_dg1 --episodes 16 --student <it0.onnx> --beta 0.5
 """
 from __future__ import annotations
 
@@ -44,30 +30,28 @@ import numpy as np  # noqa: E402
 from policy import contract as C  # noqa: E402
 
 DATASETS = REPO / "bridge" / "recordings" / "datasets"
-CARS = {"v2": "bridge/recordings/models/ucm_2016_dyn_v2.json", "syn": ""}     # '' = the synthetic test car
-SEED0 = 20000                      # distillation episodes (bench seeds are small, imitation's start at 10000)
-# disturbance mix: kind -> weight (none = a nominal run)
+CARS = {"v2": "bridge/recordings/models/ucm_2016_dyn_v2.json", "syn": ""}
+SEED0 = 20000
 KINDS = {"none": 0.25, "beta_ring": 0.25, "beta_straight": 0.12, "yawkick": 0.1, "patch": 0.1, "overspeed": 0.08,
          "throttle": 0.1}
 CONDS = {"nominal": 0.5, "loc low": 0.3, "loc mid": 0.2}
-DART = (0.02, 0.0)                  # steering AR(1) noise on the teacher's executed command (docs/11 11.1)
+DART = (0.02, 0.0)
 
 
 @dataclass
 class DistSpec:
     ep: int
     car: str = "v2"
-    scenario: dict = field(default_factory=dict)       # recovery.Scenario fields
-    seed_inj: float = 0.0          # injection offset along the path (m)
-    grip: float = 1.0              # surface grip scale (the plant; the teacher knows it)
-    mass: float = 1.0              # mass and yaw inertia scale (nobody knows it)
+    scenario: dict = field(default_factory=dict)
+    seed_inj: float = 0.0
+    grip: float = 1.0
+    mass: float = 1.0
     cond: str = "nominal"
     start: tuple = (0.0, 0.0, 0.0)
     seed: int = 0
 
 
 def sample(n: int, seed: int = 0, cars=("v2",), ep0: int = 0) -> list[DistSpec]:
-    """n randomized episodes (deterministic in seed)."""
     import recovery as R
     rng = np.random.default_rng([SEED0, int(seed)])
     kinds, kw = list(KINDS), np.array(list(KINDS.values()), float)
@@ -106,7 +90,6 @@ def sample(n: int, seed: int = 0, cars=("v2",), ep0: int = 0) -> list[DistSpec]:
 
 
 def car_json(car: str) -> tuple[str, dict]:
-    """(model path or '', the nominal model JSON dict) of a car key or a model path."""
     from dynenv import default_params as dyn_defaults, load_params
     p = CARS.get(car, car)
     if not p:
@@ -127,7 +110,6 @@ def plant_of(base: dict, grip: float, mass: float) -> dict:
 
 
 def run_job(job: dict) -> dict:
-    """One episode (pool worker). job: spec (DistSpec dict), root, prefix, student (onnx or None), beta, dart."""
     from recovery import CTRLS, PerturbEnv, SIM_TIMING, Scenario, blas_one_thread, inner_driver
     blas_one_thread()
     import bench
@@ -205,7 +187,7 @@ def collect(name: str, specs: list[DistSpec], student: str | None = None, beta: 
         for fu in as_completed(futs):
             try:
                 r = fu.result()
-            except Exception as e:  # noqa: BLE001 - a crashed episode is a reported row, and fails the run
+            except Exception as e:  # noqa: BLE001
                 r = {"ep": futs[fu]["spec"]["ep"], "status": "crash", "reason": f"{type(e).__name__}: {e}"}
             rows.append(r)
             f.write(json.dumps(r) + "\n")

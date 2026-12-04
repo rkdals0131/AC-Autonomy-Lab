@@ -461,8 +461,6 @@ class MpcDriver:
             prefetch_spare(self.sol.cfg)   # a spare for the watchdog (loads in the background; prepare() waits)
         self.revivals = 0
         self.prepared: dict = {}
-        # privileged teacher (DynEnv only, policy distillation, docs/10 section 16): a callable -> the plant's true grip
-        # scale over this model's, used instead of the grip posterior (with the raw GT observation, no estimator)
         self.mu_truth = None
         self.reset()
 
@@ -989,7 +987,7 @@ class MpcDriver:
             self.sol.set_model(self.st, self.limits, self.cfg)
         x0, s_abs = self.x0_from(o)
         self._observe(x0)
-        if self.mu_truth is not None:
+        if self.mu_truth is not None:      # EXT(DynEnv): the plant's true grip; no real car can measure it
             self.grip = float(np.clip(self.mu_truth(), MU_MIN, MU_MAX))
             self.post = [self.grip, 0.0, 0.0]
         elif float(self.params["mpc_grip_bayes"]) > 0:
