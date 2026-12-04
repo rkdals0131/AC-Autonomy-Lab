@@ -370,7 +370,7 @@ GT odom + /ac/wheels/state + /ac/vehicle/state ─▶ 센서 에뮬레이터(rea
 - **노드 입력:** odom, 휠, 차량 상태를 header stamp로 버퍼링해 stamp 순서로 처리합니다. 한 프레임은 그 프레임의 휠과 IMU 표본이 다 오거나, 어떤 입력이든 `--wait-ms`(기본 50 ms)만큼 새것이 오면 처리합니다(8.4). IMU는 언제나 측정된 차체 운동(게임: `/ac/vehicle/state`의 가속도·yaw rate, 실차: IMU 드라이버)이고 자세 차이로 만들지 않습니다. 텔레포트(차가 달릴 수 있는 것보다 멀리 움직임)나 시계 되감김에서만 새 주행을 시작합니다.
 - **좌표 규약:** 추정은 GT odom과 같은 frame, 같은 규약(위치 = base_link = 뒷차축, twist.linear.y는 obs_vy_ref 지점)으로 나갑니다. 주행 좌표계는 출발 자세에서 시작합니다(텔레포트할 때마다 새 주행).
 - **소비자:** 모두 odom 토픽을 인자로 받고 기본값은 GT입니다.
-  - `drive.py --odom /ac/estimation/odom --wheel-cal <cal.json>`: 주행기가 보는 상태는 추정입니다. 슬립비는 휠속도와 추정 vx로 계산하고(보정 반경 사용), 슬립각과 하중은 주지 않습니다(None). 타이머와 콘 판정은 계속 GT입니다.
+  - `drive.py --odom /ac/estimation/odom --wheel-cal <cal.json>`: 주행기가 보는 상태는 추정입니다. 슬립비는 휠속도, 추정 vx와 그 σ, 보정 반경으로 계산하고(`--slip measured`, 기본값; `--est-model`을 주면 그 모델의 반경 × 보정; 추정 오차만큼의 여백을 둠, docs/10 §14), 슬립각과 하중은 주지 않습니다(None). 노드는 `twist.covariance`에 u, v 공분산을 냅니다. 타이머와 콘 판정은 계속 GT입니다.
   - `perception_course.py --odom ...`: 맵을 같은 추정 자세로 만듭니다. 콘 토픽은 best effort로 구독합니다(relay의 `/ac/sensing/cones`가 센서 QoS로 나가므로 reliable 구독은 아무것도 받지 못함). 위치추정 노드도 같습니다. 코스 토픽은 `ac_msgs/CourseEstimate`이고 옛 설치에서는 JSON입니다(`--transport auto`).
   - 실차(`--platform realcar`)에는 GT가 없으므로 `--odom`이 프레임 시계이자 상태입니다. 게임에서 `--odom`이 GT가 아니면 GT가 프레임 시계와 판정(타이머, 콘)으로 남고, 추정은 주행기의 관측(`observe`)으로만 들어갑니다.
   - `bench.py`: `fusion` 조건(`fusion gnss`, `fusion cones x2`, ...)과 `fusion` suite.

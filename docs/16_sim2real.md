@@ -99,7 +99,7 @@ AS 상태 기계 결과(2026-12-04, 계약 v2, `--scenario`별, 시각은 bringu
 - `ros_env`의 `/ac/sim/command`·`/ac/sim/command_result`(텔레포트 리셋): `--platform ac`에서만. realcar는 정지 대기 후 arm.
 - `perception_node --source front`의 깊이 영상(`/ac/camera/<name>/depth/image_raw`): 게임 렌더. 실차는 `--source lidar`.
 - `/ac/sensors/config`(차량 블록·센서 장착): 계약 표에 넣음. 실차 car_bridge가 내거나, 스택 노드에 `--vehicle <파일>`.
-- 남은 것: MPC의 TC는 `slip_ratio`를 읽는데 실차는 NaN이라 꺼집니다(휠 속도 기반 슬립 추정 필요, 미해결).
+- MPC의 TC는 `slip_ratio`를 읽는데 실차는 NaN입니다. 휠속도 + 추정 vx + 보정 반경으로 만든 측정 슬립비(`slipmeas.py`, docs/10 §14)를 씁니다. 실차와 추정 odom에서는 기본값이 `--slip measured`입니다.
 
 - 시간: 모든 stamp는 하나의 시계(PTP 또는 차량 컴퓨터 시계). 센서 stamp는 측정 시각, 명령은 발행 시각. `latency.py`와 같은 방식으로 명령 → 바퀴각 응답 지연을 잽니다.
 - 녹화: MCAP + zstd_fast(기존 녹화기 설정 그대로).
@@ -172,6 +172,7 @@ AS 노드 자체가 죽으면 `AsState`가 끊기고, 드라이버는 0.5 s 뒤 
 | 속도 그립(`mu_y_v2`) | 없음 | AC 타이어 가열의 대리 변수 | 실차에서 0으로 시작, 큰 원 데이터가 있으면 다시 맞춤 |
 | 액추에이터 | 없음(AC 조향·페달은 이상적) | EPS 지연·변화율·백래시, 인버터 토크 응답, 브레이크 유압 | `actuator.py` 프로파일(docs/14): 게임 앞에 가상으로 넣어 개발, 실차 ident로 교체 |
 | 지연 | 측정 방법(docs/07 §7) | AC 1 프레임 + relay. 실차: 센서 + 계산 + CAN + 액추에이터 | 실차에서 `latency` 방식 재측정, DR에 +0–2 프레임 |
+| 트랙션 컨트롤 슬립비 | TC 규칙(`mpc_tc_slip`), 측정 슬립비의 식과 여백(`slipmeas.py`: 휠속도 4 + 추정 vx와 그 σ + 보정 반경 + IMU ax; 여백 = 3σ + ax × 한 프레임) | 게임의 슬립 채널(실차는 NaN). 휠속도 센서 잡음, 휠과 속도 추정의 시각 차이, 회전반경 | `--slip measured`(실차·추정 odom의 기본값). 실차에서 휠속도 잡음과 센서 시각 차이를 재서 `SlipConfig`(σ_ω, τ)를 바꿈. DynEnv와 게임 Accel에서 잘못된 개입 0, 게임 슬립 TC 대비 +1 % 안(docs/10 §14) |
 | 상태 추정 | 추정기 구조, 잡음 모델, 위치추정 노드(`localization.py`: IMU + 휠 + 조향 + 콘 랜드마크, 선택 GNSS; 입력을 stamp 순서로 버퍼링, `/ac/estimation/odom`을 GT odom 규약으로 냄) | GT 없음: IMU 바이어스, 휠 슬립, 유효 회전반경(공칭과 수 % 차이), GNSS 오차 | 출발선 정지 중 자이로 바이어스 보정, 회전반경 1회 보정(`localization.py calibrate`), realcar.NOISE와 `SENSORS`를 실측 산포로 교체. 에뮬레이터 자리에 실제 센서 드라이버. RTK는 두 종목에 불필요(docs/07 §8) |
 | 인식 | `/ac/sensing/cones` 인터페이스, 현실성 모델 형식 | AC 렌더 영상(조명·질감·렌즈 왜곡), LiDAR 합성 점군 | 영상에서 학습한 모델은 옮기지 않음. 검출기 출력 통계(거리별 검출률·잡음·색 오류)를 실차에서 재서 cone_detector 프리셋을 보정 |
 | 노면 | 평탄, 균일 그립 | 경사, 요철, 먼지, 젖음, 콘 위치 오차 | 강건 DR(그립 ±, 코스 잡음), 실차 첫 주행은 건조 노면만 |
