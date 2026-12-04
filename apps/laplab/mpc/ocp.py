@@ -54,7 +54,8 @@ from mpc.model_st import ST_NAMES, StParams, casadi_ops, st_terms  # noqa: E402
 STAGE_NAMES = ["kappa0", "dkappa", "s_hat", "c_corr", "hw_corr", "v_ref", "lam", "alim_f", "alim_r", "p_drive"]
 DIST_NAMES = ["dax", "day", "dr"]       # disturbance accelerations (offset-free tracking), constant over the horizon
 LAG_NAMES = ["w_lag", "k_lag"]          # steering lag (A4): weight 0/1 of the lagged wheel angle, 1 / time constant
-P_NAMES = ST_NAMES + STAGE_NAMES + DIST_NAMES + LAG_NAMES
+SAT_NAMES = ["w_fxsat"]                 # friction-limited longitudinal force (recovery): weight 0/1
+P_NAMES = ST_NAMES + STAGE_NAMES + DIST_NAMES + LAG_NAMES + SAT_NAMES
 NX, NU = 9, 2
 IX = {k: i for i, k in enumerate(["s", "n", "mu", "vx", "vy", "r", "delta", "Fx", "delta_a"])}
 LAG_OFF = (0.0, 20.0)                   # w_lag, k_lag without a lag (delta_a integrates harmlessly)
@@ -127,6 +128,7 @@ class MpcConfig:
 def structure_hash(cfg: MpcConfig) -> str:
     import acados_template
     src = inspect.getsource(st_terms) + inspect.getsource(model_st.smax) + inspect.getsource(model_st.mf)
+    src += inspect.getsource(model_st.softclip)
     src += inspect.getsource(build_ocp)
     blob = json.dumps({"cfg": cfg.structure(), "src": src, "v": FORMULATION_VERSION, "P": P_NAMES,
                        "acados": getattr(acados_template, "__version__", "")}, sort_keys=True)
@@ -139,7 +141,7 @@ def placeholder_params() -> np.ndarray:
     st = model_st.initial_st(default_params())
     stage = {"kappa0": 0.0, "dkappa": 0.0, "s_hat": 0.0, "c_corr": 0.0, "hw_corr": 2.0, "v_ref": 10.0, "lam": 0.9,
              "alim_f": 0.15, "alim_r": 0.15, "p_drive": 60000.0}
-    return np.concatenate([st.vector(), [stage[k] for k in STAGE_NAMES], np.zeros(len(DIST_NAMES)), LAG_OFF])
+    return np.concatenate([st.vector(), [stage[k] for k in STAGE_NAMES], np.zeros(len(DIST_NAMES)), LAG_OFF, [0.0]])
 
 
 def build_ocp(cfg: MpcConfig, name: str, export_dir: Path):
@@ -356,7 +358,10 @@ class MpcSolver:
         self.veh = None
         self.dist = np.zeros(len(DIST_NAMES))
         self.lag = np.array(LAG_OFF)      # (w_lag, k_lag), runtime (driver: mpc_steer_tau)
+        self.fxsat = 0.0                  # w_fxsat, runtime (driver: mpc_recover)
         self.grip = 1.0                   # friction scale on the fitted model (online grip estimate)
+        self.lim_nodes = None             # (N+1, 4) per-node [lam, alim_f, alim_r, p_drive] (driver: recovery
+        #                                   funnel); None: set_model's limits at every node
         self.dead = False                 # not usable any more: a guarded solve did not return in time (hung) or a
         self.hung = False                 # NaN QP retired it (the call after one has hung HPIPM)
         self._job = None
@@ -396,6 +401,8 @@ class MpcSolver:
         """Vehicle parameters, bounds and (with cfg) weights; call when they change, not per frame."""
         if cfg is not None:
             self._apply_weights(cfg)
+        self.lim_nodes = None
+        self.fxsat = 0.0
         self.veh = st.vector()
         self._mu_cols = [ST_NAMES.index(k) for k in ("mu_y_f", "mu_y_r", "mu_x_f", "mu_x_r")]
         self.lim = lim
@@ -414,9 +421,10 @@ class MpcSolver:
             P[:, self._mu_cols] *= self.grip
         P[:, len(ST_NAMES):len(ST_NAMES) + 6] = stage
         n0 = len(ST_NAMES) + 6
-        P[:, n0:n0 + 4] = self._lim_stage
+        P[:, n0:n0 + 4] = self._lim_stage if self.lim_nodes is None else self.lim_nodes
         P[:, n0 + 4:n0 + 4 + len(DIST_NAMES)] = self.dist
-        P[:, n0 + 4 + len(DIST_NAMES):] = self.lag
+        P[:, n0 + 4 + len(DIST_NAMES):n0 + 4 + len(DIST_NAMES) + len(LAG_NAMES)] = self.lag
+        P[:, -1] = self.fxsat
         return P
 
     # ------------------------------------------------------------------ solve

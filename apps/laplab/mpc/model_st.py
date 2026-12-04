@@ -76,6 +76,12 @@ def smax(M, a, b, eps: float = 1e-2):
     return 0.5 * (a + b + M.sqrt((a - b) * (a - b) + eps * eps))
 
 
+def softclip(M, z):
+    """Smooth saturation of z at +-1: z / (1 + z^6)^(1/6) (within 0.3 % of z for |z| <= 0.5)."""
+    z2 = z * z
+    return z / M.pow(1.0 + z2 * z2 * z2, 1.0 / 6.0)
+
+
 def mf(M, s, B, C, E):
     bs = B * s
     return M.sin(C * M.atan(bs - E * (bs - M.atan(bs))))
@@ -95,6 +101,13 @@ def st_terms(x, u, P, kappa, M=NP) -> dict:
     vxs = smax(M, vx, 1.0, 0.1)
     drag = P["c_drag"] * vx * vx + P["f_res"]
     ax = (Fx - drag) / m
+    sat = "w_fxsat" in P
+    if sat:
+        # friction-limited longitudinal force (recovery, docs/10 section 15): the demand Fx is not what the tyres
+        # can give. The acceleration that moves the load is capped at the static friction of the car and each
+        # axle's force at its friction (below); weight w_fxsat (0 = the demand as before, the same expressions)
+        ax_lim = (P["mu_x_f"] * P["fz0_f"] + P["mu_x_r"] * P["fz0_r"]) / m
+        ax = ax + P["w_fxsat"] * (ax_lim * softclip(M, ax / ax_lim) - ax)
     fzf = smax(M, P["fz0_f"] + P["kax_f"] * ax + P["kv2_f"] * vx * vx, 0.1 * P["fz0_f"], 20.0)
     fzr = smax(M, P["fz0_r"] + P["kax_r"] * ax + P["kv2_r"] * vx * vx, 0.1 * P["fz0_r"], 20.0)
     alpha_f = delta - M.atan((vy + lf * r) / vxs)
@@ -113,13 +126,19 @@ def st_terms(x, u, P, kappa, M=NP) -> dict:
         dy = P[f"mu_y_{ax_}"] * fz * M.pow(rel, P[f"ls_y_{ax_}"] - 1.0) * (1.0 - P[f"klt_{ax_}"] * lt) * gv
         dx = P[f"mu_x_{ax_}"] * fz * M.pow(rel, P[f"ls_x_{ax_}"] - 1.0)
         fy0 = dy * mf(M, alpha / P[f"apk_{ax_}"], P[f"B_{ax_}"], P[f"C_{ax_}"], P[f"E_{ax_}"])
+        rho_d = fx / dx                   # the demand's share of the axle friction
+        if sat:
+            fx = fx + P["w_fxsat"] * (dx * softclip(M, rho_d) - fx)
+            out[f"fx_{ax_}"] = fx
         rho = fx / dx
         red = M.sqrt(smax(M, 1.0 - rho * rho, 0.02, 0.02))
         fy = fy0 * red
         out[f"dy_{ax_}"], out[f"dx_{ax_}"], out[f"fy_{ax_}"], out[f"rho_{ax_}"] = dy, dx, fy, rho
-        # friction ellipse use of the axle (1 = at the peak)
-        out[f"ell_{ax_}"] = rho * rho + (fy / dy) * (fy / dy)
+        # friction ellipse use of the axle (1 = at the peak), of the demand: a demand past the friction (which the
+        # saturated force no longer shows) stays visible to the constraint
+        out[f"ell_{ax_}"] = rho_d * rho_d + (fy / dy) * (fy / dy)
     fyf, fyr = out["fy_f"], out["fy_r"]
+    fxf, fxr = out["fx_f"], out["fx_r"]
     cd, sd = M.cos(delta), M.sin(delta)
     sdot = (vx * M.cos(mu) - vy * M.sin(mu)) / (1.0 - n * kappa)
     out["xdot"] = [
