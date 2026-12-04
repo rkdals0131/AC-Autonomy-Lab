@@ -670,7 +670,7 @@ def _run(args, cands, ros: bool) -> int:
                 if hasattr(e, "frames_skipped"):
                     res["frames_skipped"] = e.frames_skipped - fs0
                 if viz is not None:
-                    res["viz"] = viz.stats()
+                    res["viz"] = viz.stats(e)
                 if prep:
                     res["prepare"] = prep
                 if getattr(e, "cmd_gaps", None) is not None:

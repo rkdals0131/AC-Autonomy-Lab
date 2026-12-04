@@ -272,6 +272,15 @@ class DriveVizOnTheMock(unittest.TestCase):
         self.assertLess(vs["mean_ms"], 0.5, vs)                 # added per frame, on average
         self.assertLess(vs["debug_frames_p99_ms"], 1.0, vs)     # the debug message alone
         self.assertLessEqual(miss_on, miss_off, (miss_on, miss_off))
+        # the loop runs without automatic garbage collection (lowprio.LoopGC): the messages are reused, so the
+        # publishing leaves next to nothing for the young collection and needs no extra collections
+        self.assertLess(vs["young_objs_per_frame"][0], 10.0, vs)
+        self.assertLessEqual(gaps[0]["young_gc"], gaps[1]["young_gc"] + 5, gaps)
+        # AcRosEnv's sections: the publishing sits in the after_send slot ("send"), never before the command
+        self.assertGreater(vs["share_of_send"], 0.3, vs)
+        self.assertLess(gaps[0]["sections_ms"]["send"][1], gaps[1]["sections_ms"]["send"][1] + 5.0, gaps)
+        # late commands (> 50 ms after the one before): one may come from the machine's load in either run
+        self.assertLessEqual(len(gaps[0]["late"]), len(gaps[1]["late"]) + 1, gaps)
 
 if __name__ == "__main__":
     unittest.main()

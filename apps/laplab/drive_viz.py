@@ -2,7 +2,9 @@
 
     viz = DriveViz(env.node)       # drive.py --env ros (AcRosEnv's node); --viz off: none
     viz.episode(sd, timer)         # before the arm: the reference path (latched)
-    hook = viz.after(sd.flush_shadows)   # drive.after_send(env, hook): after each command is out, shadows first
+    viz.frame()                    # drive.py's after_send slot: after each command is out, after the shadows and
+                                   # before the young collection (lowprio.LoopGC.tick) takes the frame's garbage
+    viz.stats(env)                 # per episode, next to AcRosEnv's loop sections
     viz.close()
 
 Topics (frame_id: the pose input's frame, the game's "world"):
@@ -17,11 +19,13 @@ Topics (frame_id: the pose input's frame, the game's "world"):
   points), latched; sent again when the driver's path changed (perception refits) by more than REF_MOVE_M.
 The publishing runs in the drive loop's thread after the command is out, while the next frame is in flight (no
 thread: a second Python thread would contend for the GIL with the solver call); its wall time is the next message's
-pub_ms and stats() (per episode). A garbage collection of the drive process can start inside it (its allocations
-are the loop's last of the frame); stats() reports the collection time inside the publishing (docs/20 section 4).
+pub_ms and stats() (per episode, with AcRosEnv's "send" section that contains it). The automatic garbage collector
+is off while the loop drives (lowprio.LoopGC): the messages are built once and filled in place, so a frame leaves
+next to nothing for the young collection (stats(): young_objs_per_frame).
 """
 from __future__ import annotations
 
+import gc
 import math
 import time
 
@@ -116,6 +120,14 @@ def event_phase(timer, stopping: bool) -> str:
     return str(st)
 
 
+def _stamp(t: float) -> tuple[int, int]:
+    """(sec, nanosec) of a time in s; (0, 0) when not finite."""
+    if not (math.isfinite(t) and t >= 0.0):
+        return 0, 0
+    ns = int(round(t * 1e9))
+    return ns // 1_000_000_000, ns % 1_000_000_000
+
+
 def _f(v) -> float:
     try:
         return float(v)
@@ -149,21 +161,12 @@ class DriveViz:
         self.last_o = None         # the observation of the last frame shown
         self.ms: list[float] = []
         self.kinds: list[bool] = []   # per frame: the plan went out too
-        # Python's garbage collections, for the tail of stats(): any allocation can start one, and the plan's points
-        # are this loop's largest allocation burst
-        import gc
-        self._gc = [0.0, None]        # collection ms so far, start of the running one
-        self.gc_in_viz_ms = 0.0
-        self.max_at = None
-
-        def on_gc(phase, info, g=self._gc):
-            if phase == "start":
-                g[1] = time.perf_counter()
-            elif g[1] is not None:
-                g[0] += (time.perf_counter() - g[1]) * 1e3
-                g[1] = None
-        self._on_gc = on_gc
-        gc.callbacks.append(on_gc)
+        self.young: list[int] = []    # per frame: objects the publishing left to the young collection (net)
+        self.max_at = None            # the slowest frame
+        # built once, filled in place every frame (publish() serializes at once): no per-frame message garbage
+        self._dbg = self.M() if self.M is not None else None
+        self._plan_mk = self._marker("mpc_plan", (0.1, 0.9, 0.2, 1.0), 0.15)
+        self._plan_pts: list = []
         self.last_ms = NAN
         self.plan_live = False
         self.sent = {"debug": 0, "plan": 0, "plan_delete": 0, "ref": 0}
@@ -175,17 +178,26 @@ class DriveViz:
         if frame_id:
             self.frame_id = frame_id
         self.source, self.ctrl = find_controller(sd)
-        self.ms, self.kinds, self.last_ms, self.k, self.max_at, self.gc_in_viz_ms = [], [], NAN, 0, None, 0.0
+        self.ms, self.kinds, self.young, self.last_ms, self.k, self.max_at = [], [], [], NAN, 0, None
         self.ref_id, self.ref_xy, self.last_o = None, None, None
         self.sent = dict.fromkeys(self.sent, 0)
         self._ref()
 
-    def stats(self) -> dict | None:
+    def stats(self, env=None) -> dict | None:
         """Wall time of the publishing per frame this episode (ms): mean, p50 / p99 / max (all frames, the frames
-        with a plan, the debug-only frames), the slowest frame (max_at: its t and the garbage collection inside it)
-        and the collections that ran inside the publishing (gc_in_viz_ms); sent counts."""
+        with a plan, the debug-only frames), the slowest frame (max_at); the objects a frame left to the young
+        collection (young_objs_per_frame: mean, max); with env (AcRosEnv): its "send" section, the whole after_send
+        slot that contains the publishing (shadows + this + the young collection), p50 / p99 / max ms, and this
+        publishing's share of it; sent counts."""
         if not self.ms:
             return None
+        send = {}
+        lf = getattr(env, "loop_frames", None)
+        if lf:
+            a = sorted(f[1] * 1e3 for f in lf)
+            q = lambda p: round(a[min(len(a) - 1, int(p * (len(a) - 1)))], 3)  # noqa: E731
+            send = {"send_section_ms": [q(0.5), q(0.99), round(a[-1], 3)],
+                    "share_of_send": round(sum(self.ms) / max(sum(a), 1e-9), 3)}
 
         def qs(v, pre=""):
             a = sorted(v)
@@ -196,14 +208,11 @@ class DriveViz:
         plan = [m for m, k in zip(self.ms, self.kinds) if k]
         only = [m for m, k in zip(self.ms, self.kinds) if not k]
         return {"frames": len(self.ms), "mean_ms": round(sum(self.ms) / len(self.ms), 4), **qs(self.ms),
-                "max_at": self.max_at, "gc_in_viz_ms": round(self.gc_in_viz_ms, 3),
-                **qs(plan, "plan_frames_"), **qs(only, "debug_frames_"),
+                "max_at": self.max_at, **qs(plan, "plan_frames_"), **qs(only, "debug_frames_"),
+                "young_objs_per_frame": [round(sum(self.young) / len(self.young), 1), max(self.young)], **send,
                 "debug_on": self.pub_dbg is not None, **self.sent}
 
     def close(self) -> None:
-        import gc
-        if self._on_gc in gc.callbacks:
-            gc.callbacks.remove(self._on_gc)
         for p in (self.pub_dbg, self.pub_plan, self.pub_ref):
             if p is not None:
                 try:
@@ -213,13 +222,6 @@ class DriveViz:
         self.pub_dbg = self.pub_plan = self.pub_ref = None
 
     # ------------------------------------------------------------------ per frame
-    def after(self, first):
-        """The env's after_send hook: first() (drive.py: the shadows), then this frame."""
-        def hook():
-            first()
-            self.frame()
-        return hook
-
     def frame(self) -> None:
         """One controller frame (after the command is out): debug every frame, the plan every plan_every frames, the
         reference again when the path changed. Never raises into the drive loop."""
@@ -230,12 +232,12 @@ class DriveViz:
         if o is not None and o is self.last_o:
             return            # a step without a new act (the episode's final brake hold): nothing new to show
         self.last_o = o
-        w0, gc0 = time.perf_counter(), self._gc[0]
+        w0, n0 = time.perf_counter(), gc.get_count()[0]
         plan_frame = False
         try:
             log = sd.log
             t = _f(log.get("t", getattr(o, "t", NAN)))
-            stamp = self._stamp(t)
+            stamp = _stamp(t)
             if self.pub_dbg is not None:
                 self.pub_dbg.publish(self._debug(log, sd, stamp))
                 self.sent["debug"] += 1
@@ -251,26 +253,18 @@ class DriveViz:
                 self._warned = True
                 self.node.get_logger().warning(f"drive_viz: {type(e).__name__}: {e} (further errors not shown)")
         self.last_ms = (time.perf_counter() - w0) * 1e3
-        self.gc_in_viz_ms += self._gc[0] - gc0
+        self.young.append(gc.get_count()[0] - n0)
         if self.max_at is None or self.last_ms > self.max_at["ms"]:
-            self.max_at = {"ms": round(self.last_ms, 3), "t": round(_f(getattr(o, "t", NAN)), 3),
-                           "gc_ms": round(self._gc[0] - gc0, 3), "frame": len(self.ms)}
+            self.max_at = {"ms": round(self.last_ms, 3), "t": round(_f(getattr(o, "t", NAN)), 3), "frame": len(self.ms)}
         self.ms.append(self.last_ms)
         self.kinds.append(plan_frame)
-
-    def _stamp(self, t: float):
-        from builtin_interfaces.msg import Time
-        st = Time()
-        if math.isfinite(t) and t >= 0.0:
-            ns = int(round(t * 1e9))
-            st.sec, st.nanosec = ns // 1_000_000_000, ns % 1_000_000_000
-        return st
 
     def _debug(self, log: dict, sd, stamp):
         pre = "" if self.source == "primary" else f"sh_{self.source.split(':', 1)[1]}_"
         g = lambda k: _f(log.get(pre + k, NAN))  # noqa: E731
-        m = self.M()
-        m.header.stamp, m.header.frame_id = stamp, self.frame_id
+        m = self._dbg
+        m.header.stamp.sec, m.header.stamp.nanosec = stamp
+        m.header.frame_id = self.frame_id
         m.source, m.driver = self.source, type(self.ctrl).__name__
         m.mode, m.why = str(log.get(pre + "mode", "")), str(log.get(pre + "why", ""))
         stop = bool(getattr(sd, "stop_mode", False))
@@ -279,6 +273,8 @@ class DriveViz:
         c = getattr(sd, "last_cmd", None)
         if c is not None:
             m.steer, m.throttle, m.brake = float(c.steer), float(c.throttle), float(c.brake)
+        else:
+            m.steer, m.throttle, m.brake = NAN, NAN, NAN
         for k in LOG_FLOATS:
             setattr(m, k, g(k))
         st, qi = g("status"), g("qp_iter")
@@ -296,10 +292,11 @@ class DriveViz:
         m.pub_ms = self.last_ms
         return m
 
-    def _marker(self, ns: str, stamp, rgba: tuple, width: float):
+    def _marker(self, ns: str, rgba: tuple, width: float, stamp=(0, 0)):
         Mk = self.Marker
         mk = Mk()
-        mk.header.stamp, mk.header.frame_id = stamp, self.frame_id
+        mk.header.stamp.sec, mk.header.stamp.nanosec = stamp
+        mk.header.frame_id = self.frame_id
         mk.ns, mk.id, mk.type, mk.action = ns, 0, Mk.LINE_STRIP, Mk.ADD
         mk.pose.orientation.w = 1.0
         mk.scale.x = width
@@ -314,7 +311,7 @@ class DriveViz:
         X, path = getattr(d, "X", None), getattr(d, "path", None)
         if not is_mpc(d) or X is None or path is None or log.get(pre + "mode") not in ("mpc", "recover"):
             if self.plan_live:
-                mk = self._marker("mpc_plan", stamp, (0.1, 0.9, 0.2, 1.0), 0.15)
+                mk = self._marker("mpc_plan", (0.1, 0.9, 0.2, 1.0), 0.15, stamp)
                 mk.action = self.Marker.DELETE
                 self.pub_plan.publish(mk)
                 self.sent["plan_delete"] += 1
@@ -323,9 +320,16 @@ class DriveViz:
         s0 = _f(log.get(pre + "s", NAN))
         if not math.isfinite(s0):
             return
-        mk = self._marker("mpc_plan", stamp, (0.1, 0.9, 0.2, 1.0), 0.15)
+        mk = self._plan_mk
+        mk.header.stamp.sec, mk.header.stamp.nanosec = stamp
+        mk.header.frame_id = self.frame_id
         xs, ys = path_points(path, s0 + X[:, 0], X[:, 1])
-        mk.points = [Point(x=x, y=y, z=0.05) for x, y in zip(xs.tolist(), ys.tolist())]
+        pts = self._plan_pts
+        if len(pts) != len(xs):
+            pts[:] = [Point(z=0.05) for _ in range(len(xs))]
+        for p, x, y in zip(pts, xs.tolist(), ys.tolist()):
+            p.x, p.y = x, y
+        mk.points = pts
         self.pub_plan.publish(mk)
         self.sent["plan"] += 1
         self.plan_live = True
@@ -362,7 +366,7 @@ class DriveViz:
         self.ref_id = id(path)
         if only_if_moved and self.ref_xy is not None and not self._moved(self.ref_xy[1], xy):
             return
-        mk = self._marker("ref_path", self._stamp(NAN), (0.2, 0.6, 1.0, 0.9), 0.08)
+        mk = self._marker("ref_path", (0.2, 0.6, 1.0, 0.9), 0.08)
         mk.points = [Point(x=x, y=y, z=0.02) for x, y in xy.tolist()]
         self.pub_ref.publish(mk)
         self.ref_xy = (s_k, xy)
