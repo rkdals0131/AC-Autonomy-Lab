@@ -315,8 +315,30 @@ def inner_driver(drv, depth: int = 10):
 
 
 # ----------------------------------------------------------------------------------------------- one run
+_BLAS_LIBS = {"win32": ("mkl_rt.3.dll", "mkl_rt.2.dll", "mkl_rt.dll"), "linux": ("libmkl_rt.so.2", "libmkl_rt.so")}
+
+
+def blas_one_thread() -> str:
+    """numpy's BLAS (MKL here) on one thread in this process. Its results depend on its thread count: the same run
+    gave another trace with OMP/MKL_NUM_THREADS=1, which a pytest process inherits from modules that set it at import
+    (lidar_deskew, perception_node) and passes to its pool workers (docs/10 section 15.10). The count can be changed
+    at run time (MKL's CBWR branch cannot). Returns the library pinned ('' if none was found)."""
+    import ctypes
+    for name in _BLAS_LIBS.get(sys.platform, ()):
+        try:
+            lib = ctypes.CDLL(name)
+        except OSError:
+            continue
+        lib.MKL_Set_Dynamic(0)
+        lib.MKL_Set_Num_Threads(1)
+        return name
+    return ""
+
+
 def run_one(job: dict) -> dict:
     """One scenario x controller x seed. job: scenario, ctrl, seed, plant (model path or ''), model (MPC nominal)."""
+    if not job.get("realtime"):
+        blas_one_thread()  # simulated timing: a run is a function of scenario and seed, so one BLAS thread too
     if "model" in job:     # '' = the synthetic model (a path that does not exist), not the default fitted one
         os.environ["LAPLAB_MPC_MODEL"] = job["model"] or "synthetic"
     import bench
@@ -361,6 +383,10 @@ def run_one(job: dict) -> dict:
             out["solve_ms_p50"] = round(float(np.percentile(sm, 50)), 3)
             out["solve_ms_p99"] = round(float(np.percentile(sm, 99)), 3)
             out["solve_ms_max"] = round(float(np.max(sm)), 3)
+        sim = [f["solve_ms_sim"] for f in frames if "solve_ms_sim" in f]
+        if sim:     # simulated timing: the latency the budget / deadline checks read (solve_ms_* stay the wall time)
+            out["solve_ms_sim_max"] = round(float(np.max(sim)), 3)
+        out["hangs"] = int(sum(f.get("why") == "hung" for f in frames))   # missed deadlines: simulated or real
         out["fallback_share_run"] = round(float(np.mean([f.get("fallback", 0) for f in frames
                                                          if f["mode"] not in ("launch", "stop")] or [0])), 4)
     if job.get("keep_trace"):

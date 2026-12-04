@@ -955,6 +955,10 @@ class MpcDriver:
         prepare() of a disarmed car."""
         if not self.own_solver or self.rearms >= int(float(self.params["mpc_rearm_max"])):
             return False
+        if self._sim_timing():
+            # simulated timing: the run must not depend on how far the spare's loader thread got on a loaded
+            # machine; waiting here costs no simulated time
+            prefetch_spare(self.sol.cfg)["done"].wait(self.SPARE_WAIT_S)
         sol = take_spare(self.sol.cfg)
         if sol is None:
             return False
@@ -1111,12 +1115,13 @@ class MpcDriver:
         return float(self.params.get("mpc_sim_timing", 0.0)) > 0.0
 
     SIM_HANG_S = 5.0                     # simulated timing: the watchdog only catches a call that never returns
+    SPARE_WAIT_S = 60.0                  # simulated timing: the longest wait for the spare after such a hang
 
     def _deadline(self) -> float:
         """The watchdog's wall-clock deadline (s) for a solve. With simulated timing the simulated latency is
         checked against mpc_deadline_s instead, and the watchdog keeps only SIM_HANG_S, a hundred times any solve
-        seen under load: it catches HPIPM stuck for good (seen once in the synthetic benchmark, ring_beta-5), which
-        is then retired as in the real-time path (what follows a real hang - the spare - is not deterministic)."""
+        seen under load: it catches HPIPM stuck for good (synthetic benchmark: ring_beta-5, and ring_throttle
+        mpc_old seed 1), which is then retired as in the real-time path; _rearm waits for the spare."""
         return self.SIM_HANG_S if self._sim_timing() else float(self.params["mpc_deadline_s"])
 
     FUNNEL_HEADROOM = 1.2                   # the measured excess x this at the first node (the slide may still grow)
