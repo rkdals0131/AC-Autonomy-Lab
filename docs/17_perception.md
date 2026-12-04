@@ -627,7 +627,7 @@ pixi run python apps/laplab/lidar_shadow.py live --sources deskew=/ac/perception
 pixi run python apps/laplab/lidar_shadow.py summarize <rows.jsonl>
 ```
 
-## 12. LiDAR 시각 편향의 원인과 수정, Accel 연결 (L3)
+## 12. LiDAR 시각 편향의 원인과 수정, Accel 연결
 
 §11.4의 "첫 세션만 −14 ms × 속도" 편향을 재현하고 원인을 찾아 고친 뒤, L20 콘 입력을 Accel에도 연결했습니다.
 
