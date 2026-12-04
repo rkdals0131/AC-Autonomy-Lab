@@ -95,7 +95,6 @@ class LocalizationNoiseTests(unittest.TestCase):
             self.assertAlmostEqual(getattr(s, k), getattr(o, k), places=9)
         self.assertEqual(s.slip_angle_deg, o.slip_angle_deg)
 
-    @pytest.mark.slow
     def test_timer_gets_truth_driver_gets_estimate(self):
         dyn = RecordingEnv(DynEnv())
         env = NoisyEnv(dyn, "high", seed=3)

@@ -77,7 +77,6 @@ class PredictionTests(unittest.TestCase):
         self.assertLess(errs["kin"][0], 0.2 * errs["none"][0])
         self.assertGreater(errs["none"][0], 0.5)                    # ~5 frames at ~13 m/s
 
-    @pytest.mark.slow
     def test_age_from_stamps_and_from_config(self):
         env = NoisyEnv(DynEnv(), LocNoise(latency_s=0.05, dropout_p=0.05, dropout_mean_frames=4.0), seed=2)
         est = StateEstimator(env.vehicle, env.env.params, EstimatorConfig(model="kin"))

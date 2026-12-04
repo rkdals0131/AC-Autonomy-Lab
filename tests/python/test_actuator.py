@@ -317,7 +317,6 @@ class HarnessTests(unittest.TestCase):
         ident = A.ActuatedDriver(ConstDriver(), profile({}))
         np.testing.assert_array_equal(drive(DynEnv(), ident), drive(DynEnv(), ConstDriver()))
 
-    @pytest.mark.slow
     def test_no_double_apply(self):
         """Profile wrapper = the real car's actuator; a model's own block is bypassed, so a DynEnv with the block
         and a DynEnv without it give the same run behind the same profile."""

@@ -167,6 +167,7 @@ class TestImitationDriver(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_TORCH, "torch / onnxruntime missing")
 class TestTraining(unittest.TestCase):
+    @pytest.mark.slow
     def test_train_export_parity(self):
         with tempfile.TemporaryDirectory() as d:
             root = synthetic_dataset(Path(d) / "ds")

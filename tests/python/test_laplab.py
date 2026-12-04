@@ -244,7 +244,6 @@ class SkidpadTests(unittest.TestCase):
         mid = np.searchsorted(r.s, end - 5.0)
         self.assertLess(float(fc[mid]), float(plain[mid]) - 0.05)                # inside the turn-in: slower
 
-    @pytest.mark.slow
     def test_clothoid_transitions_are_continuous(self):
         from skidpad import SkidpadCourse, SkidpadGeometry
         geo = SkidpadGeometry.standard()

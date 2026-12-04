@@ -80,7 +80,6 @@ def drive(p: dict, seconds: float, seed: int = 0) -> dict:
 
 
 class TestThermalModel(unittest.TestCase):
-    @pytest.mark.slow
     def test_disabled_block_is_bit_identical(self):
         p0 = base_params()
         p1 = copy.deepcopy(p0)

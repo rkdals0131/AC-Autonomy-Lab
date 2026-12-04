@@ -72,7 +72,6 @@ class TestCompatibility(unittest.TestCase):
                -0.01058476152418471]
         np.testing.assert_allclose(last, ref, rtol=0, atol=1e-7)
 
-    @pytest.mark.slow
     def test_neutral_v2_terms_identical(self):
         p1 = default_params()
         p2 = copy.deepcopy(p1)

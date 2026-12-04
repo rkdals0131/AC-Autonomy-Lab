@@ -51,7 +51,6 @@ class DynEnvTests(unittest.TestCase):
             self.assertAlmostEqual(last.yaw, 0.7, places=4)
             self.assertTrue(all(abs(k) < 1e-3 for k in last.slip_ratio))
 
-    @pytest.mark.slow
     def test_steady_circle_is_consistent(self):
         p = default_params()
         env = DynEnv(p)
