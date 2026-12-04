@@ -154,10 +154,11 @@ def export_x(net, path, mean, std, obs_source: str, groups, extra: dict | None =
     from policy.export import Normalized, _cpu
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     n_in = len(np.asarray(mean).reshape(-1))
-    base = n_in - group_width(groups)                 # the dataset's observation: 74 (v1/v2) or 76 (v3)
-    if base not in (C.obs_size(2), C.obs_size(3)):
+    base = n_in - group_width(groups)                 # the dataset's observation: 74 (v1/v2), 76 (v3), 92 (v4)
+    sizes = {C.obs_size(v): v for v in (2, 3, 4)}
+    if base not in sizes:
         raise ValueError(f"{n_in} inputs - {group_width(groups)} extras is not a contract observation")
-    bv = 3 if base == C.obs_size(3) else 2
+    bv = sizes[base]
     wrapper = Normalized(_cpu(net), mean, std).eval()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -201,7 +202,8 @@ class XPolicyDriver:
         self.sess = make_session(model_path)
         meta = dict(self.sess.get_modelmeta().custom_metadata_map)
         try:
-            self.base_version = 3 if int(meta.get("base_contract_version", "0")) >= 3 else 2
+            bv = int(meta.get("base_contract_version", "0"))
+            self.base_version = 4 if bv >= 4 else 3 if bv == 3 else 2
         except ValueError:
             self.base_version = 0
         if (meta.get("contract") != X_CONTRACT or not self.base_version

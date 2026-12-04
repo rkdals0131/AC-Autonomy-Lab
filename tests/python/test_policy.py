@@ -37,10 +37,11 @@ except ImportError:      # pragma: no cover
 
 
 def game_format(o: Obs, t_offset: float = 1234.5) -> Obs:
-    """The same state as the relay's Obs would carry it: another clock origin, no wheel signals, gear/rpm from
-    the vehicle state, plain floats from the message."""
+    """The same state as the relay's Obs would carry it: another clock origin, the wheel slip ratios (WheelState, as
+    plain floats; v4 reads them) but no slip angles or loads, gear/rpm from the vehicle state, plain floats."""
+    sr = None if o.slip_ratio is None else tuple(float(v) for v in o.slip_ratio)
     return Obs(t=o.t + t_offset, x=float(np.float64(o.x)), y=float(o.y), yaw=float(o.yaw), vx=float(o.vx),
-               vy=float(o.vy), yaw_rate=float(o.yaw_rate), gear=3, rpm=7000.0, slip_ratio=None, slip_angle_deg=None,
+               vy=float(o.vy), yaw_rate=float(o.yaw_rate), gear=3, rpm=7000.0, slip_ratio=sr, slip_angle_deg=None,
                wheel_load_n=None, stamp=None, steer_meas=o.steer_meas)
 
 
@@ -63,13 +64,16 @@ def drive_dyn(frames: int = 240):
 
 class ContractTests(unittest.TestCase):
     def test_layout(self):
-        self.assertEqual(C.OBS_SIZE, 76)
-        self.assertEqual((C.obs_size(1), C.obs_size(2), C.obs_size(3)), (74, 74, 76))
+        self.assertEqual(C.OBS_SIZE, 92)
+        self.assertEqual(tuple(C.obs_size(v) for v in (1, 2, 3, 4)), (74, 74, 76, 92))
         self.assertEqual(len(C.OBS_NAMES), C.OBS_SIZE)
-        self.assertEqual(C.OBS_NAMES[C.OBS_MEAS_AT:], ("steer_meas", "steer_meas_rate"))
+        self.assertEqual(C.OBS_NAMES[C.OBS_MEAS_AT:C.OBS_V4_AT], ("steer_meas", "steer_meas_rate"))
+        self.assertEqual(C.OBS_NAMES[C.OBS_V4_AT:C.OBS_V4_AT + 5], ("sr_fl", "sr_fr", "sr_rl", "sr_rr", "vy@-6"))
         self.assertEqual(C.obs_layout_hash(2), "b4f1433a9e7c")      # the v1/v2 layout as exported before v3
+        self.assertEqual(C.obs_layout_hash(3), "cb512676bf6a")      # the v3 layout as exported before v4
         self.assertEqual(C.obs_layout_hash(1), C.obs_layout_hash(2))
         self.assertNotEqual(C.obs_layout_hash(3), C.obs_layout_hash(2))
+        self.assertNotEqual(C.obs_layout_hash(4), C.obs_layout_hash(3))
         self.assertEqual(C.OBS_NAMES[C.OBS_PREVIEW_AT], "e_y@0")
         self.assertEqual(C.OBS_NAMES[C.OBS_EVENT_AT], "event_circuit")
         self.assertEqual(len(C.obs_layout_hash()), 12)
@@ -151,7 +155,7 @@ class ContractTests(unittest.TestCase):
         m = C.onnx_metadata(C.obs_source("st"), np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE))
         self.assertEqual(C.metadata_problems(m), [])
         self.assertEqual(C.estimator_spec_of(m), "st")
-        for k, v in (("contract_version", "4"), ("obs_size", "75"), ("preview_m", "0,5,10"), ("dt", "0.01"),
+        for k, v in (("contract_version", "5"), ("obs_size", "75"), ("preview_m", "0,5,10"), ("dt", "0.01"),
                      ("obs_layout", "deadbeef0000"), ("obs_source", "gt"), ("contract", "x")):
             with self.assertRaises(C.ContractError):
                 C.check_metadata({**m, k: v})
@@ -159,9 +163,16 @@ class ContractTests(unittest.TestCase):
             C.check_metadata({k: v for k, v in m.items() if k != "obs_mean"})
         with self.assertRaises(ValueError):
             C.obs_source("st+bogus")
-        # v3: 76 inputs and its own layout hash; a v2 header on a v3 model is rejected
+        # v4: 92 inputs and its own layout hash; a v3 header on a v4 model is rejected
         z, o = np.zeros(C.OBS_SIZE), np.ones(C.OBS_SIZE)
-        m3 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9)
+        m4 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9)
+        self.assertEqual((C.version_of(m4), m4["obs_size"], m4["obs_layout"]), (4, "92", C.obs_layout_hash(4)))
+        for k, v in (("obs_size", "76"), ("obs_layout", C.obs_layout_hash(3)), ("contract_version", "3")):
+            with self.assertRaises(C.ContractError):
+                C.check_metadata({**m4, k: v})
+        # v3: 76 inputs and its own layout hash; a v2 header on a v3 model is rejected
+        z, o = np.zeros(C.obs_size(3)), np.ones(C.obs_size(3))
+        m3 = C.onnx_metadata(C.obs_source("st"), z, o, act_steer_rate=1.9, version=3)
         self.assertEqual((C.version_of(m3), m3["obs_size"], m3["obs_layout"]), (3, "76", C.obs_layout_hash(3)))
         self.assertEqual(C.metadata_problems(m3, expect_version=3, expect_steer_rate=1.9), [])
         with self.assertRaises(ValueError):           # a v2 model has 74 inputs
@@ -202,7 +213,7 @@ class ContractTests(unittest.TestCase):
         meas = [0.0, 0.02, 0.05, 0.05, 0.03]
         for k, sm in enumerate(meas):
             o = Obs(t=10.0 + k * C.DT, x=x0, y=y0, yaw=0.1, vx=8.0, steer_meas=sm)
-            v3 = C.build_obs(o, trk, None, h)
+            v3 = C.build_obs(o, trk, None, h, version=3)
             self.assertEqual(v3.shape, (76,))
             self.assertAlmostEqual(float(v3[C.OBS_MEAS_AT]), sm, places=6)
             want = 0.0 if k == 0 else (sm - meas[k - 1]) / C.DT
@@ -231,6 +242,31 @@ class ContractTests(unittest.TestCase):
         seen = [env.step(Command(steer=0.4, throttle=0.2, brake=0.0, gear=1)).steer_meas for _ in range(4)]
         self.assertEqual(seen[0], 0.0 if env.steer_delay >= 1 else 0.4)
         self.assertAlmostEqual(seen[-1], 0.4)
+
+    def test_v4_wheel_slip_and_history(self):
+        """v4: inputs 76-79 are the wheel slip ratios of the Obs (missing: zeros, counted), 80-91 the (vy, r, ax, ay)
+        of 6 / 12 / 24 frames ago (the oldest frame before that, a repeated frame adds nothing); v3 = the first 76."""
+        trk = oval_track()
+        x0, y0 = trk.point_at(5.0)
+        h, h3 = C.ObsHistory(event="skidpad"), C.ObsHistory(event="skidpad")
+        vys = [0.01 * k for k in range(30)]
+        for k, vy in enumerate(vys):
+            o = Obs(t=3.0 + k * C.DT, x=x0, y=y0, yaw=0.1, vx=8.0, vy=vy, yaw_rate=0.2, steer_meas=0.1,
+                    slip_ratio=(0.01, 0.02, 0.05, 0.4 + k))
+            v = C.build_obs(o, trk, None, h)
+            self.assertTrue(np.array_equal(v[:76], C.build_obs(o, trk, None, h3, version=3)))
+            if k == 3:                                    # the history reaches back to the first frame only
+                self.assertAlmostEqual(float(v[C.OBS_V4_AT + 4]), vys[0], places=6)
+        self.assertEqual(v.shape, (92,))
+        np.testing.assert_allclose(v[C.OBS_V4_AT:C.OBS_V4_AT + 4], [0.01, 0.02, 0.05, 1.0], atol=1e-6)  # clipped
+        for j, lag in enumerate(C.HIST_LAGS):
+            self.assertAlmostEqual(float(v[C.OBS_V4_AT + 4 + 4 * j]), vys[-1 - lag], places=6)
+            self.assertAlmostEqual(float(v[C.OBS_V4_AT + 5 + 4 * j]), 0.2, places=6)
+        again = C.build_obs(o, trk, None, h)              # the same frame again: the history does not move
+        self.assertTrue(np.array_equal(again[C.OBS_V4_AT + 4:], v[C.OBS_V4_AT + 4:]))
+        self.assertEqual(h.sr_missing, 0)
+        C.build_obs(Obs(t=4.0, x=x0, y=y0, yaw=0.1, vx=8.0), trk, None, h)
+        self.assertEqual(h.sr_missing, 1)
 
 
 @unittest.skipUnless(HAVE_ORT, "torch / onnxruntime missing")
@@ -295,9 +331,9 @@ class OnnxTests(unittest.TestCase):
         self.assertTrue(X.parity(net2, p2, self.mean[:74], self.std[:74], verbose=False)["ok"])
         d1.act(Obs(t=0.0, x=0.0, y=0.0, yaw=0.0, vx=5.0))          # runs on 74 inputs
         d3 = PolicyDriver(self.path, trk, VehicleInfo())
-        self.assertEqual((d3.contract_version, d3.obs_size), (3, 76))
+        self.assertEqual((d3.contract_version, d3.obs_size), (4, 92))
         d3.act(Obs(t=0.0, x=0.0, y=0.0, yaw=0.0, vx=5.0))
-        self.assertEqual(d3.summary(), {"contract_version": 3, "steer_meas_missing": 1})
+        self.assertEqual(d3.summary(), {"contract_version": 4, "steer_meas_missing": 1, "slip_ratio_missing": 1})
         with self.assertRaises(C.ContractError):
             PolicyDriver(self.path, trk, VehicleInfo(), expect_version=2)
         with self.assertRaises(C.ContractError):

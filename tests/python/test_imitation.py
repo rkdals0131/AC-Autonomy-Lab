@@ -345,7 +345,7 @@ class TestStabilizers(unittest.TestCase):
             self.assertTrue(par["ok"])
             meta = C.read_onnx_metadata(path)
             self.assertEqual((meta["contract"], meta["contract_version"], meta[C.ACT_STEER_RATE_KEY], meta["obs_size"]),
-                             (C.CONTRACT, "3", "1.9", "76"))
+                             (C.CONTRACT, "4", "1.9", "92"))
             self.assertIn("policy.driver:make", K.student_spec(str(path), "name=t,driver=trim"))
             # a v2 dataset (74 inputs) still trains and exports a v2 model; v2 and v3 data never mix
             r2 = synthetic_dataset(Path(d) / "b", episodes=4, frames=40, version=2)

@@ -116,7 +116,18 @@ SIM_TIMING = {"mpc_sim_timing": 1.0}
 CTRLS = {"mpc_old": ("mpc.driver:make", {**REAL, "mpc_recover": 0.0}),
          "mpc_new": ("mpc.driver:make", {**REAL, "mpc_recover": 1.0, "mpc_abs": 1.0}),
          "mpc_abs": ("mpc.driver:make", {**REAL, "mpc_recover": 0.0, "mpc_abs": 1.0}),
-         "trim": ("trim", dict(REAL))}
+         "trim": ("trim", dict(REAL)),
+         # privileged teachers (policy distillation, docs/10 section 16; DynEnv only): mpc_new with the plant's true
+         # grip instead of the grip posterior. teacher: through the estimator like mpc_new (its input here is the
+         # plant's exact state: true vy, yaw rate, slip ratios; it only predicts over the actuator dead time);
+         # teacher_gt: the raw GT observation, no estimator
+         "teacher": ("mpc.driver:make", {**REAL, "mpc_recover": 1.0, "mpc_abs": 1.0}),
+         "teacher_gt": ("mpc.driver:make", {**REAL, "mpc_recover": 1.0, "mpc_abs": 1.0})}
+PRIVILEGED = {"teacher": "st", "teacher_gt": None}
+# the distilled student (policy/distill.py; job cand_model=<onnx>, est st): under the safety gate with the real-car MPC
+# (mpc_new) as its reference, or alone (student_raw, diagnosis only)
+CTRLS["student"] = ("policy.gate:make", dict(CTRLS["mpc_new"][1]))
+CTRLS["student_raw"] = ("policy.driver:make", {})
 
 
 # ----------------------------------------------------------------------------------------------- plant wrapper
@@ -352,30 +363,47 @@ def run_one(job: dict) -> dict:
     params = {**cparams, **({} if job.get("realtime") else SIM_TIMING), **sc.params, **job.get("params", {})}
     plant = load_params(job["plant"]) if job.get("plant") else None
     env = DynEnv(plant)
-    cand = bench.Candidate(name=str(job["ctrl"]), driver=drv_name, params=params, estimator="st",
+    priv = job["ctrl"] in PRIVILEGED if isinstance(job["ctrl"], str) else False
+    cand = bench.Candidate(name=str(job["ctrl"]), driver=drv_name, params=params,
+                           estimator=PRIVILEGED[job["ctrl"]] if priv else job.get("est", "st"), model=job.get("cand_model", ""),
                            transitions="clothoid" if sc.event == "skidpad" else "tangent")
     p0 = {**default_params(), **params}
     course = make_course("skidpad_std" if sc.event == "skidpad" else "accel_std", env.vehicle, event=sc.event,
                          **bench.course_options(cand))
     path = course.path(p0)
     est_model = load_params(job["model"]) if job.get("model") and Path(job["model"]).exists() else None
+    if job["ctrl"] == "student":       # the gate's reference: the real-car MPC; its prediction model: the car's
+        os.environ["LAPLAB_GATE_REF"] = "mpc"
+        os.environ["LAPLAB_GATE_MODEL"] = job["model"] if est_model is not None else "default"
     drv, _ = bench.driver_stack(cand, path, env.vehicle, p0, course, est_model)
     seed = int(job.get("seed", 0))
     s_inj = sc.s_inj + float(np.random.default_rng(seed).uniform(0.0, 10.0)) if sc.s_inj > 0 else 0.0
     pe = PerturbEnv(env, path, sc, s_inj)
+    if priv:        # the plant's surface grip (patch, launch surface) over its own nominal = the MPC model's
+        inner_driver(drv).mu_truth = lambda: float(pe.env.model.grip) / pe.grip0
     w0 = time.time()
     try:
         res = run_episode(pe, drv, course.make_timer(path), course.start_pose(path), EpisodeConfig(traj_hz=0.0))
     except Interrupted as e:
         res = {"status": "interrupted", "reason": e.reason}
     inner = inner_driver(drv)
-    frames = getattr(inner, "frames", None)
+    gate = inner.gate_summary() if hasattr(inner, "gate_summary") else None
+    frames = None if gate is not None else getattr(inner, "frames", None)
     out = {"scenario": sc.name, "ctrl": job["ctrl"] if isinstance(job["ctrl"], str) else "custom", "seed": seed,
            "s_inj": round(s_inj, 2), "t_inj": pe.t_inj, "status": res.get("status"), "reason": res.get("reason"),
            "cones": len(res.get("cones_hit", []) or []), "record_s": res.get("record_s"), "cost": res.get("cost"),
            "wall_s": round(time.time() - w0, 1)}
     out.update(metrics(pe.trace, pe.t_inj, frames))
-    if frames is None and pe.t_inj is not None:
+    if gate is not None:               # the gated student: who drove (policy weight) in the window, the gate's counts
+        t0 = pe.t_inj if pe.t_inj is not None else -1e9
+        win = [(w, ok) for t, w, ok in inner.trace if t0 <= t <= t0 + WINDOW_S]
+        share = float(np.mean([w for w, _ in win])) if win else 0.0
+        out["drove"] = {"policy": round(share, 3), "ref": round(1.0 - share, 3)}
+        out["gate"] = {**gate, "policy_share_win": round(share, 3),
+                       "fail_share_win": round(float(np.mean([not ok for _, ok in win])), 3) if win else 0.0}
+    elif frames is None and str(job["ctrl"]).startswith("student"):
+        out["drove"] = {"policy": 1.0}
+    elif frames is None and pe.t_inj is not None:
         out["drove"], out["fallback_share"] = {"trim": 1.0}, 1.0     # the trim driver alone
     if frames:
         sm = [f["solve_ms"] for f in frames if f.get("solve_ms", 0) > 0]
@@ -408,7 +436,8 @@ def cmd_run(a) -> int:
     model = a.model if a.model is not None else _default_model()
     plant = a.plant if a.plant is not None else model
     scs = list(scenarios()) if a.scenarios == "all" else a.scenarios.split(",")
-    jobs = [{"scenario": s, "ctrl": c, "seed": k, "plant": plant, "model": model, "realtime": a.realtime}
+    jobs = [{"scenario": s, "ctrl": c, "seed": k, "plant": plant, "model": model, "realtime": a.realtime,
+             **({"cand_model": a.student} if c.startswith("student") else {})}
             for s in scs for c in a.ctrl.split(",") for k in range(a.seeds)
             if not (s.endswith("_nominal") and k > 0)]
     out = OUT_DIR / a.out
@@ -428,6 +457,7 @@ def cmd_run(a) -> int:
                   f"bmax={r.get('beta_max_deg')} dev={r.get('dev_max_m')} spin={r.get('spin')} "
                   f"cones={r.get('cones')} drove={r.get('drove')}", flush=True)
     meta = {"model": model, "plant": plant, "ctrls": {k: CTRLS[k] for k in a.ctrl.split(",")}, "realtime": a.realtime,
+            "student": a.student,
             "thresholds": {"beta_ok_deg": BETA_OK_DEG, "r_band_g": R_BAND_G, "hold_s": HOLD_S,
                            "spin_beta_deg": SPIN_BETA_DEG, "spin_head_deg": SPIN_HEAD_DEG, "window_s": WINDOW_S}}
     (out / "results.json").write_text(json.dumps({"meta": meta, "rows": rows}, indent=1), encoding="utf-8")
@@ -612,6 +642,7 @@ def main(argv=None) -> int:
     r.add_argument("--out", default="recovery")
     r.add_argument("--model", default=None, help="MPC nominal model JSON (default: mpc.driver's; '' synthetic)")
     r.add_argument("--plant", default=None, help="plant model JSON (default: the MPC's nominal; '' synthetic)")
+    r.add_argument("--student", default="", help="ONNX of the distilled student (ctrl student / student_raw)")
     r.add_argument("--realtime", action="store_true",
                    help="the MPC's solve budget and watchdog on the wall clock (default: simulated, deterministic)")
     g = sub.add_parser("game", help="the beta scenarios in the game (relay running; takes the game lock)")

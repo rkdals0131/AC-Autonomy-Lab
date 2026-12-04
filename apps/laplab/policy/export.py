@@ -87,7 +87,7 @@ def export(net: nn.Module, path, mean, std, obs_source: str, extra: dict | None 
 
 
 def random_obs(n: int, rng: np.random.Generator, size: int = C.OBS_SIZE) -> np.ndarray:
-    """Observations in the contract's value ranges (for parity checks); size 74: the v1/v2 layout."""
+    """Observations in the contract's value ranges (for parity checks); size 74 / 76: the v1/v2 / v3 layout."""
     x = np.zeros((n, C.OBS_SIZE), dtype=np.float32)
     x[:, 0] = rng.uniform(0.0, 30.0, n)
     x[:, 1:5] = rng.normal(0.0, [0.5, 0.6, 3.0, 8.0], (n, 4))
@@ -101,6 +101,8 @@ def random_obs(n: int, rng: np.random.Generator, size: int = C.OBS_SIZE) -> np.n
     x[np.arange(n), C.OBS_EVENT_AT + rng.integers(0, len(C.EVENTS), n)] = 1.0
     x[:, C.OBS_MEAS_AT] = rng.uniform(-1.0, 1.0, n)
     x[:, C.OBS_MEAS_AT + 1] = rng.normal(0.0, 2.0, n)
+    x[:, C.OBS_V4_AT:C.OBS_V4_AT + 4] = rng.normal(0.0, 0.1, (n, 4))
+    x[:, C.OBS_V4_AT + 4:] = np.tile(x[:, 1:5], len(C.HIST_LAGS)) + rng.normal(0.0, 0.2, (n, C.OBS_SIZE - C.OBS_V4_AT - 4))
     return np.ascontiguousarray(x[:, :size])
 
 

@@ -94,6 +94,7 @@ class GatedDriver:
         self.w = 1.0                  # policy weight of the sent command (blended hand-back)
         self.st = {"frames": 0, "policy_frames": 0.0, "trips": 0, "reasons": {}}
         self.log: dict = {}
+        self.trace: list = []         # (t, policy weight, check passed) per frame: the gate over a time window
 
     @property
     def stop_mode(self) -> bool:
@@ -151,6 +152,7 @@ class GatedDriver:
         sync_state(self.ref, cmd)
         self.st["frames"] += 1
         self.st["policy_frames"] += w
+        self.trace.append((float(getattr(seen, "t", 0.0)), w, bool(ok)))
         self.log = {"gate_ok": float(ok), "gate_policy": float(w), "gate_reason": reason, "act_steer": float(a[0]),
                     "act_long": float(a[1]), "ref_steer": float(cmd_r.steer), **info}
         return cmd

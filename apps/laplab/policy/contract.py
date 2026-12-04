@@ -3,7 +3,9 @@ Change that document first, then this file, and bump CONTRACT_VERSION on ANY cha
 action, the timing or the ONNX interface (a model with another version is rejected, never adapted).
 Loadable versions: SUPPORTED_VERSIONS (v1: 74 inputs, no steering slew limit; v2: v1 + the policy-side steering
 slew limit act_steer_rate from the vehicle profile, docs/09 section 11; v3: v2 + the measured (applied) steering and
-its rate as inputs 74-75, docs/09 section 12). A v1/v2 model gets the first 74 inputs (obs_size(version)). A
+its rate as inputs 74-75, docs/09 section 12; v4: v3 + the wheel slip ratios and a short history of the ego state as
+inputs 76-91, docs/09 section 13). A v1/v2 model gets the first 74 inputs, a v3 model the first 76
+(obs_size(version)). A
 deployment that states the version or the slew limit it runs (expect_version / expect_steer_rate) refuses a model
 that differs.
 
@@ -24,6 +26,9 @@ Observation (raw physical units; the model normalizes inside its graph with the 
   74    v3: steer_meas, the applied steering in command units (Obs.steer_meas: the steering encoder; missing: the
         last executed steer, counted in hist.meas_missing)
   75    v3: steer_meas_rate (1/s), its frame difference (no low-pass)
+  76-79 v4: sr_fl, sr_fr, sr_rl, sr_rr, the wheel slip ratios (Obs.slip_ratio: wheel speeds against the estimated
+        speed; the car: slipmeas.py; missing: 0, counted in hist.sr_missing)
+  80-91 v4: vy, r, ax, ay of HIST_LAGS frames ago (6, 12, 24: 0.1, 0.2, 0.4 s; before the start: the oldest frame)
 The car's reference point is the Obs pose (base_link: rear-axle ground point).
 """
 from __future__ import annotations
@@ -36,8 +41,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 CONTRACT = "ac-drive-policy"
-CONTRACT_VERSION = 3
-SUPPORTED_VERSIONS = (1, 2, 3)           # metadata / datasets of these versions load; exports write CONTRACT_VERSION
+CONTRACT_VERSION = 4
+SUPPORTED_VERSIONS = (1, 2, 3, 4)           # metadata / datasets of these versions load; exports write CONTRACT_VERSION
 DT = 1.0 / 60.0                       # one decision per sim frame
 
 # ---------------------------------------------------------------------------------------------- observation
@@ -55,17 +60,25 @@ OBS_PREVIEW_AT = OBS_HIST_AT + len(HIST_NAMES)
 OBS_EVENT_AT = OBS_PREVIEW_AT + len(PREVIEW_M) * len(PREVIEW_FEATURES)
 OBS_MEAS_AT = OBS_EVENT_AT + len(EVENTS)          # v3 inputs start here (= the v1/v2 size)
 MEAS_NAMES = ("steer_meas", "steer_meas_rate")
-OBS_SIZE = OBS_MEAS_AT + len(MEAS_NAMES)
+OBS_V4_AT = OBS_MEAS_AT + len(MEAS_NAMES)        # v4 inputs start here (= the v3 size)
+SR_NAMES = ("sr_fl", "sr_fr", "sr_rl", "sr_rr")
+HIST_LAGS = (6, 12, 24)                           # frames ago of the ego history (0.1, 0.2, 0.4 s)
+EGO_HIST_FEATURES = ("vy", "r", "ax", "ay")
+EGO_HIST_NAMES = tuple(f"{f}@-{k}" for k in HIST_LAGS for f in EGO_HIST_FEATURES)
+OBS_SIZE = OBS_V4_AT + len(SR_NAMES) + len(EGO_HIST_NAMES)
 OBS_NAMES_V2 = (EGO_NAMES + HIST_NAMES
                 + tuple(f"{f}@{d:g}" for d in PREVIEW_M for f in PREVIEW_FEATURES)
                 + tuple(f"event_{e}" for e in EVENTS))
-OBS_NAMES = OBS_NAMES_V2 + MEAS_NAMES
-assert len(OBS_NAMES_V2) == OBS_MEAS_AT == 74 and len(OBS_NAMES) == OBS_SIZE == 76
+OBS_NAMES_V3 = OBS_NAMES_V2 + MEAS_NAMES
+OBS_NAMES = OBS_NAMES_V3 + SR_NAMES + EGO_HIST_NAMES
+assert len(OBS_NAMES_V2) == OBS_MEAS_AT == 74 and len(OBS_NAMES_V3) == OBS_V4_AT == 76
+assert len(OBS_NAMES) == OBS_SIZE == 92
 
 # clipping of the raw values (non-finite inputs become 0 first)
 CLIP = {"vx": (-10.0, 60.0), "vy": (-20.0, 20.0), "r": (-5.0, 5.0), "ax": (-40.0, 40.0), "ay": (-40.0, 40.0),
         "e_y": (-25.0, 25.0), "kappa": (-0.5, 0.5), "w": (-10.0, 10.0)}
 CLIP_V3 = {"steer_meas": (-1.0, 1.0), "steer_meas_rate": (-20.0, 20.0)}      # in the v3 layout hash only
+CLIP_V4 = {"sr": (-1.0, 1.0)}                     # in the v4 layout hash only (the history uses CLIP's)
 ACC_TAU_S = 0.05                      # low-pass of the velocity derivatives behind ax / ay
 FRAME_GAP_MAX = 12                    # a longer gap between frames (s > 0.2) restarts the derivative filter
 
@@ -85,12 +98,14 @@ OBS_SOURCE_PREFIX = "estimator:"
 
 
 def obs_size(version: int = CONTRACT_VERSION) -> int:
-    """Number of observation inputs of a contract version (v1/v2: 74, v3: 76)."""
-    return OBS_SIZE if int(version) >= 3 else OBS_MEAS_AT
+    """Number of observation inputs of a contract version (v1/v2: 74, v3: 76, v4: 92)."""
+    v = int(version)
+    return OBS_SIZE if v >= 4 else OBS_V4_AT if v == 3 else OBS_MEAS_AT
 
 
 def obs_names(version: int = CONTRACT_VERSION) -> tuple:
-    return OBS_NAMES if int(version) >= 3 else OBS_NAMES_V2
+    v = int(version)
+    return OBS_NAMES if v >= 4 else OBS_NAMES_V3 if v == 3 else OBS_NAMES_V2
 
 
 def obs_layout_hash(version: int = CONTRACT_VERSION) -> str:
@@ -100,6 +115,8 @@ def obs_layout_hash(version: int = CONTRACT_VERSION) -> str:
              json.dumps(CLIP, sort_keys=True)]
     if int(version) >= 3:
         parts.append(json.dumps(CLIP_V3, sort_keys=True))
+    if int(version) >= 4:
+        parts.append(json.dumps({"clip": CLIP_V4, "lags": HIST_LAGS}, sort_keys=True))
     return hashlib.sha1("|".join(parts).encode()).hexdigest()[:12]
 
 
@@ -118,11 +135,14 @@ class ObsHistory:
     prev_meas: float | None = None    # v3: last steer_meas and its rate
     meas_rate: float = 0.0
     meas_missing: int = 0             # frames without Obs.steer_meas (the last executed steer was used)
+    ego: list = field(default_factory=list)   # v4: (vy, r, ax, ay) per new frame, newest last (HIST_LAGS[-1] + 1)
+    sr_missing: int = 0               # v4: frames without Obs.slip_ratio (zeros were used)
 
     def reset(self) -> None:
         self.hint, self.prev_t, self.prev_v, self.dv, self.s = None, None, None, (0.0, 0.0), 0.0
         self.actions = [(0.0, 0.0)] * N_HIST
         self.prev_meas, self.meas_rate, self.meas_missing = None, 0.0, 0
+        self.ego, self.sr_missing = [], 0
 
     def push(self, act) -> None:
         """Record the action that was EXECUTED this frame ([steer, long] or a Command)."""
@@ -203,9 +223,9 @@ _PREVIEW = np.array(PREVIEW_M)
 
 def build_obs(seen, path, corridor, hist: ObsHistory, version: int = CONTRACT_VERSION) -> np.ndarray:
     """The observation of this frame (float32[obs_size(version)]). seen: the estimator's Obs (only t, x, y, yaw, vx,
-    vy, yaw_rate and steer_meas are read: no wheel signals, gear, rpm or stamp, so DynEnv and the game give the same
-    vector). Updates hist (projection hint, derivative filter, steering measurement): call exactly once per frame.
-    A v1/v2 vector is the first 74 values of the v3 one."""
+    vy, yaw_rate, steer_meas and, v4, slip_ratio are read: no gear, rpm or stamp, so DynEnv and the game give the
+    same vector). Updates hist (projection hint, derivative filter, steering measurement, ego history): call exactly
+    once per frame. A v1/v2 vector is the first 74 values of the v4 one, a v3 vector the first 76."""
     x, y, yaw = _fin(float(seen.x)), _fin(float(seen.y)), _fin(float(seen.yaw))
     vx, vy, r = _fin(float(seen.vx)), _fin(float(seen.vy)), _fin(float(seen.yaw_rate))
     t = _fin(float(seen.t))
@@ -241,8 +261,8 @@ def build_obs(seen, path, corridor, hist: ObsHistory, version: int = CONTRACT_VE
     ay = hist.dv[1] + r * vx
 
     out = np.zeros(OBS_SIZE, dtype=np.float64)
-    out[OBS_EGO_AT:OBS_HIST_AT] = [_clip(vx, *CLIP["vx"]), _clip(vy, *CLIP["vy"]), _clip(r, *CLIP["r"]),
-                                   _clip(ax, *CLIP["ax"]), _clip(ay, *CLIP["ay"])]
+    ego = (_clip(vy, *CLIP["vy"]), _clip(r, *CLIP["r"]), _clip(ax, *CLIP["ax"]), _clip(ay, *CLIP["ay"]))
+    out[OBS_EGO_AT:OBS_HIST_AT] = [_clip(vx, *CLIP["vx"]), *ego]
     out[OBS_HIST_AT:OBS_PREVIEW_AT] = [v for a in hist.actions for v in a]
 
     pr = path.project(x, y, hist.hint)
@@ -256,7 +276,21 @@ def build_obs(seen, path, corridor, hist: ObsHistory, version: int = CONTRACT_VE
     pv = np.stack([e_y, e_psi, np.clip(pk, *CLIP["kappa"]), wl, wr], axis=1)
     out[OBS_PREVIEW_AT:OBS_EVENT_AT] = pv.reshape(-1)
     out[OBS_EVENT_AT + event_index(hist.event)] = 1.0
-    out[OBS_MEAS_AT:] = [sm, _clip(hist.meas_rate, *CLIP_V3["steer_meas_rate"])]
+    out[OBS_MEAS_AT:OBS_V4_AT] = [sm, _clip(hist.meas_rate, *CLIP_V3["steer_meas_rate"])]
+    # v4: wheel slip ratios (wheel speeds; FL, FR, RL, RR) and the ego history (a repeated frame adds no entry)
+    sr = getattr(seen, "slip_ratio", None)
+    sr = [float(v) for v in sr][:4] if sr is not None else []
+    if len(sr) < 4:
+        hist.sr_missing += 1
+        sr = [0.0] * 4
+    out[OBS_V4_AT:OBS_V4_AT + 4] = [_clip(_fin(v), *CLIP_V4["sr"]) for v in sr]
+    if frames != 0 or not hist.ego:
+        hist.ego.append(ego)
+        del hist.ego[:-(HIST_LAGS[-1] + 1)]
+    else:
+        hist.ego[-1] = ego
+    eh = [hist.ego[max(0, len(hist.ego) - 1 - k)] for k in HIST_LAGS]
+    out[OBS_V4_AT + 4:] = [v for e in eh for v in e]
     out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
     return out[:obs_size(version)].astype(np.float32)
 

@@ -624,6 +624,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default="", help="DynEnv model JSON (default: built from the spec)")
     ap.add_argument("--params", default="", help="extra driver params JSON (merged over the defaults)")
     ap.add_argument("--episodes", type=int, default=1)
+    ap.add_argument("--shadow", action="append", default=[], help="shadow candidate for drive.py (bench.py spec; "
+                    "repeat), e.g. a policy that computes beside the MPC without driving")
     ap.add_argument("--record", default="", help="frame log name (default realcar_<time>)")
     ap.add_argument("--out", default="", help="built files and logs (default data/realcar/<vehicle>)")
     ap.add_argument("--domain", default="", help="ROS_DOMAIN_ID for the stack (default: the environment's)")
@@ -784,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
                  files["vehicle"], "--event", event, "--cand", cand, "--est-model", files["model"],
                  "--perception", f"ros:{cones},protocol=online,remote=1", "--episodes", str(a.episodes),
                  "--record", record, "--overwrite"] + (["--as-gate"] if with_as else [])
+        for sh in a.shadow:            # shadow candidates: they compute every frame, the MPC drives (drive.py --shadow)
+            dargs += ["--shadow", sh]
         # the controller is the real-time process (the car computer's first task): above the batch work
         procs["drive"] = Proc("drive", dargs, env, log_dir, job, priority=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
         names = ["drive", "course"] + (["perception"] if "perception" in procs else []) + (["as"] if with_as else [])

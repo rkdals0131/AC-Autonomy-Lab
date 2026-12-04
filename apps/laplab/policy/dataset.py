@@ -3,7 +3,7 @@
     bridge/recordings/datasets/<name>/
         dataset.json        format, contract + version, obs_size, obs_source, teacher spec, conds, shard list
         shard_<prefix>_<k>.npz
-            obs          float32 [F, obs_size]   contract.build_obs of the ESTIMATOR output (v3: 76, v1/v2: 74)
+            obs          float32 [F, obs_size]   contract.build_obs of the ESTIMATOR output (v4: 92, v3: 76, v1/v2: 74)
             act_teacher  float32 [F, 2]          what the teacher would do ([steer, long])
             act_exec     float32 [F, 2]          what was executed (BC: = teacher; DAgger: the student / mix)
             ep           int32   [F]             episode id (unique within the dataset)
@@ -198,8 +198,10 @@ def dataset_problems(meta: dict) -> list[str]:
 
 
 def layout_version(meta: dict) -> int:
-    """The observation layout a dataset has: 3 for v3 (76 inputs), 2 for v1/v2 (74; their models export as v2)."""
-    return 3 if int(meta.get("contract_version", C.CONTRACT_VERSION)) >= 3 else 2
+    """The observation layout a dataset has: 4 for v4 (92 inputs), 3 for v3 (76), 2 for v1/v2 (74; their models
+    export as v2)."""
+    v = int(meta.get("contract_version", C.CONTRACT_VERSION))
+    return 4 if v >= 4 else 3 if v == 3 else 2
 
 
 @dataclass
