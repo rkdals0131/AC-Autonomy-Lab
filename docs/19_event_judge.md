@@ -110,5 +110,21 @@ ros2 topic pub --once /ac/event/select std_msgs/msg/String \
 
 - `tests/python/test_judge.py`(둘 다 slow):
   - DynEnv 닫힌 루프(Skidpad KSAE: 규정 배치와 설치돼 있으면 ACL 배치; Acceleration 규정 배치)의 GT 프레임을 심판에 흘려, 랩·콘·기록·정지 판정이 에피소드 타이머와 한 프레임 안에서 같음.
-  - 심판 노드를 별도 프로세스로 ROS domain 60에서 띄우고(43 거부), 손으로 만든 수동 주행 궤적을 GT odom으로 보냄: 랩 시간이 궤적 기하에서 구한 값과 한 프레임 안, 콘 접촉에 0.125 s/개, 앞끝이 마지막 콘을 0.5 m 넘으면 DNF `stop_past_last_cone`, 주행 중 출발점으로 텔레포트하면 DNF `teleport` 후 staging, 런마다 로그 한 줄. 프로세스가 죽으면 실패.
+  - 심판 노드를 별도 프로세스로 ROS domain 60에서 띄우고(43 거부), 손으로 만든 수동 주행 궤적을 GT odom으로, 탈출 차선 콘이 있는 GT 콘을 latched로 보냄(트랙 JSON에는 탈출 차선 콘이 없어 파일만으로는 fallback 정지선; 심판의 정지선은 GT 콘의 25 m): 랩 시간이 궤적 기하에서 구한 값과 한 프레임 안, 콘 접촉에 0.125 s/개, 앞끝이 마지막 콘을 0.5 m 넘으면 DNF `stop_past_last_cone`, 주행 중 출발점으로 텔레포트하면 DNF `teleport` 후 staging, 런마다 로그 한 줄. 프로세스가 죽으면 실패.
 - 게임 점검 결과는 아래 7장에 적습니다.
+
+## 7. 게임 점검 (2026-12-04)
+
+ACL Proving Ground `all` 레이아웃, ucm_2016, 실차 스택 1회(`realcar_bringup.py --game acl_proving_ground-all --mission skidpad --episodes 1`, 판정 PASS) 옆에서 심판을 main relay(domain 43)에 붙여 같은 런을 쟀습니다.
+
+| | 스택 보고 | 심판 | 차이 |
+|---|---|---|---|
+| R2 | 4.9102 s | 4.9110 s | 0.8 ms |
+| L2 | 4.8046 s | 4.8042 s | 0.4 ms |
+| 기록(R2 + L2 + 콘) | 9.7148 s | 9.7152 s | 0.4 ms |
+| 콘 | 0 | 0 | |
+| 정지: 앞끝 → 마지막 콘 | 0.84 m (GT 배치 `stop_area_gt`; 스택 자기 지도 0.82 m) | 0.83 m (GT 콘) | 0.01 m |
+| 정지 구역 | in | in (`area_m` 15.0–21.5, `cones`) | |
+
+- 차이는 한 프레임 안입니다. 둘 다 GT odom 프레임으로 재지만, 스택의 에피소드는 컨트롤러가 늦은 프레임을 건너뛰므로(심판 1583 프레임, 스택 1247 프레임) 선 통과 보간 구간이 조금 다릅니다.
+- 계측하지 않는 1번째 바퀴: R1 5.80 s, L1 5.06 s(출발 가속과 grip 학습 구간).
