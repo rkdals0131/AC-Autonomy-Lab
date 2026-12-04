@@ -19,12 +19,16 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2
+SUPPORTED_VERSIONS = (1, 2)    # course messages of these versions are read (v2 added topics, changed none of v1)
 
 # version history (docs/16 section 2.1 has the same rows)
 HISTORY = {
     1: "2026-12-04: first frozen contract. Typed course (CourseEstimate / CourseCommand, was std_msgs/String JSON); "
        "DriveState DISARM_* constants with RES (9) and FAULT (10); /diagnostics; odom input topic is a parameter.",
+    2: "2026-12-04: autonomous-system state machine (KSAE driverless rules): /ac/as/car (AsCarSignals, platform), "
+       "/ac/as/state (AsState, the stack's AS node), /ac/as/select_mission (SelectMission); the driver arms only in "
+       "DRIVING; heartbeats every 0.2 s (driver 'laplab' with ready / mission, course node). v1 topics unchanged.",
 }
 
 
@@ -67,7 +71,10 @@ TOPICS: tuple[Topic, ...] = (
     Topic("/ac/drive/control", "ac_msgs/srv/DriveControl", "platform", kind="service",
           note="arm / disarm, single owner, new epoch per arm"),
     Topic("/diagnostics", "diagnostic_msgs/msg/DiagnosticArray", "platform", realcar="required",
-          note="platform health (EPS, inverter, INS, RES / AS state as key values) and the stack's heartbeats"),
+          note="platform health (EPS, inverter, INS as key values) and the stack's heartbeats"),
+    Topic("/ac/as/car", "ac_msgs/msg/AsCarSignals", "platform",
+          note="v2: the car's AS signals, >= 20 Hz: DSMS, DSB armed / fired, brake pressure ok, RES / stop button, "
+               "start-button count (go), standstill. The safety chain itself is the car's"),
     # ------------------------------------------------------------------ stack -> platform / within the stack
     Topic("/ac/drive/command", "ac_msgs/msg/DriveCommand", "stack",
           note="normalized steer [-1, 1] + left, throttle / brake [0, 1]; the lease (200 ms) is the driver's "
@@ -78,7 +85,15 @@ TOPICS: tuple[Topic, ...] = (
     Topic("/ac/perception/course_cmd", "ac_msgs/msg/CourseCommand", "stack", note="driver -> course node (reset)"),
     Topic("/ac/perception/stats", "std_msgs/msg/String", "stack", realcar="optional",
           note="perception node timing JSON (information)"),
-    Topic("/diagnostics", "diagnostic_msgs/msg/DiagnosticArray", "stack", note="course node heartbeat (contract.Heartbeat, 1 Hz; stale when odom stops); the driver's heartbeat is the command lease"),
+    Topic("/diagnostics", "diagnostic_msgs/msg/DiagnosticArray", "stack",
+          note="heartbeats (contract.Heartbeat, 0.2 s): course node 'perception_course' (stale when odom stops), "
+               "driver 'laplab' (ready, mission running / done / failed; --as-gate); the AS node reads them"),
+    Topic("/ac/as/state", "ac_msgs/msg/AsState", "stack",
+          note="v2: AS node -> driver and car_bridge, latched, 20 Hz: state OFF / CHECK / READY / DRIVING / FINISHED / "
+               "EMERGENCY, mission, DSSI, brake request, reason, blocking conditions"),
+    Topic("/ac/as/select_mission", "ac_msgs/srv/SelectMission", "stack", kind="service",
+          note="v2: served by the AS node; the car_bridge (dashboard switch) or the pit laptop selects the mission in "
+               "OFF / CHECK"),
     # ------------------------------------------------------------------ the game / mock only
     Topic("/ac/sim/command", "ac_msgs/srv/SimCommand", "platform", kind="service", ac_only=True, realcar="none",
           note="teleport / reset: the car is placed by people (drive.py --platform realcar does not call it)"),

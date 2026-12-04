@@ -1,0 +1,7 @@
+# Mission selection (/ac/as/select_mission), served by the stack's AS node; called by the car_bridge (dashboard
+# mission switch) or the pit laptop before the car goes to the line. Only in STATE_OFF / STATE_CHECK.
+uint8 mission                # AsState.MISSION_*
+---
+bool accepted
+string message
+string event                 # the course + driver config the stack runs for it

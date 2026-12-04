@@ -114,6 +114,8 @@ def _run(env, driver, timer, start_pose, cfg: EpisodeConfig, recorder) -> dict:
     except Interrupted as e:
         out["post_issue"] = e.reason
         out["post_human"] = e.human
+    if hasattr(env, "episode_end"):     # AcRosEnv with the AS gate: mission done / failed -> FINISHED
+        env.episode_end(out)
     env.release()
     out["wall_s"] = round(time.time() - wall0, 2)
     if recorder is not None and hasattr(recorder, "on_episode_end"):

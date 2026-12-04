@@ -19,8 +19,11 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/AccelGeometry.msg"
   "msg/CourseEstimate.msg"
   "msg/CourseCommand.msg"
+  "msg/AsState.msg"
+  "msg/AsCarSignals.msg"
   "srv/DriveControl.srv"
   "srv/SimCommand.srv"
+  "srv/SelectMission.srv"
   DEPENDENCIES std_msgs geometry_msgs
 )
 

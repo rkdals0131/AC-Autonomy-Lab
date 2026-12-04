@@ -413,6 +413,8 @@ def main(argv: list[str] | None = None) -> int:
                     "in-process perception map's poses, while the timer and cone hits stay on the GT")
     ap.add_argument("--vehicle", default="", help="ros: vehicle spec or sensor fragment JSON instead of "
                                                   "/ac/sensors/config")
+    ap.add_argument("--as-gate", action="store_true", help="ros: arm only while the stack's AS node (as_state.py, "
+                    "contract v2) says DRIVING; brake + disarm when it leaves it; report the mission to it")
     args = ap.parse_args(argv)
 
     import bench
@@ -458,7 +460,7 @@ def _run(args, cands, ros: bool) -> int:
         from localization import wheel_cal
         session = RosSession(lambda: AcRosEnv(owner="drive", stale_s=args.stale_s, odom_topic=args.odom,
                                               platform=args.platform, config=pcfg,
-                                              radius_scale=wheel_cal(args.wheel_cal)),
+                                              radius_scale=wheel_cal(args.wheel_cal), as_gate=args.as_gate),
                              retries=args.retries, stale_frames=args.stale_frames)
         try:
             env = session.open()
@@ -572,6 +574,8 @@ def _run(args, cands, ros: bool) -> int:
                         timer = est_course.make_timer(est_course.path(params0))
                 sd.shadow_errors = {n: 0 for n in sd.shadows}
                 fs0 = getattr(e, "frames_skipped", 0)
+                if getattr(e, "as_gate", False):
+                    e.mark_ready()          # the drivers are built: the next reset waits for the go
                 try:
                     with after_send(e, sd.flush_shadows):     # shadows run once the primary's command is out
                         res = run_episode(e, sd, timer, start,
@@ -584,6 +588,8 @@ def _run(args, cands, ros: bool) -> int:
                         feed.close()
                 if hasattr(e, "frames_skipped"):
                     res["frames_skipped"] = e.frames_skipped - fs0
+                if getattr(e, "as_gate", False):
+                    res["as_log"] = list(e.as_log)
                 if getattr(e, "est_topic", None):
                     res["state_est"] = dict(e.est_stats)
                 if feed is not None:
@@ -614,7 +620,7 @@ def _run(args, cands, ros: bool) -> int:
             res.pop("traj", None)
             res.pop("traj_fields", None)
             row = {"episode": k, "seed": seed, **{x: res.get(x) for x in ("status", "reason", "cost", "lap_times",
-                                                                          "progress_m", "attempts",
+                                                                          "progress_m", "attempts", "as_state",
                                                                           "frames_skipped", "state_est")},
                    "cones": len(res.get("cones_hit", [])), "shadow_errors": dict(sd.shadow_errors),
                    "shadow_last_error": dict(sd.shadow_last_error)}

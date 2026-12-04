@@ -442,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
     rel = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE)
     latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     pub_course = node.create_publisher(M.CourseEstimate if M else String, "/ac/perception/course", latched)
-    hb = contract.Heartbeat(node, "perception_course", stale_s=0.5,
+    hb = contract.Heartbeat(node, "perception_course", period_s=0.2, stale_s=0.5,
                             values=lambda: {"transport": transport, "episode": srv.episode or "", "seq": srv.seq,
                                             "scans": srv.feed.scans, **srv.stats})
     node.get_logger().info(f"course topics: {transport} (contract v{contract.CONTRACT_VERSION}), odom {a.odom}")

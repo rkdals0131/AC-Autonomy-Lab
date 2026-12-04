@@ -22,7 +22,7 @@
 
 B가 D의 예행입니다. AC 차의 데이터 시트(평문 INI)는 "팀이 CAD·데이터 시트로 아는 값"의 대역이고, 게임은 "실차"의 대역입니다. B에서 갭을 가장 많이 설명한 항목(docs/15 §5: 타이어 마찰)이 실차에서도 먼저 잴 것입니다.
 
-## 2. 실차가 내야 할 ROS 인터페이스 (계약 v1, `apps/laplab/contract.py`)
+## 2. 실차가 내야 할 ROS 인터페이스 (계약 v2, `apps/laplab/contract.py`)
 
 도구(bagdata → dynfit/realcar, actuator ident, campaign, gapeval, drive.py, 추정기, MPC, 정책)와 스택 노드는 아래 토픽 이름과 메시지 형식만 봅니다. 실차 쪽 `car_bridge` 노드(CAN·INS·인버터 → ROS)가 "platform" 줄을 같은 이름·형식으로 내면 코드 변경 없이 씁니다. 실차에서 잴 수 없는 특권 채널은 **NaN**으로 채웁니다(스택은 NaN 채널을 None으로 읽고, realcar 적합은 NaN을 쓰면 바로 실패). 표의 원본은 `contract.TOPICS`이고 아래는 `contract.markdown_table()` 출력입니다. "AC only" 줄은 실차 스택이 쓰면 안 되는 것이고, `realcar_bringup`이 실행 중인 스택 노드의 그래프를 이 표와 대조합니다(§2.2).
 
@@ -42,14 +42,17 @@ B가 D의 예행입니다. AC 차의 데이터 시트(평문 INI)는 "팀이 CAD
 | `/ac/sensors/config` | `std_msgs/msg/String` | platform | required | latched JSON: vehicle block (wheelbase_m, max_wheel_steer_deg, steer_lock_deg, ...) and sensors, = vehicle_spec sensor fragment; camera_stamp 'capture'. Stack nodes can read it from a file instead (--vehicle) |
 | `/ac/drive/state` | `ac_msgs/msg/DriveState` | platform | required | armed / epoch / disarm_reason (DISARM_* incl. RES 9, FAULT 10) |
 | `/ac/drive/control` | `ac_msgs/srv/DriveControl` | platform | required | arm / disarm, single owner, new epoch per arm |
-| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | platform | required | platform health (EPS, inverter, INS, RES / AS state as key values) and the stack's heartbeats |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | platform | required | platform health (EPS, inverter, INS as key values) and the stack's heartbeats |
+| `/ac/as/car` | `ac_msgs/msg/AsCarSignals` | platform | required | v2: the car's AS signals, >= 20 Hz: DSMS, DSB armed / fired, brake pressure ok, RES / stop button, start-button count (go), standstill. The safety chain itself is the car's |
 | `/ac/drive/command` | `ac_msgs/msg/DriveCommand` | stack | required | normalized steer [-1, 1] + left, throttle / brake [0, 1]; the lease (200 ms) is the driver's heartbeat |
 | `/ac/perception/cones` | `ac_msgs/msg/ConeArray` | stack | required | perception node: base_link, capture stamp |
 | `/ac/perception/map` | `ac_msgs/msg/ConeArray` | stack | required | course node: map cones, odom frame, 2 Hz |
 | `/ac/perception/course` | `ac_msgs/msg/CourseEstimate` | stack | required | course node -> driver, latched |
 | `/ac/perception/course_cmd` | `ac_msgs/msg/CourseCommand` | stack | required | driver -> course node (reset) |
 | `/ac/perception/stats` | `std_msgs/msg/String` | stack | optional | perception node timing JSON (information) |
-| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | stack | required | course node heartbeat (contract.Heartbeat, 1 Hz; stale when odom stops); the driver's heartbeat is the command lease |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | stack | required | heartbeats (contract.Heartbeat, 0.2 s): course node 'perception_course' (stale when odom stops), driver 'laplab' (ready, mission running / done / failed; --as-gate); the AS node reads them |
+| `/ac/as/state` | `ac_msgs/msg/AsState` | stack | required | v2: AS node -> driver and car_bridge, latched, 20 Hz: state OFF / CHECK / READY / DRIVING / FINISHED / EMERGENCY, mission, DSSI, brake request, reason, blocking conditions |
+| `/ac/as/select_mission` | `ac_msgs/srv/SelectMission` | stack | required | v2: served by the AS node; the car_bridge (dashboard switch) or the pit laptop selects the mission in OFF / CHECK |
 | `/ac/sim/command` | `ac_msgs/srv/SimCommand` | platform | AC only | teleport / reset: the car is placed by people (drive.py --platform realcar does not call it) |
 | `/ac/sim/command_result` | `ac_msgs/msg/SimCommandResult` | platform | AC only |  |
 | `/ac/ground_truth/ego/pose` | `geometry_msgs/msg/PoseStamped` | platform | AC only |  |
@@ -70,12 +73,13 @@ B가 D의 예행입니다. AC 차의 데이터 시트(평문 INI)는 "팀이 CAD
 | 버전 | 날짜 | 바뀐 것 |
 |---|---|---|
 | 1 | 2026-12-04 | 첫 고정. 코스 토픽을 타입 메시지로(`ac_msgs/CourseEstimate`·`CourseCommand`, 전에는 `std_msgs/String` JSON. 소비자는 `--transport auto`로 옛 설치에서도 JSON으로 동작, 한 릴리스 뒤 제거). `DriveState.DISARM_*` 상수(RES 9, FAULT 10 추가: 스택은 이 둘로 해제되면 스스로 다시 arm하지 않음). `/diagnostics`(플랫폼 상태와 코스 노드 heartbeat). 스택 노드의 odom 입력 토픽은 파라미터(`--odom`, L1의 추정 odom으로 바꿀 수 있음). |
+| 2 | 2026-12-04 | 자율주행 상태 기계(§2.3). 토픽 추가만: `/ac/as/car`(`AsCarSignals`, 플랫폼), `/ac/as/state`(`AsState`, 스택의 AS 노드), `/ac/as/select_mission`(`SelectMission`). 드라이버는 AS DRIVING에서만 arm(`drive.py --as-gate`). 스택 heartbeat 0.2 s(드라이버 `laplab`: ready·mission, 코스 노드). v1 토픽·메시지는 그대로라 v1 소비자는 그대로 동작하고(`contract.SUPPORTED_VERSIONS` = 1, 2), v1 car_bridge(`/ac/as/car` 없음)에는 `realcar --no-as`로 v1 흐름을 씁니다. |
 
 ### 2.2 AC 없는 bringup (`pixi run realcar`)
 
-`apps/laplab/realcar_bringup.py`가 실차 스택을 한 번에 띄웁니다: (LiDAR 인식 노드) + 코스 노드(`perception_course.py`, CourseEstimate) + `drive.py --platform realcar`(MPC + st 추정기, 그립 저장소, 사양에서 만든 모델). 재매핑 인자: `--odom`, `--cones`, `--lidar`, `--camera`, `--vehicle`(사양 또는 센서 조각; 사양이면 DynEnv 모델·MPC 설정을 여기서 빌드). realcar 모드의 drive는 텔레포트·sim command·게임 락을 쓰지 않고, 정지 상태를 기다렸다가 arm합니다(사람이 차를 출발점에 둠).
+`apps/laplab/realcar_bringup.py`가 실차 스택을 한 번에 띄웁니다: AS 노드(`as_state.py`, §2.3) + (LiDAR 인식 노드) + 코스 노드(`perception_course.py`, CourseEstimate) + `drive.py --platform realcar`(MPC + st 추정기, 그립 저장소, 사양에서 만든 모델). 재매핑 인자: `--odom`, `--cones`, `--lidar`, `--camera`, `--vehicle`(사양 또는 센서 조각; 사양이면 DynEnv 모델·MPC 설정을 여기서 빌드). realcar 모드의 drive는 텔레포트·sim command·게임 락을 쓰지 않습니다. AS 노드를 먼저 띄우고 미션이 정해지면(`--mission` 또는 car_bridge의 선택) 그 미션의 코스·드라이버 설정으로 나머지를 띄웁니다. drive(`--as-gate`)는 출발점에서 정지를 기다려 arm 없이 콘을 보고 코스를 받아 MPC를 빌드한 뒤 준비를 알리고, AS가 DRIVING이 되면 arm합니다(사람이 차를 출발점에 둠). v1 car_bridge에는 `--no-as --event ...`(정지 후 arm, v1 흐름).
 
-`--mock <track>`은 같은 스택을 mock_ac + ac_relay(ROS_DOMAIN_ID 52(프로세스 안에서 설정: pixi 활성화가 게임의 43을 넣으므로), 공유 메모리 이름공간 `realcar_mock`, 게임과 분리) 위에서 돌립니다. relay의 가상 콘 검출기가 차의 검출기 자리에 서고, 차를 출발점에 두는 일만 bringup이 sim command로 대신합니다. 끝나면 판정을 냅니다: 모든 프로세스가 drive가 끝날 때까지 살아 있음, drive 종료 코드 0, 에피소드 완주(콘 0, 코스 이탈 없음), 코스 노드의 CourseEstimate를 받아 달림, 명령이 범위 안, 폐루프로 실제로 움직임(20 m 이상, 3 m/s 이상), 스택 노드가 계약 토픽만 씀. 이 판정은 `tests/python/test_realcar_bringup.py`가 기능 시험으로 돌립니다.
+`--mock <track>`은 같은 스택을 mock_ac + ac_relay(ROS_DOMAIN_ID 54(프로세스 안에서 설정하고 노드 안에서 확인: pixi 활성화가 게임의 43을 넣으므로), 공유 메모리 이름공간 `realcar_mock_54`, 게임과 분리) 위에서 돌립니다. relay의 가상 콘 검출기가 차의 검출기 자리에 서고, 차를 출발점에 두는 일만 bringup이 sim command로 대신합니다. 차 쪽 AS 신호와 사람의 조작은 bringup 안의 sim car_bridge(`SimCarBridge`)가 냅니다: DSMS on, 미션 선택 전 시작 버튼 한 번(효과 없어야 함), 미션 선택, RTAD가 보이면 시작 버튼, `--scenario res`면 주행 중(6 m/s 이상) RES, `--scenario heartbeat`면 주행 중 코스 노드 정지. `--game <track>`은 같은 것을 돌고 있는 게임의 relay(도메인 43) 위에서 게임 락을 잡고 돌립니다. 끝나면 판정을 냅니다: 모든 프로세스가 drive가 끝날 때까지 살아 있음, drive 종료 코드 0, 에피소드 완주(콘 0, 코스 이탈 없음), 코스 노드의 CourseEstimate를 받아 달림, 명령이 범위 안, 폐루프로 실제로 움직임(20 m 이상, 3 m/s 이상), 스택 노드가 계약 토픽만 씀. 이 판정은 `tests/python/test_realcar_bringup.py`가 기능 시험으로 돌립니다.
 
 결과(2026-12-04, FSK-2026-Skidpad mock, 대리 사양, 기능 시험 실행): 합격. KSAE 스키드패드 완주(콘 0, 241 m, 원 2바퀴 12.96 s / 12.94 s). MPC가 발진 뒤 프레임의 98 %를 몰았습니다(나머지는 넘겨받는 순간의 trim). 코스 노드의 정지 맞춤은 트랙 배치와 원 중심 0.08–0.13 m, 반지름 0.01–0.12 m 차이였습니다(허용 0.4 m, 같은 날 다른 실행). 드라이버는 CourseEstimate를 매 초 받아 재적합을 반영했습니다. 명령은 범위 안이었고, 스택 노드는 `laplab`·`perception_course` 둘이며 계약 위반 0입니다. 노드 안에서 본 도메인은 52였습니다. 판정에는 "MPC가 발진 뒤 프레임의 절반 이상을 몰았음"도 들어 있습니다.
 
@@ -94,6 +98,64 @@ B가 D의 예행입니다. AC 차의 데이터 시트(평문 INI)는 "팀이 CAD
 - 시간: 모든 stamp는 하나의 시계(PTP 또는 차량 컴퓨터 시계). 센서 stamp는 측정 시각, 명령은 발행 시각. `latency.py`와 같은 방식으로 명령 → 바퀴각 응답 지연을 잽니다.
 - 녹화: MCAP + zstd_fast(기존 녹화기 설정 그대로).
 - 주행 기록: drive.py/campaign이 실차에서도 `trials.jsonl`·`runs.jsonl`·`traj/`를 쓰므로 `gapeval.py --sessions <실차 세션> --maneuver-session <실차 sysid 세션>`이 그대로 돕니다.
+
+### 2.3 자율주행 상태 기계와 미션 선택 (계약 v2, `apps/laplab/as_state.py`)
+
+KSAE 자율주행 포뮬러 규정(2026 제정안 v6, 이하 "규정")이 정한 상태와 미션을 스택의 AS 노드(`as_supervisor`)가 가집니다. 하드웨어 안전 사슬(DSMS, DSB, 셧다운 회로, 시작·종료 버튼)은 차의 것이고, 스택은 car_bridge가 보고하는 그 신호를 보고 상태를 정합니다. 드라이버는 상태가 DRIVING일 때만 arm합니다. 규정의 이름은 FS-Driverless와 다릅니다: DS(AS), DSMS(ASMS), DSSI(ASSI), DSB(EBS), DSO(ASR), RTAD(AS Ready). 둘이 다르면 규정을 따릅니다.
+
+```mermaid
+stateDiagram-v2
+    [*] --> OFF
+    OFF --> CHECK: DSMS on
+    CHECK --> OFF: DSMS off
+    CHECK --> READY: 모든 조건 5 s 이상 연속 (제6조⑤, 제37조②)
+    CHECK --> EMERGENCY: RES/종료 버튼, DSB 작동
+    READY --> DRIVING: 시작 버튼(go) (제26조②)
+    READY --> EMERGENCY: 조건 하나라도 잃음
+    DRIVING --> FINISHED: 미션 완료 + 정지 (제6조⑥, 제35조③)
+    DRIVING --> EMERGENCY: RES/종료 버튼, DSB, heartbeat, 차 신호 끊김, 해제, 미션 실패, DSMS off
+    FINISHED --> OFF: DSMS off
+    EMERGENCY --> OFF: 정지 상태에서 DSMS off
+```
+
+| 상태 | 규정 | DSSI(제20조) | 들어가는 조건 | 스택이 하는 일 |
+|---|---|---|---|---|
+| OFF | 수동운전 상태 등 | 소등 | DSMS off | 구동 명령 없음 |
+| CHECK | 시스템점검 상태(제6조④) | 황색 점멸 | DSMS on | 조건 확인: 미션 선택, DSB armed, 제동압 충분(제25조①2), 정지, 차 신호·critical heartbeat 살아 있음, 드라이버 준비(코스 받고 MPC 빌드 끝남), 드라이버 해제 상태. 지금 막힌 조건은 `AsState.blocking` |
+| READY | RTAD(제6조⑤) | 황색 | CHECK에서 조건이 모두 5 s 이상 연속 | 제동 유지 요청(`brake_request`), go 대기. READY에 들어오기 전에 누른 시작 버튼은 세지 않음 |
+| DRIVING | 자율주행 상태(제6조③) | 청색 | READY에서 시작 버튼 | 드라이버가 arm하고 달림 |
+| FINISHED | 자율주행 종료 상태(제6조⑥) | 소등 | 드라이버가 미션 완료를 알리고(heartbeat `mission=done`) 차가 정지 | 드라이버는 정지까지 제동하고 FINISHED를 받은 뒤 해제. DSMS off까지 유지 |
+| EMERGENCY | (규정에 따로 없음, FS의 AS Emergency) | 소등(제20조①) | 위 그림의 DRIVING → EMERGENCY 사유, READY 조건 상실 | 드라이버: 스로틀 0, 브레이크 1(조향은 드라이버 값)로 정지까지, 그다음 해제하고 멈춤(다시 arm하지 않음). 정지 상태에서 DSMS off까지 유지 |
+
+미션(제21조)과 스택 설정(`as_state.MISSIONS`): 검차(1), 가속(2, `accel:accel_std`), 스키드패드(3, `skidpad:skidpad_std:ksae`), 오토크로스(4), 트랙드라이브(5). 스택이 모는 것은 가속과 스키드패드이고, 나머지를 고르면 `SelectMission`이 거절합니다. 미션은 OFF·CHECK에서만 바꿀 수 있고(READY부터 잠김), 바꾸면 CHECK의 5 s를 다시 셉니다. `realcar_bringup`은 AS 노드를 먼저 띄우고, 고른 미션의 코스·드라이버 설정으로 코스 노드와 drive를 띄웁니다(`--mission`은 피트 노트북처럼 여기서 고름, 없으면 car_bridge가 고를 때까지 기다림).
+
+기존 장치와의 관계:
+- 명령 lease(200 ms)와 car_bridge의 워치독은 그대로입니다. DRIVING 중에 드라이버가 해제되면(어떤 `DISARM_*`이든, 미션 완료 전) AS는 `disarm:<사유>`로 EMERGENCY입니다. RES(9)·FAULT(10)는 car_bridge가 해제하고, 드라이버는 원래대로 다시 arm하지 않습니다.
+- epoch: arm할 때마다 새 epoch(v1과 같음). AS 게이트가 있으면 arm은 DRIVING에서만, 에피소드당 한 번입니다(v1의 "정지 후 arm"은 출발점 보기(look)에서 arm 없이 정지만 기다림으로 바뀜).
+- heartbeat(`contract.Heartbeat`, 0.2 s): AS 노드는 critical 노드(`laplab` = 드라이버, `perception_course`)의 heartbeat가 1.0 s 끊기면 잃은 것으로 봅니다. 차 신호(`/ac/as/car`)는 0.5 s.
+- `/diagnostics`의 플랫폼 상태는 정보용이고, AS 판단에 쓰는 차 신호는 타입 메시지 `AsCarSignals`입니다.
+
+car_bridge가 할 일(차 쪽)과 스택이 정하는 일:
+
+| car_bridge (차) | 스택 (AS 노드 + 드라이버) |
+|---|---|
+| `/ac/as/car`를 20 Hz 이상: DSMS, DSB armed / 작동, 제동압 충분(제25조①2), RES·종료 버튼·셧다운 회로 개방(`emergency_stop`), 시작 버튼 누른 횟수(`go_count`), 정지(바퀴 속도) | `AsState`(상태, 미션, DSSI, 제동 요청, 사유, 막힌 조건)를 20 Hz와 바뀔 때 |
+| DSSI 램프를 `AsState.dssi`대로 켬(제9조, 제20조) | DSSI 값을 정함 |
+| 대시보드 미션 스위치 → `SelectMission` 호출 | 미션 확인(스택이 모는 미션인지), READY부터 잠금 |
+| 하드웨어 안전: RES·종료 버튼이면 셧다운 회로 개방과 DSB 작동(스택을 기다리지 않음), DSMS off면 구동·조향·제동 제어 차단(제8조③) | EMERGENCY에서 스로틀 0·브레이크 1·해제(하드웨어 정지의 보조) |
+| `/ac/drive/control`: `AsState.drive_allowed`가 거짓이면 arm 거절(이중 확인), lease 200 ms, RES 9·FAULT 10 해제 | 드라이버는 DRIVING에서만 arm, 떠나면 정지까지 제동 후 해제 |
+| 시작 버튼 → SS 릴레이(제10조, 제18조), 자율주행 릴레이는 READY에서만 닫음(제17조②, 제25조) | READY 판정(5 s 점검)과 go 판단 |
+| FINISHED에서 차를 붙잡아 둠(DSB 또는 주차 제동) | 미션 완료 판단(드라이버의 완료 + 정지) |
+
+AS 노드 자체가 죽으면 `AsState`가 끊기고, 드라이버는 0.5 s 뒤 DRIVING이 아닌 것으로 보고 제동·해제합니다. car_bridge도 `AsState`가 끊기면 DSB를 걸어야 합니다.
+
+규정에서 정하지 않아 스택이 정한 것(질문으로 남김):
+- 규정에는 RES(원격 비상 정지)가 없습니다. 유인 운용이면 탑승 감독자의 종료 버튼(제11조), 무인 운용(제24조④가 "탑승할 수 있다")이면 무엇으로 멈추는지 정해져 있지 않습니다. 스택은 둘 다 `emergency_stop` 하나로 받습니다.
+- 규정에는 비상 상태가 없고(제6조⑥은 중단도 "종료"), DSSI 청색 점멸·경고음도 없습니다. 스택의 EMERGENCY는 DSSI 소등으로 냅니다.
+- go 뒤 최소 대기: 규정은 5 s를 시스템점검(CHECK)에 둡니다. RTAD 뒤 대기는 없어서 `GO_MIN_READY_S` = 0입니다(FS는 AS Ready 5 s 뒤 go).
+- 시작 버튼이 SS 릴레이를 닫는 신호(제10조②)라서, "go"는 car_bridge가 버튼 누름을 세어 보냅니다. RTAD 전에 누른 버튼이 차 쪽에서 무엇을 하는지(SS가 닫히는지)는 규정에 없습니다.
+- 정지 후 30 s 안에 종료로 바꿔야 합니다(제35조③). 스택은 정지 즉시 바꿉니다. 정지 30 s 뒤 재출발(제27조, 제38조)은 다루지 않습니다(EMERGENCY/FINISHED 래치, DSMS off 후 다시).
+- 검차 미션(제22조: 바퀴를 떼고 구동축 저속, 조향 ±15° 0.5–1 Hz 25–30 s, 제동 명령 후 3 s 안에 정지)은 아직 드라이버가 없습니다.
 
 ## 3. AC에서 옮겨지는 것과 아닌 것
 

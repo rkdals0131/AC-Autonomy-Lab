@@ -18,6 +18,15 @@ returns the estimate of that frame (stamp = its header stamp) without the privil
 loads are None, slip ratios come from the wheel speeds and the estimated vx (what a traction control has), with the
 wheel radius times radius_scale (the calibrated effective rolling radius, localization.py calibrate). With the GT
 as odom_topic, or on the real car (no GT: odom_topic is the frame clock), observe(obs) is obs.
+
+as_gate=True (contract v2, as_state.py, docs/16 section 2.3): the stack's AS node decides when the driver may drive.
+The env sends a heartbeat "laplab" (0.2 s, with ready / mission / armed) on /diagnostics. reset() before
+mark_ready() only waits for the standstill (the look at the start: step() then sends nothing, the car's brakes hold
+it); after mark_ready() reset() waits until /ac/as/state is DRIVING (the start button), then arms. While armed, a
+state other than DRIVING (or no AsState for 0.5 s) makes step() send zero throttle + full brake (the driver's steer)
+until the car stands, then disarm and raise Interrupted('as:<state>', human=True): no re-arm. episode_end(result)
+(episode.run_episode, before its release) reports the mission done / failed and holds the brake until the AS node
+answers FINISHED (or EMERGENCY). release() clears ready.
 """
 from __future__ import annotations
 
@@ -62,7 +71,7 @@ def _finite(v) -> tuple | None:
 class AcRosEnv:
     def __init__(self, owner: str = "laplab", stale_s: float = 1.0, odom_topic: str = GT_ODOM, platform: str = "ac",
                  config: dict | None = None, still_timeout_s: float = 30.0, radius_scale: float = 1.0,
-                 state_wait_s: float = 0.012):
+                 state_wait_s: float = 0.012, as_gate: bool = False, go_timeout_s: float = 900.0):
         if platform not in ("ac", "realcar"):
             raise ValueError(f"platform {platform}: ac or realcar")
         self.platform, self.odom_topic, self.still_timeout_s = platform, odom_topic, still_timeout_s
@@ -111,8 +120,51 @@ class AcRosEnv:
         self.static_config = config
         if config is not None:
             self._apply_config(config)
+        self.as_gate, self.go_timeout_s = as_gate, go_timeout_s
+        self.as_state = None            # the newest ac_msgs/AsState
+        self.as_wall = 0.0
+        self.ready, self.mission = False, "running"
+        self.estop: dict | None = None  # armed and the AS left DRIVING: {"t0", "still", "state"}
+        self.as_log: list = []          # what the gate did: [{"t", "what", ...}]
+        if as_gate:
+            from ac_msgs.msg import AsState
+            import contract
+            n.create_subscription(AsState, "/ac/as/state", self._on_as, tl)
+            self.hb = contract.Heartbeat(n, "laplab", period_s=0.2, values=lambda: {
+                "ready": int(self.ready), "mission": self.mission, "armed": int(self.armed)})
 
     # ------------------------------------------------------------ plumbing
+    def _on_as(self, m) -> None:
+        self.as_state, self.as_wall = m, time.monotonic()
+        self.cb_count += 1
+
+    def _as_name(self) -> str:
+        from as_state import STATE_NAMES
+        if self.as_state is None or time.monotonic() - self.as_wall > 0.5:
+            return "NO_AS_STATE"
+        return STATE_NAMES.get(int(self.as_state.state), str(self.as_state.state))
+
+    def mark_ready(self) -> None:
+        """The drivers are built: the next reset() waits for the go (AS DRIVING) and arms."""
+        self.ready = True
+        self.as_log.append({"t": time.monotonic(), "what": "ready"})
+
+    def episode_end(self, result: dict, hold_s: float = 10.0) -> None:
+        """AS gate: report the mission (done: the episode finished and the car stopped) and hold the brake until the
+        AS node answers FINISHED / EMERGENCY (or hold_s)."""
+        if not (self.as_gate and self.armed):
+            return
+        ok = result.get("status") == "ok" and result.get("stopped", True)
+        self.mission = "done" if ok else "failed"
+        self.hb.publish()
+        self.as_log.append({"t": time.monotonic(), "what": f"mission_{self.mission}"})
+        end = time.monotonic() + hold_s
+        while time.monotonic() < end and self._as_name() not in ("FINISHED", "EMERGENCY"):
+            self._publish(Command(brake=1.0))
+            self.spin_for(0.02)
+        result["as_state"] = self._as_name()
+        self.as_log.append({"t": time.monotonic(), "what": "as_answer", "state": result["as_state"]})
+
     def _store(self, name: str, m) -> None:
         setattr(self, name, m)
         self.cb_count += 1
@@ -250,6 +302,9 @@ class AcRosEnv:
         self.pub.publish(msg)
 
     def _check(self) -> None:
+        if self.as_gate and self.estop is None and self.armed and self._as_name() != "DRIVING":
+            self.estop = {"t0": time.monotonic(), "still": None, "state": self._as_name()}
+            self.as_log.append({"t": self.estop["t0"], "what": "estop", "state": self.estop["state"]})
         if self.vs is not None and self.vs.paused:
             raise Interrupted("game_paused")
         ds = self.ds
@@ -263,6 +318,22 @@ class AcRosEnv:
         if self.armed:
             self.release()
         self._wait(lambda: self.vs is not None and not self.vs.paused, 3600.0, "the game to be unpaused")
+        if self.as_gate:
+            self.mission, self.estop = "running", None
+            if not self._settle(self.still_timeout_s):
+                raise Interrupted("not_standing_still")
+            if not self.ready:          # the look at the start: no arm, the car's brakes hold it
+                return self.obs()
+            end = time.monotonic() + self.go_timeout_s
+            while self._as_name() != "DRIVING":
+                if self._as_name() in ("EMERGENCY", "OFF", "FINISHED") or time.monotonic() > end:
+                    self.ready = False
+                    raise Interrupted(f"as:{self._as_name()} before the go", human=True)
+                rclpy.spin_once(self.node, timeout_sec=0.02)
+            self.as_log.append({"t": time.monotonic(), "what": "go_seen"})
+            self._arm()
+            self.as_log.append({"t": time.monotonic(), "what": "armed", "epoch": self.epoch})
+            return self.obs()
         if self.platform == "realcar":
             # people put the car at the start; the stack only waits for it to stand still
             if not self._settle(self.still_timeout_s):
@@ -333,9 +404,27 @@ class AcRosEnv:
     # shadow drivers run there, so they do not delay the executed command); None = nothing
     after_send = None
 
+    def _estop_cmd(self, cmd: Command) -> Command:
+        """AS gate: armed while the AS is not DRIVING: zero throttle + full brake until the car stands, then
+        disarm and stop (no re-arm)."""
+        e, now = self.estop, time.monotonic()
+        if self.odom is not None and self.obs().speed < 0.15:
+            e["still"] = e["still"] or now
+        else:
+            e["still"] = None
+        if (e["still"] is not None and now - e["still"] > 0.3) or now - e["t0"] > 8.0:
+            self.as_log.append({"t": now, "what": "estop_release", "standstill": e["still"] is not None})
+            self.release()
+            raise Interrupted(f"as:{e['state']}", human=True)
+        return Command(steer=cmd.steer, throttle=0.0, brake=1.0)
+
     def step(self, cmd: Command) -> Obs:
         self._check()
-        self._publish(cmd)
+        passive = self.as_gate and not self.armed     # the look before the go: send nothing
+        if self.estop is not None:
+            cmd = self._estop_cmd(cmd)
+        if not passive:
+            self._publish(cmd)
         n0 = self.odom_count
         if self.after_send is not None:
             self.after_send()
@@ -345,7 +434,7 @@ class AcRosEnv:
             now = time.monotonic()
             if now - start > self.stale_s:
                 raise Interrupted("stale_ground_truth")
-            if now - last_pub > 0.08:  # slow frame: keep the bridge's 200 ms lease alive
+            if now - last_pub > 0.08 and not passive:  # slow frame: keep the bridge's 200 ms lease alive
                 self._publish(cmd)
                 last_pub = now
         n1 = self.odom_count
@@ -363,6 +452,7 @@ class AcRosEnv:
             except TimeoutError:
                 pass
         self.armed = False
+        self.ready = False
 
     def close(self) -> None:
         try:

@@ -1,23 +1,33 @@
 """Real-car bringup: the FS autonomy stack on the contract topics only (docs/16 section 2, contract.py).
 
-    # the car (car_bridge running, ROS_DOMAIN_ID of the car): skidpad, MPC with the grip store, odom from the INS
-    pixi run realcar --vehicle <spec.json> --event skidpad:skidpad_std:ksae --odom /ac/ground_truth/ego/odom
-    # an estimated odom instead (L1's localization), the car's own cone detector instead of the LiDAR node
-    pixi run realcar --vehicle <spec.json> --event accel:accel_std --odom <estimated odom> --cones /ac/sensing/cones
-    # AC-free run: mock_ac + ac_relay on ROS_DOMAIN_ID 52 (set in-process; never 43) and an isolated shared-memory namespace; the relay's
-    # virtual cone detector stands in for the car's; the car is put at the start (as people would) with one sim
-    # command from here, never from the stack; the stack's ROS graph is checked against the contract
-    pixi run realcar --mock FSK-2026-Skidpad --vehicle docs/profiles/fs_spec_example.json \
-        --event skidpad:skidpad_std:ksae --episodes 1 --report data/realcar/mock_run.json
+    # the car (car_bridge running, ROS_DOMAIN_ID of the car): the AS node waits for the mission the car_bridge
+    # selects (dashboard switch -> /ac/as/select_mission), then runs its course + driver (as_state.MISSIONS)
+    pixi run realcar --vehicle <spec.json> --odom /ac/ground_truth/ego/odom
+    # the mission preselected from here (the pit laptop), an estimated odom, the car's own cone detector
+    pixi run realcar --vehicle <spec.json> --mission acceleration --odom <estimated odom> --cones /ac/sensing/cones
+    # a contract-v1 car_bridge (no /ac/as/car): no AS node, the driver arms at standstill as before
+    pixi run realcar --vehicle <spec.json> --no-as --event skidpad:skidpad_std:ksae
+    # AC-free run: mock_ac + ac_relay on ROS_DOMAIN_ID 54 (set in-process; never 43) and an isolated shared-memory
+    # namespace; the relay's virtual cone detector stands in for the car's; the car is put at the start (as people
+    # would) with one sim command from here, never from the stack; a sim car_bridge (SimCarBridge) plays the car's
+    # AS signals and the operators: DSMS on, an early start-button press, the mission, the go in READY, and per
+    # --scenario a RES press or a stopped course node while driving; the stack's ROS graph is checked against the
+    # contract and the AS timeline against the rules
+    pixi run realcar --mock FSK-2026-Skidpad --vehicle docs/profiles/fs_spec_example.json --mission skidpad \
+        --scenario mission --report data/realcar/mock_run.json
+    # the same on the running game (its relay, domain 43; holds the game lock): --game <the game's track>
 
 Processes (each with its own hidden console, stopped with Ctrl+C, all in a kill-on-close job):
+  as_state.py                        the AS node (contract v2): state machine, /ac/as/state (not with --no-as)
   perception_node.py --source lidar  (unless --cones names a platform detector topic, e.g. /ac/sensing/cones)
   perception_course.py               the map + course fit (CourseEstimate), --odom, --vehicle
-  drive.py --platform realcar        MPC (+ the st estimator) on the course node's course; no teleport, no game lock
+  drive.py --platform realcar        MPC (+ the st estimator) on the course node's course; no teleport, no game lock;
+                                     --as-gate: arms only in AS DRIVING, brakes + disarms when the AS leaves it
 Remaps (what the car may name differently): --odom, --cones, --lidar, --camera. The course topics are the stack's.
 --vehicle: a vehicle spec (laplab-vehicle-spec/1: built here into the DynEnv model the MPC distils, the estimator
-model and the MPC's actuator rate limits) or a sensor fragment (then --model is needed). Drive-by-wire, RES and the
-watchdog are the car_bridge's (DriveState.DISARM_RES / DISARM_FAULT stop the stack; it never re-arms on its own).
+model and the MPC's actuator rate limits) or a sensor fragment (then --model is needed). Drive-by-wire, RES, DSB and
+the watchdog are the car_bridge's (DriveState.DISARM_RES / DISARM_FAULT stop the stack; it never re-arms on its own);
+the AS state is the stack's (as_state.py, docs/16 section 2.3).
 Data policy: the built files of a team spec go under data/ (git-ignored); --out defaults there.
 """
 from __future__ import annotations
@@ -38,9 +48,16 @@ SUP = REPO / "apps" / "supervisor"
 if str(SUP) not in sys.path:
     sys.path.insert(0, str(SUP))
 
-STACK_NODES = {"drive": ("laplab", "/"), "course": ("perception_course", "/"), "perception": ("perception_cones", "/")}
-MOCK_DOMAIN = "52"          # never the game's 43 (pixi.toml activation sets 43: this is set in-process)
-MOCK_NAMESPACE = "realcar_mock"
+STACK_NODES = {"drive": ("laplab", "/"), "course": ("perception_course", "/"), "perception": ("perception_cones", "/"),
+               "as": ("as_supervisor", "/")}
+MOCK_DOMAIN = "54"          # never the game's 43 (pixi.toml activation sets 43: this is set in-process)
+GAME_DOMAIN = "43"
+# AS timeline bounds (the sim car_bridge's presses -> the AS node's state, seen on the topics)
+AS_RES_S = 0.3              # RES / stop button -> EMERGENCY
+AS_BRAKE_S = 0.3            # EMERGENCY -> the first full-brake, zero-throttle command
+AS_STOP_S = 6.0             # EMERGENCY -> standstill
+AS_HOLD_S = 2.0             # FINISHED / EMERGENCY must hold this long after the drive is done (latched)
+TRIGGER_MPS = 6.0           # --scenario res / heartbeat: the press comes once the car drives faster than this
 # the drive lease is 200 ms: a solve that hangs must hand over to the trim driver well before it runs out (the
 # default watchdog, 0.25 s, would cost the lease and disarm the car)
 # A re-arm loads a spare solver on a worker thread, which starved the control thread for 0.86 s on a loaded
@@ -177,13 +194,17 @@ def graph_check(seconds: float, names: list[str], platform: str = "realcar") -> 
 
 
 class Monitor:
-    """What the stack puts on the contract topics, seen from outside: the course node's CourseEstimate (typed,
-    latched) and the driver's DriveCommand stream."""
+    """What the stack puts on the contract topics, seen from outside, on its own executor thread (the probes of
+    graph_check / place_car spin other nodes meanwhile): the course node's CourseEstimate (typed, latched), the
+    driver's DriveCommand stream, and the AS timeline: AsState changes, DriveState armed changes, the commands and
+    the speed with their receive times (time.monotonic, the same clock as the SimCarBridge's presses)."""
 
-    def __init__(self):
+    def __init__(self, with_as: bool = True):
+        import threading
         import rclpy
+        from rclpy.executors import SingleThreadedExecutor
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-        from ac_msgs.msg import CourseEstimate, DriveCommand
+        from ac_msgs.msg import CourseEstimate, DriveCommand, DriveState, VehicleState
         if not rclpy.ok():
             rclpy.init()
         self.rclpy = rclpy
@@ -191,10 +212,34 @@ class Monitor:
         self.courses: list = []
         self.cmd = {"n": 0, "steer_min": 0.0, "steer_max": 0.0, "pedal_min": 0.0, "pedal_max": 0.0, "gap_max_s": 0.0}
         self._last = None
+        self.as_events: list = []      # [(t, state, reason, blocking)] on every change
+        self.as_now = None             # the newest AsState
+        self.armed: list = []          # [(t, armed, disarm_reason)] on every change
+        self.cmds: list = []           # [(t, throttle, brake)]
+        self.speed: list = []          # [(t, speed)] (~ 10 Hz)
         latched = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        rel = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         self.node.create_subscription(CourseEstimate, "/ac/perception/course", self.courses.append, latched)
         self.node.create_subscription(DriveCommand, "/ac/drive/command", self._on_cmd,
                                       QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.node.create_subscription(DriveState, "/ac/drive/state", self._on_ds, rel)
+        self.node.create_subscription(VehicleState, "/ac/vehicle/state", self._on_vs, rel)
+        if with_as:
+            from ac_msgs.msg import AsState
+            self.node.create_subscription(AsState, "/ac/as/state", self._on_as,
+                                          QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                                     durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.v = None
+        self.ex = SingleThreadedExecutor()
+        self.ex.add_node(self.node)
+        self.thread = threading.Thread(target=self._spin, daemon=True)
+        self.thread.start()
+
+    def _spin(self) -> None:
+        try:
+            self.ex.spin()
+        except Exception:  # noqa: BLE001  (shutdown)
+            pass
 
     def _on_cmd(self, m) -> None:
         c, now = self.cmd, time.monotonic()
@@ -205,11 +250,30 @@ class Monitor:
         c["steer_min"], c["steer_max"] = min(c["steer_min"], m.steering), max(c["steer_max"], m.steering)
         c["pedal_min"] = min(c["pedal_min"], m.throttle, m.brake)
         c["pedal_max"] = max(c["pedal_max"], m.throttle, m.brake)
+        self.cmds.append((now, float(m.throttle), float(m.brake)))
+
+    def _on_ds(self, m) -> None:
+        if not self.armed or self.armed[-1][1] != bool(m.armed):
+            self.armed.append((time.monotonic(), bool(m.armed), int(m.disarm_reason)))
+
+    def _on_vs(self, m) -> None:
+        self.v = float(m.speed_mps)
+        now = time.monotonic()
+        if not self.speed or now - self.speed[-1][0] >= 0.1:
+            self.speed.append((now, self.v))
+
+    def _on_as(self, m) -> None:
+        from as_state import STATE_NAMES
+        self.as_now = m
+        name = STATE_NAMES.get(int(m.state), str(m.state))
+        if not self.as_events or self.as_events[-1][1] != name:
+            self.as_events.append((time.monotonic(), name, m.reason, list(m.blocking)))
+
+    def state(self) -> str:
+        return self.as_events[-1][1] if self.as_events else ""
 
     def spin(self, seconds: float) -> None:
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            self.rclpy.spin_once(self.node, timeout_sec=0.05)
+        time.sleep(seconds)
 
     def course_check(self, kind: str, track: str) -> dict:
         """The typed courses received: version, kind, and (when the layout is known: the mock's track) the static
@@ -240,7 +304,153 @@ class Monitor:
         return out
 
     def close(self) -> None:
+        self.ex.shutdown(timeout_sec=2.0)
         self.node.destroy_node()
+
+
+class SimCarBridge:
+    """The car's side of the AS (what car_bridge does on the car) for the mock / game runs, on the Monitor's node:
+    AsCarSignals at 50 Hz (DSMS, DSB armed = DSMS on, the brakes hold, standstill = speed < 0.1 m/s, the RES / stop
+    button, the start-button count) and the operators' actions, each with its time: dsms(), go(), res()."""
+
+    def __init__(self, mon: Monitor):
+        from ac_msgs.msg import AsCarSignals
+        self.mon, self.Msg = mon, AsCarSignals
+        self.dsms_on, self.stop, self.go_count = False, False, 0
+        self.actions: list = []        # [(t, what)]
+        self.pub = mon.node.create_publisher(AsCarSignals, "/ac/as/car", 10)
+        mon.node.create_timer(0.02, self._tick)
+
+    def _tick(self) -> None:
+        m = self.Msg()
+        m.header.stamp = self.mon.node.get_clock().now().to_msg()
+        m.dsms_on, m.dsb_armed, m.dsb_triggered = self.dsms_on, self.dsms_on, False
+        m.brake_pressure_ok, m.brake_pressure_bar = self.dsms_on, float("nan")
+        m.emergency_stop, m.go_count = self.stop, self.go_count
+        m.standstill = self.mon.v is not None and abs(self.mon.v) < 0.1
+        self.pub.publish(m)
+
+    def _act(self, what: str) -> float:
+        now = time.monotonic()
+        self.actions.append((now, what))
+        return now
+
+    def dsms(self, on: bool) -> float:
+        self.dsms_on = on
+        return self._act(f"dsms_{'on' if on else 'off'}")
+
+    def go(self) -> float:
+        self.go_count += 1
+        return self._act("go")
+
+    def res(self, pressed: bool) -> float:
+        self.stop = pressed
+        return self._act(f"res_{'pressed' if pressed else 'released'}")
+
+
+def select_mission(mon: Monitor, mission: str, timeout_s: float = 10.0) -> dict:
+    """The pit laptop / the dashboard switch: SelectMission on the AS node (from the Monitor's node)."""
+    import as_state
+    from ac_msgs.srv import SelectMission
+    cli = mon.node.create_client(SelectMission, "/ac/as/select_mission")
+    if not cli.wait_for_service(timeout_sec=timeout_s):
+        raise TimeoutError("no /ac/as/select_mission (AS node not up)")
+    req = SelectMission.Request()
+    req.mission = as_state.MISSION_IDS[mission]
+    fut = cli.call_async(req)
+    end = time.monotonic() + timeout_s
+    while not fut.done() and time.monotonic() < end:
+        time.sleep(0.02)
+    r = fut.result() if fut.done() else None
+    return {"accepted": bool(r and r.accepted), "message": r.message if r else "timeout", "event": r.event if r else ""}
+
+
+def select_mission_wait(mon: Monitor, timeout_s: float) -> int:
+    """The car: wait until the car_bridge (or anyone) has selected a mission on the AS node."""
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        m = mon.as_now
+        if m is not None and int(m.mission) != 0 and m.event:
+            return int(m.mission)
+        time.sleep(0.1)
+    raise TimeoutError("no mission selected on /ac/as/select_mission")
+
+
+def as_verdict(mon: Monitor, car: SimCarBridge | None, scenario: str, marks: dict) -> dict:
+    """The AS timeline against the rules and the scenario (times: receive times on the Monitor, presses on the
+    SimCarBridge, one clock). marks: {"select": t, "early_go": t, "go": t, "trigger": t, "drive_done": t, "end": t}."""
+    ev = mon.as_events
+    seq = [s for _, s, _, _ in ev]
+    first = {}
+    for t, s, r, b in ev:
+        first.setdefault(s, (t, r, b))
+    out = {"sequence": seq, "reasons": [r for _, _, r, _ in ev], "actions": car.actions if car else [],
+           "checks": {}}
+    c = out["checks"]
+    t_drv = first.get("DRIVING", (None,))[0]
+
+    def rel(t):
+        return None if t is None or t_drv is None else round(t - t_drv, 3)
+    # before the go: never armed, never any throttle; the early press (no mission, CHECK) did nothing
+    armed_before = [a for a in mon.armed if a[1] and (t_drv is None or a[0] < t_drv)]
+    thr_before = [x for x in mon.cmds if x[1] > 0.0 and (t_drv is None or x[0] < t_drv)]
+    c["no_drive_before_go"] = not armed_before and not thr_before
+    eg = marks.get("early_go")
+    st_eg = [s for t, s, _, _ in ev if eg is not None and t <= eg]
+    # the early press came in CHECK before the mission was selected, and DRIVING only after the press in READY
+    c["early_go_ignored"] = eg is not None and st_eg[-1:] == ["CHECK"] and eg < marks.get("select", -1.0) and \
+        t_drv is not None and t_drv >= marks.get("go", 1e18)
+    t_chk, t_rdy = first.get("CHECK", (None,))[0], first.get("READY", (None,))[0]
+    out["check_s"] = None if t_chk is None or t_rdy is None else round(t_rdy - t_chk, 3)
+    c["ready_after_check_5s"] = t_rdy is not None and t_rdy - max(t_chk, marks.get("select", t_chk)) >= 5.0 - 0.1
+    go = marks.get("go")
+    out["go_to_driving_s"] = None if go is None or t_drv is None else round(t_drv - go, 3)
+    c["driving_after_go"] = go is not None and t_drv is not None and 0.0 <= t_drv - go <= AS_RES_S
+    arm_t = [a[0] for a in mon.armed if a[1] and t_drv is not None and a[0] >= t_drv]
+    out["armed_after_driving_s"] = rel(arm_t[0]) if arm_t else None
+    end = marks.get("end", time.monotonic())
+    last_t, last_s = (ev[-1][0], ev[-1][1]) if ev else (None, "")
+    if scenario == "mission":
+        c["order"] = seq[:5] == ["OFF", "CHECK", "READY", "DRIVING", "FINISHED"] or \
+            seq[:4] == ["CHECK", "READY", "DRIVING", "FINISHED"]
+        t_fin = first.get("FINISHED", (None,))[0]
+        out["finished_s"] = rel(t_fin)
+        v_fin = [v for t, v in mon.speed if t_fin is not None and t >= t_fin]
+        c["finished_standstill"] = bool(v_fin) and max(v_fin) < 0.2
+        c["finished_latched"] = last_s == "FINISHED" and t_fin is not None and end - t_fin >= AS_HOLD_S
+    else:
+        t_em = first.get("EMERGENCY", (None, "", []))
+        trig = marks.get("trigger")
+        out["trigger_s"] = rel(trig)
+        out["emergency_s"] = rel(t_em[0])
+        out["emergency_reason"] = t_em[1]
+        out["trigger_to_emergency_s"] = None if trig is None or t_em[0] is None else round(t_em[0] - trig, 3)
+        c["order"] = "DRIVING" in seq and seq[seq.index("DRIVING") + 1:seq.index("DRIVING") + 2] == ["EMERGENCY"]
+        bound = AS_RES_S if scenario == "res" else __import__("as_state").HEARTBEAT_TIMEOUT_S + 0.5
+        want = "emergency_stop" if scenario == "res" else "heartbeat:perception_course"
+        c["emergency_in_time"] = trig is not None and t_em[0] is not None and 0.0 <= t_em[0] - trig <= bound
+        c["emergency_reason"] = t_em[1] == want
+        v_trig = [v for t, v in mon.speed if trig is not None and t <= trig]
+        out["speed_at_trigger"] = round(v_trig[-1], 2) if v_trig else None
+        c["was_moving"] = bool(v_trig) and v_trig[-1] > 1.0
+        if t_em[0] is not None:
+            after = [x for x in mon.cmds if x[0] > t_em[0]]
+            full = [x for x in after if x[1] == 0.0 and x[2] >= 0.99]
+            out["first_brake_s"] = round(full[0][0] - t_em[0], 3) if full else None
+            late = [x for x in after if x[0] > t_em[0] + AS_BRAKE_S]
+            c["brake_in_time"] = bool(full) and full[0][0] - t_em[0] <= AS_BRAKE_S
+            c["only_brake_after"] = bool(late) and all(x[1] == 0.0 and x[2] >= 0.99 for x in late)
+            stop = [t for t, v in mon.speed if t > t_em[0] and v < 0.2]
+            out["stop_s"] = round(stop[0] - t_em[0], 2) if stop else None
+            c["stopped"] = bool(stop) and stop[0] - t_em[0] <= AS_STOP_S
+            v_after = [v for t, v in mon.speed if stop and t > stop[0] + 1.0]
+            c["stays_stopped"] = bool(v_after) and max(v_after) < 0.2
+        else:
+            c["brake_in_time"] = c["only_brake_after"] = c["stopped"] = c["stays_stopped"] = False
+        c["emergency_latched"] = last_s == "EMERGENCY" and t_em[0] is not None and end - t_em[0] >= AS_HOLD_S
+    c["disarmed_at_end"] = bool(mon.armed) and not mon.armed[-1][1]
+    out["pass"] = all(c.values())
+    return out
 
 
 def joined_domain() -> int:
@@ -338,7 +548,11 @@ def verdict(summary: dict, record: str, n_episodes: int) -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vehicle", required=True, help="vehicle spec or sensor fragment JSON")
-    ap.add_argument("--event", required=True, help="layout prior: skidpad:skidpad_std:ksae or accel:accel_std")
+    ap.add_argument("--mission", default="", choices=["", "acceleration", "accel", "skidpad"],
+                    help="select this mission on the AS node (the pit laptop); default: wait for the car_bridge's")
+    ap.add_argument("--event", default="", help="course + driver config instead of the mission's "
+                                                "(skidpad:skidpad_std:ksae, accel:accel_std); required with --no-as")
+    ap.add_argument("--no-as", action="store_true", help="contract v1: no AS node, the driver arms at standstill")
     ap.add_argument("--odom", default="/ac/ground_truth/ego/odom", help="pose input (INS or an estimated odom)")
     ap.add_argument("--cones", default="", help="a platform cone detector topic (e.g. /ac/sensing/cones); default: "
                                                 "run perception_node --source lidar -> /ac/perception/cones")
@@ -351,10 +565,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default="", help="built files and logs (default data/realcar/<vehicle>)")
     ap.add_argument("--domain", default="", help="ROS_DOMAIN_ID for the stack (default: the environment's)")
     ap.add_argument("--mock", default="", help="AC-free run on mock_ac + ac_relay with this track")
+    ap.add_argument("--game", default="", help="run on the running game's relay (domain 43) with this track (the "
+                                               "game's); holds the game lock")
+    ap.add_argument("--scenario", default="mission", choices=["mission", "res", "heartbeat"],
+                    help="mock / game: the sim car_bridge's script: the full mission, a RES press while driving, or "
+                         "the course node stopped while driving")
     ap.add_argument("--report", default="", help="write the run summary (verdict, graph check) as JSON")
     ap.add_argument("--timeout-s", type=float, default=300.0, help="stop everything after this long")
+    ap.add_argument("--lock-wait-s", type=float, default=900.0, help="--game: wait this long for the game lock")
     a = ap.parse_args(argv)
-
+    sim = a.mock or a.game
+    with_as = not a.no_as
+    if a.mock and a.game:
+        raise SystemExit("--mock or --game, not both")
+    if not with_as and not a.event:
+        raise SystemExit("--no-as needs --event")
+    if sim and with_as and not a.mission:
+        raise SystemExit("--mock / --game with the AS: give --mission (the sim car_bridge selects it)")
+    if a.scenario != "mission" and not (sim and with_as):
+        raise SystemExit("--scenario res / heartbeat: only on --mock / --game with the AS")
+    import as_state
     out = Path(a.out) if a.out else default_out(a.vehicle)
     log_dir = out / "logs" / time.strftime("%Y%m%d_%H%M%S")
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -365,29 +595,54 @@ def main(argv: list[str] | None = None) -> int:
     if a.mock:
         # the mock's own shared memory and ROS domain, as the ROS e2e tests: never the game's
         env["ROS_DOMAIN_ID"] = a.domain or MOCK_DOMAIN
-        env["AC_AUTONOMY_SHM_NAMESPACE"] = MOCK_NAMESPACE
-        if env["ROS_DOMAIN_ID"] == "43":
+        env["AC_AUTONOMY_SHM_NAMESPACE"] = f"realcar_mock_{env['ROS_DOMAIN_ID']}"
+        if env["ROS_DOMAIN_ID"] == GAME_DOMAIN:
             raise SystemExit("--mock on the game's ROS domain 43: refusing")
+    elif a.game:
+        env["ROS_DOMAIN_ID"] = GAME_DOMAIN
+        env.pop("AC_AUTONOMY_SHM_NAMESPACE", None)
     elif a.domain:
         env["ROS_DOMAIN_ID"] = a.domain
     os.environ.update({k: env[k] for k in ("ROS_DOMAIN_ID", "AC_AUTONOMY_SHM_NAMESPACE") if k in env})
+    if a.game:
+        os.environ.pop("AC_AUTONOMY_SHM_NAMESPACE", None)
     py = sys.executable
     cones = a.cones or "/ac/perception/cones"
-    if a.mock and not a.cones:
+    if sim and not a.cones:
         cones = "/ac/sensing/cones"          # the relay's virtual detector (mock_ac renders no images)
     from supervisor import make_kill_on_close_job
     job = make_kill_on_close_job()
     procs: dict[str, Proc] = {}
-    summary = {"vehicle": a.vehicle, "event": a.event, "odom": a.odom, "cones": cones, "mock": a.mock or None,
-               "ros_domain_id": env.get("ROS_DOMAIN_ID"), "files": files, "logs": str(log_dir), "record": record}
+    expected_exit: set = set()               # processes this run stops on purpose (--scenario heartbeat: course)
+    marks: dict = {}
+    summary = {"vehicle": a.vehicle, "mission": a.mission or None, "event": a.event or None, "odom": a.odom,
+               "cones": cones, "mock": a.mock or None, "game": a.game or None, "scenario": a.scenario,
+               "with_as": with_as, "ros_domain_id": env.get("ROS_DOMAIN_ID"), "files": files, "logs": str(log_dir),
+               "record": record}
+    mon = car = lock = None
 
     def early_exit() -> str:
-        return ", ".join(f"{k} exited {p.p.poll()}" for k, p in procs.items() if k != "drive" and not p.running())
+        return ", ".join(f"{k} exited {p.p.poll()}" for k, p in procs.items()
+                         if k != "drive" and k not in expected_exit and not p.running())
 
     try:
         summary["node_domain_id"] = joined_domain()
         if a.mock and summary["node_domain_id"] == 43:      # before any node of ours or the mock's talks
             raise SystemExit("--mock: this process joined ROS domain 43 (the game's): refusing")
+        if a.game:
+            from gamelock import GameLock, GameLockHeld
+            lock = GameLock(f"realcar_bringup AS {a.scenario}")
+            end = time.monotonic() + a.lock_wait_s
+            while True:
+                try:
+                    lock.acquire()
+                    break
+                except GameLockHeld as e:
+                    if time.monotonic() > end:
+                        lock = None
+                        raise RuntimeError(f"game lock held: {e}") from None
+                    time.sleep(10.0)
+            summary["game_lock_at"] = time.strftime("%H:%M:%S")
         if a.mock:
             exe = REPO / "ros2" / "install" / "lib" / "ac_relay"
             # the mock + relay stand for the car's platform (its own computer): above the batch work, as the drive
@@ -401,25 +656,52 @@ def main(argv: list[str] | None = None) -> int:
         summary["platform"] = wait_platform(a.odom)
         if not summary["platform"]["ok"]:
             raise RuntimeError(f"the platform delivers no {a.odom} / /ac/vehicle/state")
-        if a.mock:
-            summary["placed"] = place_car(a.mock, a.event)
-        mon = Monitor()
-        if not a.cones and not a.mock:
+        mon = Monitor(with_as)
+        event = a.event
+        if with_as:
+            # the AS node first: the mission decides the course + driver config
+            procs["as"] = Proc("as", [py, str(HERE / "as_state.py"), "--critical", "laplab,perception_course"],
+                               env, log_dir, job, priority=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
+            end = time.monotonic() + 30.0
+            while not mon.state() and time.monotonic() < end and not early_exit():
+                mon.spin(0.1)
+            if not mon.state():
+                raise RuntimeError(f"no /ac/as/state from the AS node ({early_exit() or 'up'})")
+            if sim:
+                car = SimCarBridge(mon)
+                marks["dsms"] = car.dsms(True)
+                mon.spin(1.0)
+                marks["early_go"] = car.go()            # the start button before the mission and RTAD: no effect
+                mon.spin(1.0)
+            if a.mission:
+                r = select_mission(mon, a.mission)
+                marks["select"] = time.monotonic()
+                if car is not None:
+                    car.actions.append((marks["select"], f"select_{a.mission}"))
+                summary["select"] = r
+                if not r["accepted"]:
+                    raise RuntimeError(f"mission {a.mission} rejected: {r['message']}")
+            m_id = select_mission_wait(mon, 3600.0)
+            event = a.event or as_state.MISSIONS[m_id][1]
+            summary["mission_id"], summary["event"] = m_id, event
+        if sim:
+            summary["placed"] = place_car(a.mock or a.game, event)
+        if not a.cones and not sim:
             procs["perception"] = Proc("perception", [py, str(HERE / "perception_node.py"), "--source", "lidar",
                                                       "--lidar", a.lidar, "--camera", a.camera, "--topic", cones,
                                                       "--below-normal"], env, log_dir, job)
         course_log = log_dir / "course.jsonl"
-        procs["course"] = Proc("course", [py, str(HERE / "perception_course.py"), "--event", a.event, "--cones", cones,
+        procs["course"] = Proc("course", [py, str(HERE / "perception_course.py"), "--event", event, "--cones", cones,
                                           "--odom", a.odom, "--vehicle", files["vehicle"], "--below-normal",
                                           "--log", str(course_log)], env, log_dir, job)
         cand = (f"name=mpc,driver=mpc.driver:make,est=st,model={files['model']},params={files['params']}")
         dargs = [py, str(HERE / "drive.py"), "--env", "ros", "--platform", "realcar", "--odom", a.odom, "--vehicle",
-                 files["vehicle"], "--event", a.event, "--cand", cand, "--est-model", files["model"],
+                 files["vehicle"], "--event", event, "--cand", cand, "--est-model", files["model"],
                  "--perception", f"ros:{cones},protocol=online,remote=1", "--episodes", str(a.episodes),
-                 "--record", record, "--overwrite"]
+                 "--record", record, "--overwrite"] + (["--as-gate"] if with_as else [])
         # the controller is the real-time process (the car computer's first task): above the batch work
         procs["drive"] = Proc("drive", dargs, env, log_dir, job, priority=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
-        names = ["drive", "course"] + (["perception"] if "perception" in procs else [])
+        names = ["drive", "course"] + (["perception"] if "perception" in procs else []) + (["as"] if with_as else [])
         end = time.monotonic() + a.timeout_s
         # the graph once the course node has published (the driver has asked for it: subscribed by then)
         while procs["drive"].running() and time.monotonic() < end and not early_exit() and not mon.courses:
@@ -427,22 +709,58 @@ def main(argv: list[str] | None = None) -> int:
         if procs["drive"].running() and not early_exit():
             summary["graph"] = graph_check(8.0, names)
         while procs["drive"].running() and time.monotonic() < end and not early_exit():
-            mon.spin(0.5)
-        mon.spin(0.5)
-        summary["course"] = mon.course_check(bench_kind(a.event), a.mock)
+            if car is not None:             # the operators: go once RTAD shows, then the scenario's event
+                now = time.monotonic()
+                if "go" not in marks and mon.state() == "READY":
+                    mon.spin(1.0)
+                    marks["go"] = car.go()
+                elif (a.scenario != "mission" and "go" in marks and "trigger" not in marks
+                      and mon.state() == "DRIVING" and (mon.v or 0.0) > TRIGGER_MPS):
+                    if a.scenario == "res":
+                        marks["trigger"] = car.res(True)
+                    else:
+                        marks["trigger"] = time.monotonic()
+                        car.actions.append((marks["trigger"], "stop_course_node"))
+                        expected_exit.add("course")
+                        procs["course"].stop()
+                elif a.scenario == "res" and "trigger" in marks and car.stop and now - marks["trigger"] > 1.0:
+                    car.res(False)          # released: the AS stays in EMERGENCY (latched)
+            mon.spin(0.05)
+        marks["drive_done"] = time.monotonic()
+        mon.spin(AS_HOLD_S + 0.5)           # FINISHED / EMERGENCY must hold
+        marks["end"] = time.monotonic()
+        summary["course"] = mon.course_check(bench_kind(event), a.mock or a.game)
         summary["commands"] = {k: round(v, 3) for k, v in mon.cmd.items()}
         summary["early_exit"] = early_exit() or None
         summary["timed_out"] = procs["drive"].running()
         summary["drive_exit"] = procs["drive"].p.poll()
+        if with_as:
+            summary["as"] = as_verdict(mon, car, a.scenario, marks)
     except Exception as e:  # noqa: BLE001
         summary["error"] = f"{type(e).__name__}: {e}"
     finally:
-        for k in ("drive", "perception", "course", "relay", "mock"):
+        for k in ("drive", "perception", "course", "as", "relay", "mock"):
             if k in procs:
                 summary.setdefault("exit", {})[k] = procs[k].stop()
+        if mon is not None:
+            mon.close()
+        if lock is not None:
+            lock.release()
         log = (log_dir / "drive.log").read_text(encoding="utf-8", errors="replace") if (log_dir / "drive.log").exists() else ""
         summary["drive_tail"] = log.strip().splitlines()[-6:]
-    summary["verdict"] = verdict(summary, record, a.episodes)
+        summary["marks"] = {k: round(v, 3) for k, v in marks.items()}
+    if a.scenario == "mission":
+        summary["verdict"] = verdict(summary, record, a.episodes)
+    else:                                   # the drive stops on the emergency: no finished episode to judge
+        c = {"processes_up": not summary.get("early_exit"),
+             "drive_exit_human": summary.get("drive_exit") == 2,
+             "contract_only": bool(summary.get("graph")) and not summary["graph"]["violations"]
+             and not summary["graph"]["missing"]}
+        summary["verdict"] = {"checks": c, "episodes": []}
+    if with_as:
+        asv = summary.get("as") or {"checks": {"as_timeline": False}}
+        summary["verdict"]["checks"].update({f"as_{k}": v for k, v in asv["checks"].items()})
+    summary["verdict"]["pass"] = all(summary["verdict"]["checks"].values())
     if summary.get("error") or summary.get("timed_out"):
         summary["verdict"]["pass"] = False
     if a.report:
@@ -452,6 +770,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{'PASS' if vd['pass'] else 'FAIL'}: {json.dumps(vd['checks'])}", flush=True)
     for e in vd["episodes"]:
         print("  episode:", json.dumps(e), flush=True)
+    if summary.get("as"):
+        print("  AS:", json.dumps({k: v for k, v in summary["as"].items() if k not in ("checks", "actions")}),
+              flush=True)
     print("  course topic:", json.dumps(summary.get("course")), flush=True)
     print("  drive commands:", json.dumps(summary.get("commands")), flush=True)
     for k in ("error", "early_exit", "timed_out"):
