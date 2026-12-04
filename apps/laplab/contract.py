@@ -118,6 +118,9 @@ TOPICS: tuple[Topic, ...] = (
 # ROS-internal topics / services every node has (not part of the contract)
 _INTERNAL = re.compile(r"^/(rosout|parameter_events)$|/(describe|get|list|set)_parameters(_atomically)?$|"
                        r"/get_parameter_types$|/get_type_description$")
+# Visualization for people (Foxglove, docs/20): /ac/viz/... publications are outside the contract (no node may consume
+# them: a subscription to one is still a violation), so adding one does not change the contract version
+_VIZ = re.compile(r"^/ac/viz/")
 
 
 def _pattern(name: str) -> str:
@@ -154,7 +157,7 @@ def check_graph(graph: dict, platform: str = "realcar") -> list[dict]:
     for node, io in graph.items():
         for what, kind in (("sub", "topic"), ("cli", "service"), ("pub", "topic"), ("srv", "service")):
             for topic, types in io.get(what, []):
-                if _INTERNAL.search(topic):
+                if _INTERNAL.search(topic) or (what == "pub" and _VIZ.match(topic)):
                     continue
                 types = [types] if isinstance(types, str) else list(types)
                 ents = find(topic, kind=kind)

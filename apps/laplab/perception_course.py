@@ -13,6 +13,8 @@ estimated odom on the car), keeps the map, fits the event's course and publishes
                                                      and lane edges, quality (fit rms, cones, scans), limited, pose0
   /ac/perception/map         ac_msgs/ConeArray       node -> anyone  map cones in the odom frame (2 Hz),
                                                      confidence = hits / scans since the reset
+  /ac/viz/perception/map     MarkerArray             the same map for Foxglove (2 Hz): a cylinder per cone in its
+                                                     colour, opacity from the confidence (docs/20)
   /diagnostics               DiagnosticArray         heartbeat (1 Hz; WARN while an episode runs without poses)
 
 Inside, a course is a payload dict (CourseServer.step(): "episode", "seq", "phase", "stamp", "kind", "geo" (course
@@ -407,6 +409,34 @@ def gt_course_for(event: str, vehicle):
     return course
 
 
+VIZ_RGB = {1: (0.10, 0.40, 1.00), 2: (1.00, 0.85, 0.05), 3: (1.00, 0.45, 0.05), 4: (1.00, 0.45, 0.05),
+           0: (0.60, 0.60, 0.60)}             # Cone.COLOR_*: the relay's GT cone marker colours, grey unknown
+
+
+def map_markers(arr):
+    """visualization_msgs/MarkerArray of a ConeArray map: DELETEALL, then a cylinder per cone (opacity 0.3 + 0.7 x
+    confidence); ns perception_map, id = the cone's index."""
+    from visualization_msgs.msg import Marker, MarkerArray
+    out = MarkerArray()
+    clear = Marker()
+    clear.header = arr.header
+    clear.ns, clear.action = "perception_map", Marker.DELETEALL
+    out.markers.append(clear)
+    for c in arr.cones:
+        m = Marker()
+        m.header = arr.header
+        m.ns, m.id, m.type, m.action = "perception_map", int(c.id), Marker.CYLINDER, Marker.ADD
+        big = int(c.color) == 4
+        m.scale.x = m.scale.y = 0.28 if big else 0.22
+        m.scale.z = 0.5 if big else 0.32
+        m.pose.position.x, m.pose.position.y, m.pose.position.z = c.position.x, c.position.y, 0.5 * m.scale.z
+        m.pose.orientation.w = 1.0
+        m.color.r, m.color.g, m.color.b = VIZ_RGB.get(int(c.color), VIZ_RGB[0])
+        m.color.a = float(0.3 + 0.7 * min(1.0, max(0.0, c.confidence)))
+        out.markers.append(m)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--event", required=True, help="skidpad:<track>:<scoring> or accel:<track> (the layout prior)")
@@ -458,6 +488,8 @@ def main(argv: list[str] | None = None) -> int:
                                             "scans": srv.feed.scans, **srv.stats})
     node.get_logger().info(f"course topics: {transport} (contract v{contract.CONTRACT_VERSION}), odom {a.odom}")
     pub_map = node.create_publisher(ConeArray, "/ac/perception/map", rel)
+    from visualization_msgs.msg import MarkerArray
+    pub_viz = node.create_publisher(MarkerArray, "/ac/viz/perception/map", QoSProfile(depth=2))
     frame = {"id": "odom"}
 
     def t_of(h):
@@ -532,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
                 c.confidence = float(min(1.0, conf[i]))
                 arr.cones.append(c)
             pub_map.publish(arr)
+            pub_viz.publish(map_markers(arr))
 
     node.create_timer(0.02, tick)
     t_end = time.monotonic() + a.seconds if a.seconds > 0 else math.inf

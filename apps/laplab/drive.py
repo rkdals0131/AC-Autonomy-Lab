@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import os
 import sys
 import time
 from dataclasses import asdict
@@ -93,6 +94,7 @@ class ShadowedDriver:
         self._pending = None                  # (obs, primary estimate, executed command) of the last act()
         self._ms: dict[str, float] = {}       # wall ms of the last flushed frame: "" = all, else per shadow
         self._ms_all: list[float] = []
+        self.last_obs = self.last_cmd = None   # the last act()'s observation and executed command (drive_viz)
 
     @property
     def shadow_cmds(self) -> dict:
@@ -163,6 +165,7 @@ class ShadowedDriver:
     def act(self, o):
         self.flush_shadows()                  # the previous frame's, if nothing asked for them yet
         cmd = self.primary.act(o)
+        self.last_obs, self.last_cmd = o, cmd
         self._pending = (o, getattr(self.primary, "last_seen", None), cmd)
         return cmd
 
@@ -440,6 +443,9 @@ def main(argv: list[str] | None = None) -> int:
                     "in-process perception map's poses, while the timer and cone hits stay on the GT")
     ap.add_argument("--vehicle", default="", help="ros: vehicle spec or sensor fragment JSON instead of "
                                                   "/ac/sensors/config")
+    ap.add_argument("--viz", default=os.environ.get("LAPLAB_DRIVE_VIZ", "on"), choices=["on", "off"],
+                    help="ros: the controller's internals, MPC plan and reference path for Foxglove (drive_viz.py: "
+                    "/ac/viz/drive/debug, /plan, /ref; default LAPLAB_DRIVE_VIZ or on)")
     ap.add_argument("--as-gate", action="store_true", help="ros: arm only while the stack's AS node (as_state.py, "
                     "contract v2) says DRIVING; brake + disarm when it leaves it; report the mission to it")
     args = ap.parse_args(argv)
@@ -562,6 +568,17 @@ def _run(args, cands, ros: bool) -> int:
         print(f"recording to {rec.dir}", flush=True)
     rows = []
     code = 0
+    vizs: dict = {}            # drive_viz.DriveViz per ROS node (a relay stall recreates the node)
+
+    def viz_for(e):
+        node = getattr(e, "node", None) if ros and args.viz == "on" else None
+        if node is None:
+            return None
+        if id(node) not in vizs:
+            from drive_viz import DriveViz
+            vizs[id(node)] = DriveViz(node)
+        return vizs[id(node)]
+
     try:
         for k in range(args.episodes):
             seed = args.seed + k
@@ -582,6 +599,8 @@ def _run(args, cands, ros: bool) -> int:
 
             def run(e, sd=sd, course=course, path=path, start=start):
                 feed = None
+                viz = viz_for(e)
+                odom = getattr(e, "odom", None)
                 timer = course.make_timer(path)
                 if perc is not None:
                     # --perception: stand at the start and map, fit the course, drive it (refits: OnlineRefit)
@@ -625,6 +644,8 @@ def _run(args, cands, ros: bool) -> int:
                     threads.tick()          # the solver workers prepare just started
                 if getattr(e, "as_gate", False):
                     e.mark_ready()          # the drivers are built: the next reset waits for the go
+                if viz is not None:     # the controller's internals + plan on /ac/viz (drive_viz.py, docs/20)
+                    viz.episode(sd, timer, frame_id=odom.header.frame_id if odom is not None else None)
                 try:
                     # the live loop (docs/16 section 2.2, K1): its threads at real-time priority and no full
                     # garbage collection while it drives; both kept up right after each command is out
@@ -632,6 +653,8 @@ def _run(args, cands, ros: bool) -> int:
 
                     def sent(sd=sd, gcl=gcl):
                         sd.flush_shadows()
+                        if viz is not None:
+                            viz.frame()     # after the shadows, before the young collection takes its garbage
                         if threads is not None:
                             threads.tick()
                             gcl.tick()
@@ -646,6 +669,8 @@ def _run(args, cands, ros: bool) -> int:
                         feed.close()
                 if hasattr(e, "frames_skipped"):
                     res["frames_skipped"] = e.frames_skipped - fs0
+                if viz is not None:
+                    res["viz"] = viz.stats()
                 if prep:
                     res["prepare"] = prep
                 if getattr(e, "cmd_gaps", None) is not None:
@@ -698,7 +723,7 @@ def _run(args, cands, ros: bool) -> int:
                                                                           "stopped", "stop_area", "crossings", "laps4",
                                                                           "progress_m", "attempts", "as_state",
                                                                           "frames_skipped", "state_est",
-                                                                          "slip", "prepare", "cmd_gaps")},
+                                                                          "slip", "prepare", "cmd_gaps", "viz")},
                    "cones": len(res.get("cones_hit", [])), "shadow_errors": dict(sd.shadow_errors),
                    "shadow_last_error": dict(sd.shadow_last_error)}
             if "perception" in res:
@@ -742,6 +767,8 @@ def _run(args, cands, ros: bool) -> int:
                          restarts=session.restarts if session else 0)
             rec.close()
         if session is not None:
+            for v in vizs.values():
+                v.close()
             session.close()
     ok = [r for r in rows if r.get("status") == "ok"]
     if rows:

@@ -64,6 +64,8 @@ B가 D의 예행입니다. AC 차의 데이터 시트(평문 INI)는 "팀이 CAD
 | `/ac/overlay/path` | `nav_msgs/msg/Path` | stack | AC only |  |
 | `/clock` | `rosgraph_msgs/msg/Clock` | platform | AC only |  |
 
+시각화 토픽 `/ac/viz/...`(Foxglove 대시보드, docs/20)은 사람이 보는 정보라 계약 밖입니다. 스택 노드가 내는 것은 그래프 대조에서 빼고, 어떤 노드도 구독하면 안 됩니다(구독은 위반으로 잡힘). 그래서 더하거나 빼도 계약 버전은 그대로입니다.
+
 조향 의미: `VehicleState.steering_deg_applied`는 **핸들 각도(deg, + 오른쪽)**, 정규화 명령 1.0 = `vehicle.steer_lock_deg`(= 최대 바퀴각 × 조향비, `vehicle_spec.sensor_fragment`가 씀). `DriveCommand.steer`는 [-1, 1], + 왼쪽(스택 내부 규약, car_bridge가 부호를 바꿔 EPS로).
 
 ### 2.1 계약 버전

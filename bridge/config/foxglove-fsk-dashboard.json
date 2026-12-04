@@ -117,7 +117,94 @@
       "activeTabIdx": 0,
       "tabs": [
         {
-          "title": "LiDAR",
+          "title": "Overview",
+          "layout": {
+            "first": "3D!overview",
+            "second": {
+              "first": {
+                "first": "Plot!ov_speed",
+                "second": "Plot!ov_steer",
+                "direction": "column",
+                "splitPercentage": 50
+              },
+              "second": {
+                "first": "Plot!ov_pedals",
+                "second": {
+                  "first": "StateTransitions!ov_states",
+                  "second": "RawMessages!ov_event",
+                  "direction": "column",
+                  "splitPercentage": 45
+                },
+                "direction": "column",
+                "splitPercentage": 30
+              },
+              "direction": "column",
+              "splitPercentage": 50
+            },
+            "direction": "row",
+            "splitPercentage": 55
+          }
+        },
+        {
+          "title": "Controller",
+          "layout": {
+            "first": {
+              "first": {
+                "first": "Plot!ct_grip",
+                "second": "Plot!ct_slack",
+                "direction": "row",
+                "splitPercentage": 50
+              },
+              "second": {
+                "first": "Plot!ct_time",
+                "second": "Plot!ct_fallback",
+                "direction": "row",
+                "splitPercentage": 50
+              },
+              "direction": "column",
+              "splitPercentage": 50
+            },
+            "second": {
+              "first": {
+                "first": "Plot!ct_tc",
+                "second": "Plot!ct_alpha",
+                "direction": "row",
+                "splitPercentage": 50
+              },
+              "second": {
+                "first": "StateTransitions!ct_mode",
+                "second": "RawMessages!ct_stats",
+                "direction": "row",
+                "splitPercentage": 60
+              },
+              "direction": "column",
+              "splitPercentage": 65
+            },
+            "direction": "column",
+            "splitPercentage": 62
+          }
+        },
+        {
+          "title": "Estimation",
+          "layout": {
+            "first": {
+              "first": "Plot!es_vx",
+              "second": "Plot!es_vy",
+              "direction": "row",
+              "splitPercentage": 50
+            },
+            "second": {
+              "first": "Plot!es_r",
+              "second": "Plot!es_pos",
+              "direction": "row",
+              "splitPercentage": 50
+            },
+            "direction": "column",
+            "splitPercentage": 50
+          }
+        },
+        {
+          "title": "Perception (LiDAR)",
           "layout": {
             "first": {
               "first": "3D!lidar_raw",
@@ -139,10 +226,574 @@
           "layout": "Plot!vehicle_motion"
         }
       ]
+    },
+    "3D!overview": {
+      "cameraState": {
+        "perspective": true,
+        "distance": 45,
+        "phi": 35,
+        "thetaOffset": 90,
+        "targetOffset": [
+          6,
+          0,
+          0
+        ],
+        "fovy": 45,
+        "near": 0.5,
+        "far": 5000
+      },
+      "followTf": "gt/base_link",
+      "followMode": "follow-position",
+      "scene": {
+        "transforms": {
+          "showLabel": false,
+          "axisScale": 1.0
+        }
+      },
+      "topics": {
+        "/ac/viz/drive/ref": {
+          "visible": true
+        },
+        "/ac/viz/drive/plan": {
+          "visible": true
+        },
+        "/ac/viz/perception/map": {
+          "visible": true
+        },
+        "/ac/ground_truth/cone_markers": {
+          "visible": true
+        },
+        "/ac/viz/lidar/clusters": {
+          "visible": true
+        },
+        "/ac/ground_truth/ego/pose": {
+          "visible": true,
+          "type": "arrow",
+          "arrowScale": [
+            2.0,
+            0.3,
+            0.3
+          ],
+          "color": "#ffffffff"
+        },
+        "/ac/estimation/odom": {
+          "visible": true,
+          "type": "arrow",
+          "arrowScale": [
+            2.0,
+            0.3,
+            0.3
+          ],
+          "color": "#ff40ffff"
+        },
+        "/ac/lidar/L20/deskewed": {
+          "visible": false
+        }
+      },
+      "layers": {
+        "grid": {
+          "layerId": "foxglove.Grid",
+          "visible": true,
+          "frameId": "world",
+          "size": 200,
+          "divisions": 40,
+          "lineWidth": 0.5,
+          "color": "#ffffff30",
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            0,
+            0,
+            0
+          ],
+          "order": 1
+        }
+      }
+    },
+    "Plot!ov_speed": {
+      "title": "Speed vs reference (m/s)",
+      "paths": [
+        {
+          "value": "/ac/ground_truth/ego/odom.twist.twist.linear.x",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "GT vx"
+        },
+        {
+          "value": "/ac/viz/drive/debug.vx",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "controller vx"
+        },
+        {
+          "value": "/ac/viz/drive/debug.v_ref",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "v_ref"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!ov_steer": {
+      "title": "Steering command [-1, 1] (+ left)",
+      "paths": [
+        {
+          "value": "/ac/drive/command.steering",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "command"
+        },
+        {
+          "value": "/ac/viz/drive/debug.steer",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "executed (frame log)"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30,
+      "minYValue": -1,
+      "maxYValue": 1
+    },
+    "Plot!ov_pedals": {
+      "title": "Throttle / brake",
+      "paths": [
+        {
+          "value": "/ac/drive/command.throttle",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "throttle"
+        },
+        {
+          "value": "/ac/drive/command.brake",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "brake"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30,
+      "minYValue": 0,
+      "maxYValue": 1
+    },
+    "StateTransitions!ov_states": {
+      "paths": [
+        {
+          "value": "/ac/as/state.state",
+          "timestampMethod": "receiveTime",
+          "label": "AS (0 OFF 1 CHECK 2 READY 3 DRIVING 4 FIN 5 EMG)"
+        },
+        {
+          "value": "/studio_script/event.phase",
+          "timestampMethod": "receiveTime",
+          "label": "judge phase"
+        },
+        {
+          "value": "/ac/viz/drive/debug.event_phase",
+          "timestampMethod": "receiveTime",
+          "label": "driver's course phase"
+        },
+        {
+          "value": "/ac/viz/drive/debug.mode",
+          "timestampMethod": "receiveTime",
+          "label": "controller mode"
+        }
+      ],
+      "isSynced": true,
+      "xAxisVal": "timestamp"
+    },
+    "RawMessages!ov_event": {
+      "topicPath": "/studio_script/event",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false,
+      "expansion": "all"
+    },
+    "Plot!ct_grip": {
+      "title": "Grip: posterior mean / sd and grip in use",
+      "paths": [
+        {
+          "value": "/ac/viz/drive/debug.mu_hat",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "mu_hat"
+        },
+        {
+          "value": "/ac/viz/drive/debug.mu_sd",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "mu_sd"
+        },
+        {
+          "value": "/ac/viz/drive/debug.grip",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "grip in use"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!ct_slack": {
+      "title": "Slack (early / horizon max)",
+      "paths": [
+        {
+          "value": "/ac/viz/drive/debug.slack",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "slack (early)"
+        },
+        {
+          "value": "/ac/viz/drive/debug.slack_max",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "slack_max"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!ct_time": {
+      "title": "Solve / frame time (ms)",
+      "paths": [
+        {
+          "value": "/ac/viz/drive/debug.solve_ms",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "solve"
+        },
+        {
+          "value": "/ac/viz/drive/debug.wall_ms",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "act() wall"
+        },
+        {
+          "value": "/studio_script/solve_stats.solve_ms_p99",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "solve p99 (600 fr)"
+        },
+        {
+          "value": "/ac/viz/drive/debug.pub_ms",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "viz publish"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!ct_fallback": {
+      "title": "Fallback / status / QP iterations",
+      "paths": [
+        {
+          "value": "/ac/viz/drive/debug.fallback",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "fallback"
+        },
+        {
+          "value": "/ac/viz/drive/debug.status",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "status (-4 hung)"
+        },
+        {
+          "value": "/ac/viz/drive/debug.qp_iter",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "qp_iter"
+        },
+        {
+          "value": "/studio_script/solve_stats.fallback_share",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "fallback share (600 fr)"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!ct_tc": {
+      "title": "Traction control",
+      "paths": [
+        {
+          "value": "/ac/viz/drive/debug.tc_slip",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "max slip ratio"
+        },
+        {
+          "value": "/ac/viz/drive/debug.tc_req",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "cut request"
+        },
+        {
+          "value": "/ac/viz/drive/debug.tc_cut",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "cut applied"
+        },
+        {
+          "value": "/ac/viz/drive/debug.throttle",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "throttle"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!ct_alpha": {
+      "title": "Front slip angle (deg)",
+      "paths": [
+        {
+          "value": "/ac/viz/drive/debug.alpha_f0",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "now"
+        },
+        {
+          "value": "/ac/viz/drive/debug.alpha_f_pred",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "plan, frame end"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "StateTransitions!ct_mode": {
+      "paths": [
+        {
+          "value": "/ac/viz/drive/debug.mode",
+          "timestampMethod": "receiveTime",
+          "label": "mode"
+        },
+        {
+          "value": "/ac/viz/drive/debug.why",
+          "timestampMethod": "receiveTime",
+          "label": "fallback why"
+        }
+      ],
+      "isSynced": true,
+      "xAxisVal": "timestamp"
+    },
+    "RawMessages!ct_stats": {
+      "topicPath": "/studio_script/solve_stats",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false,
+      "expansion": "all"
+    },
+    "Plot!es_vx": {
+      "title": "vx (m/s): GT vs estimate",
+      "paths": [
+        {
+          "value": "/ac/ground_truth/ego/odom.twist.twist.linear.x",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "GT"
+        },
+        {
+          "value": "/ac/estimation/odom.twist.twist.linear.x",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "localization"
+        },
+        {
+          "value": "/ac/viz/drive/debug.est_vx",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "driver's estimator"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!es_vy": {
+      "title": "vy (m/s): GT vs estimate",
+      "paths": [
+        {
+          "value": "/ac/ground_truth/ego/odom.twist.twist.linear.y",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "GT"
+        },
+        {
+          "value": "/ac/estimation/odom.twist.twist.linear.y",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "localization"
+        },
+        {
+          "value": "/ac/viz/drive/debug.est_vy",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "driver's estimator"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!es_r": {
+      "title": "Yaw rate (rad/s): GT vs estimate",
+      "paths": [
+        {
+          "value": "/ac/ground_truth/ego/odom.twist.twist.angular.z",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "GT"
+        },
+        {
+          "value": "/ac/estimation/odom.twist.twist.angular.z",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "localization"
+        },
+        {
+          "value": "/ac/viz/drive/debug.est_yaw_rate",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "driver's estimator"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
+    },
+    "Plot!es_pos": {
+      "title": "Localization error vs GT (same stamp)",
+      "paths": [
+        {
+          "value": "/studio_script/est_error.pos_err_m",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "position (m)"
+        },
+        {
+          "value": "/studio_script/est_error.along_m",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "along (m)"
+        },
+        {
+          "value": "/studio_script/est_error.cross_m",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "cross (m)"
+        },
+        {
+          "value": "/studio_script/est_error.yaw_err_deg",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "yaw (deg)"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 30
     }
   },
   "globalVariables": {},
-  "userNodes": {},
+  "userNodes": {
+    "v1-event-state": {
+      "name": "event_state (judge JSON -> fields)",
+      "sourceCode": "// The event judge's state (/ac/event/state, std_msgs/String JSON laplab-event/1, docs/19) as fields.\nimport { Input } from \"./types\";\n\nexport const inputs = [\"/ac/event/state\"];\nexport const output = \"/studio_script/event\";\n\ntype Out = {\n  event: string; track: string; driver: string; run_id: string; phase: string; laps: string; n_laps: number;\n  current_s: number; timed_sum_s: number; cones: number; penalty_s: number; official_s: number; dnf: boolean;\n  reason: string; v_mps: number; stop: string;\n};\n\nconst num = (v: unknown): number => (typeof v === \"number\" ? v : NaN);\n\nexport default function script(ev: Input<\"/ac/event/state\">): Out | undefined {\n  let j: any;\n  try {\n    j = JSON.parse((ev.message as any).data);\n  } catch {\n    return undefined;\n  }\n  const laps: any[] = Array.isArray(j.laps) ? j.laps : [];\n  const st = j.stop ?? {};\n  return {\n    event: String(j.event ?? \"\"), track: String(j.track ?? \"\"), driver: String(j.driver ?? \"\"),\n    run_id: String(j.run_id ?? \"\"), phase: String(j.phase ?? \"\"),\n    laps: laps.map((l) => `${l.name} ${num(l.t_s).toFixed(3)}${l.timed ? \" (timed)\" : \"\"}`).join(\" | \"),\n    n_laps: laps.length, current_s: num(j.current_s), timed_sum_s: num(j.timed_sum_s), cones: num(j.cones),\n    penalty_s: num(j.penalty_s), official_s: num(j.official_s), dnf: Boolean(j.dnf), reason: String(j.reason ?? \"\"),\n    v_mps: num(j.v_mps),\n    stop: `standstill ${st.standstill} in_area ${st.in_area ?? \"-\"} nose_to_last_cone ${st.nose_to_last_cone_m ?? \"-\"} m`,\n  };\n}\n"
+    },
+    "v1-solve-stats": {
+      "name": "solve_stats (rolling p99, fallback share)",
+      "sourceCode": "// Rolling statistics of the controller's internals (/ac/viz/drive/debug) over the last WINDOW frames.\nimport { Input } from \"./types\";\n\nexport const inputs = [\"/ac/viz/drive/debug\"];\nexport const output = \"/studio_script/solve_stats\";\n\nconst WINDOW = 600; // 10 s at 60 Hz\nconst solve: number[] = [];\nconst wall: number[] = [];\nconst fb: number[] = [];\nlet frames = 0;\nlet hung = 0;\nlet late = 0;\nlet out = { frames: 0, solve_ms_p50: NaN, solve_ms_p99: NaN, solve_ms_max: NaN, wall_ms_p99: NaN, fallback_share: NaN,\n            hung_total: 0, deadline_misses_total: 0, pub_ms_p99: NaN };\nconst pub: number[] = [];\n\nfunction q(a: number[], p: number): number {\n  if (a.length === 0) return NaN;\n  const s = [...a].sort((x, y) => x - y);\n  return s[Math.min(s.length - 1, Math.floor(p * (s.length - 1)))];\n}\n\nfunction push(a: number[], v: number) {\n  if (!Number.isFinite(v)) return;\n  a.push(v);\n  if (a.length > WINDOW) a.shift();\n}\n\nexport default function script(ev: Input<\"/ac/viz/drive/debug\">) {\n  const m: any = ev.message;\n  frames += 1;\n  if (m.status === -4) hung += 1;\n  if (m.status === -4 || m.solve_ms > 100) late += 1; // contract.SOLVE_DEADLINE_MAX_S = 0.1 s\n  const solving = m.mode === \"mpc\" || m.mode === \"tail\" || m.mode === \"recover\" || m.mode === \"trim\";\n  if (solving) {\n    push(solve, m.solve_ms);\n    push(wall, m.wall_ms);\n    push(fb, m.fallback ? 1 : 0);\n  }\n  push(pub, m.pub_ms);\n  if (frames % 10 === 0) {\n    out = {\n      frames, solve_ms_p50: q(solve, 0.5), solve_ms_p99: q(solve, 0.99), solve_ms_max: q(solve, 1.0),\n      wall_ms_p99: q(wall, 0.99), fallback_share: fb.length ? fb.reduce((a, b) => a + b, 0) / fb.length : NaN,\n      hung_total: hung, deadline_misses_total: late, pub_ms_p99: q(pub, 0.99),\n    };\n  }\n  return out;\n}\n"
+    },
+    "v1-est-error": {
+      "name": "est_error (localization vs GT)",
+      "sourceCode": "// Localization error: /ac/estimation/odom against the GT odometry of the same stamp (else the newest older one).\nimport { Input } from \"./types\";\n\nexport const inputs = [\"/ac/ground_truth/ego/odom\", \"/ac/estimation/odom\"];\nexport const output = \"/studio_script/est_error\";\n\nconst gt = new Map<number, any>();\nconst keys: number[] = [];\nconst stamp = (h: any): number => h.stamp.sec + h.stamp.nanosec * 1e-9;\nconst yawOf = (q: any): number => Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));\n\nexport default function script(ev: Input<\"/ac/ground_truth/ego/odom\"> | Input<\"/ac/estimation/odom\">) {\n  const m: any = ev.message;\n  const t = Math.round(stamp(m.header) * 1e4) / 1e4;\n  if (ev.topic === \"/ac/ground_truth/ego/odom\") {\n    gt.set(t, m);\n    keys.push(t);\n    if (keys.length > 240) gt.delete(keys.shift() as number);\n    return undefined;\n  }\n  let g = gt.get(t);\n  let age = 0;\n  if (g === undefined) {\n    const older = keys.filter((k) => k <= t);\n    if (older.length === 0) return undefined;\n    const k = older[older.length - 1];\n    g = gt.get(k);\n    age = (t - k) * 1e3;\n  }\n  const dx = m.pose.pose.position.x - g.pose.pose.position.x;\n  const dy = m.pose.pose.position.y - g.pose.pose.position.y;\n  const yaw = yawOf(g.pose.pose.orientation);\n  let dyaw = yawOf(m.pose.pose.orientation) - yaw;\n  dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));\n  return {\n    dx_m: dx, dy_m: dy, pos_err_m: Math.hypot(dx, dy),\n    along_m: Math.cos(yaw) * dx + Math.sin(yaw) * dy, cross_m: -Math.sin(yaw) * dx + Math.cos(yaw) * dy,\n    yaw_err_deg: (dyaw * 180) / Math.PI,\n    vx_err: m.twist.twist.linear.x - g.twist.twist.linear.x, vy_err: m.twist.twist.linear.y - g.twist.twist.linear.y,\n    r_err: m.twist.twist.angular.z - g.twist.twist.angular.z, gt_age_ms: age,\n  };\n}\n"
+    }
+  },
   "playbackConfig": {
     "speed": 1
   },

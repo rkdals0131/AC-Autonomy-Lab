@@ -21,6 +21,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CourseCommand.msg"
   "msg/AsState.msg"
   "msg/AsCarSignals.msg"
+  "msg/DriveDebug.msg"
   "srv/DriveControl.srv"
   "srv/SimCommand.srv"
   "srv/SelectMission.srv"
