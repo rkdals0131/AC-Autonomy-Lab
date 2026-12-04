@@ -913,7 +913,15 @@ def node_main(a) -> int:
     latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     pub = node.create_publisher(Odometry, a.out, rel)
     st = {"wheels": {}, "vs": None, "pending": [], "episode": None, "course_seq": None, "frames": 0, "resets": 0,
-          "proc_ms": [], "err": ErrStats(), "last_gt": None, "skipped": 0, "last_wall": None, "gaps": 0, "imu": {}, "imu_poses": 0}
+          "proc_ms": [], "err": ErrStats(), "last_gt": None, "skipped": 0, "last_wall": None, "gaps": 0,
+          "imu": {}, "imu_missing": 0, "odom": {}, "newest": -math.inf}
+    wait_s = a.wait_ms * 1e-3
+
+    def keep(buf: dict, k: float, v) -> None:
+        buf[k] = v
+        while len(buf) > 120:
+            buf.pop(next(iter(buf)))
+        st["newest"] = max(st["newest"], k)
 
     def t_of(h):
         return h.stamp.sec + h.stamp.nanosec * 1e-9
@@ -927,25 +935,38 @@ def node_main(a) -> int:
         st["pending"] = []
         st["resets"] += 1
 
+    # every input is buffered by its header stamp and consumed in stamp order: a frame is processed once its
+    # wheel speeds and IMU sample are in, or once any input is wait_ms newer (then with what is there). The
+    # relay publishes odometry, wheels and vehicle state per frame in no fixed order; a car's sensors come at
+    # their own rates with their own stamps. The IMU is always a measured body motion (the simulator's, here
+    # /ac/vehicle/state), never a pose difference.
     def on_wheels(m):
-        w = st["wheels"]
-        w[round(t_of(m.header), 4)] = (np.array(m.angular_velocity_radps, float),
-                                       0.5 * (float(m.steering_angle_rad[0]) + float(m.steering_angle_rad[1])))
-        while len(w) > 60:
-            w.pop(next(iter(w)))
+        keep(st["wheels"], round(t_of(m.header), 4),
+             (np.array(m.angular_velocity_radps, float),
+              0.5 * (float(m.steering_angle_rad[0]) + float(m.steering_angle_rad[1]))))
+        drain()
 
     def on_vs(m):
         st["vs"] = (float(m.throttle_applied), float(m.brake_applied))
         a3, w3 = m.acceleration_base_mps2, m.angular_velocity_base_radps
-        if a3[0] or a3[1] or w3[2]:
-            imu = st["imu"]
-            imu[round(t_of(m.header), 4)] = (float(a3[0]), float(a3[1]), float(w3[2]))
-            while len(imu) > 60:
-                imu.pop(next(iter(imu)))
+        keep(st["imu"], round(t_of(m.header), 4), (float(a3[0]), float(a3[1]), float(w3[2])))
+        drain()
 
     def on_odom(m):
-        t1 = time.perf_counter()
         st["last_wall"] = time.monotonic()
+        keep(st["odom"], round(t_of(m.header), 4), m)
+        drain()
+
+    def drain():
+        od = st["odom"]
+        while od:
+            k = min(od)
+            if not ((k in st["wheels"] and k in st["imu"]) or st["newest"] > k + wait_s):
+                return
+            process(od.pop(k))
+
+    def process(m):
+        t1 = time.perf_counter()
         t = t_of(m.header)
         wk = st["wheels"].get(round(t, 4))
         if wk is None:          # the wheel message of this frame has not arrived: use the newest
@@ -967,11 +988,11 @@ def node_main(a) -> int:
             emu.step(t, x, y, yaw, vx, vy_ra, wk[0], wk[1])
         else:
             it = st["imu"].get(round(t, 4))
-            if it is None:
-                st["imu_poses"] += 1           # no body motion of this frame: from the pose difference
             meas = emu.step(t, x, y, yaw, vx, vy_ra, wk[0], wk[1], imu_truth=it)
             thr, brk = st["vs"] or (0.0, 0.0)
-            if meas["imu"] is None:             # no IMU sample over a gap: the estimate holds until the next frame
+            if it is None:                      # no IMU sample of this frame: the estimate holds
+                st["imu_missing"] += 1
+            elif meas["imu"] is None:           # a gap in the input: the estimate holds until the next frame
                 st["gaps"] += 1
             else:
                 loc.frame(t, meas["imu"], meas["omega"], meas["delta"], thr, brk)
@@ -1035,7 +1056,8 @@ def node_main(a) -> int:
     node.create_subscription(Odometry, a.odom, on_odom, rel)
     node.create_subscription(WheelState, a.wheels, on_wheels, rel)
     node.create_subscription(VehicleState, a.vehicle_state, on_vs, rel)
-    node.create_subscription(ConeArray, a.cones, on_cones, QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE))
+    node.create_subscription(ConeArray, a.cones, on_cones,             # best effort: also the relay's sensor QoS
+                             QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT))
     node.create_subscription(String, a.course, on_course, latched)
     node.create_subscription(String, a.course + "_cmd", on_cmd, QoSProfile(depth=20,
                                                                                        reliability=ReliabilityPolicy.RELIABLE))
@@ -1054,7 +1076,7 @@ def node_main(a) -> int:
     finally:
         pm = st["proc_ms"]
         summ = {"package": spec.label, "domain": os.environ.get("ROS_DOMAIN_ID", "0"), "frames": st["frames"], "resets": st["resets"], "skipped": st["skipped"],
-                "gaps": st["gaps"], "imu_from_poses": st["imu_poses"],
+                "gaps": st["gaps"], "imu_missing": st["imu_missing"],
                 "err_vs_gt": st["err"].summary(), "stats": loc.stats,
                 "proc_ms_p50": round(float(np.median(pm)), 3) if pm else None,
                 "proc_ms_p99": round(float(np.percentile(pm, 99)), 3) if pm else None}
@@ -1164,6 +1186,8 @@ def main(argv: list[str] | None = None) -> int:
                    "(after the first; 0 = never)")
     n.add_argument("--below-normal", action="store_true")
     n.add_argument("--wheel-cal", default="", help="calibrate's JSON (effective rolling radius)")
+    n.add_argument("--wait-ms", type=float, default=50.0, help="how long a frame waits for its wheel speeds and "
+                   "IMU sample (stamp-ordered buffer)")
     a = ap.parse_args(argv)
     if a.cmd == "calibrate":
         import dynfit

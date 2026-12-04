@@ -3,8 +3,9 @@
 Feature tests on synthetic data only (DynEnv default_params, skidpad_std, accel_std):
   - bench: Skidpad and Accel driven on the estimate of each sensor package (RTK GNSS/INS, cone landmarks, dead
     reckoning) finish without cones, within +1 % of the GT-state time, with the estimate's error bounded;
-  - the ROS node: fed a streamed run (GT odometry, wheels, pedals, cone scans, the course payload), it publishes
-    /ac/estimation/odom in the GT odometry's convention and tracks the run.
+  - the ROS node: fed a streamed run (GT odometry, wheels, pedals, best-effort cone scans as the relay sends them;
+    package cones with the course from perception_course), it publishes /ac/estimation/odom in the GT odometry's
+    convention and tracks the run.
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ sys.path.insert(0, str(REPO / "apps" / "laplab"))
 
 import bench  # noqa: E402
 from driver import default_params  # noqa: E402
+from localization import Geometry, _est_params  # noqa: E402
 
 HAVE_ROS = all(importlib.util.find_spec(m) is not None for m in ("rclpy", "ac_msgs", "nav_msgs", "std_msgs"))
 
@@ -72,14 +74,15 @@ class EstimatedStateDriving(unittest.TestCase):
             self.assertTrue(all(abs(x["bg_est_dps"] - x["bg_true_dps"]) < 0.05 for x in dr), dr)
 
 
-def _stream_run(event: str):
-    """A run in DynEnv (course driver, GT course): per frame the truth and the wheel signals, the cone scans of
-    the calibrated lidar table and the course payload (what perception_course would publish)."""
+def _stream_run(event: str, stand_s: float = 3.0):
+    """A run in DynEnv (course driver, GT course) after stand_s standing at the start (the static look): per
+    frame the truth, the wheel signals and the simulator's instantaneous body motion at base_link (ax, ay, yaw
+    rate: what the game's /ac/vehicle/state carries), and the cone scans of the calibrated lidar table.
+    Stamps > 0."""
     import perception as P
     from courses import make_course
     from dynenv import DynEnv
     from episode import EpisodeConfig, run_episode
-    from perception_course import course_to_geo
 
     env = DynEnv()
     p = default_params()
@@ -110,6 +113,14 @@ def _stream_run(event: str):
 
     res = run_episode(Rec(), course.make_driver(path, env.vehicle, p), course.make_timer(path),
                       course.start_pose(path), EpisodeConfig(traj_hz=0.0))
+    n = int(round(stand_s * 60.0))
+    t0 = frames[0][0]
+    stand = [(t0 - (n - k) / 60.0, *frames[0][1:4], 0.0, 0.0, 0.0, np.zeros(4), 0.0, 0.0, 1.0) for k in range(n)]
+    frames = [(f[0] + 10.0, *f[1:]) for f in stand + frames]
+    t, u, r = (np.array([f[k] for f in frames]) for k in (0, 4, 6))
+    v = np.array([f[5] for f in frames]) - r * Geometry(_est_params("default")).p_ref        # lateral velocity of base_link
+    ax, ay = np.gradient(u, t) - r * v, np.gradient(v, t) + r * u
+    frames = [(*f, (float(ax[k]), float(ay[k]), float(r[k]))) for k, f in enumerate(frames)]
     cones, labels = P.gt_cones(course)
     det = P.ConeDetector(P.perc_noise("lidar"), cones, labels, np.random.default_rng(5))
     scans, nxt = {}, -1.0
@@ -117,13 +128,16 @@ def _stream_run(event: str):
         if f[0] >= nxt - 1e-9:
             nxt = f[0] + 1.0 / det.cfg.hz
             scans[f[0]] = det.detect(f[1], f[2], f[3])[0]
-    return res, frames, scans, {"episode": "t", "seq": 0, "phase": "static", "geo": course_to_geo(course)}
+    return res, frames, scans
 
 
 @unittest.skipIf(not HAVE_ROS, "needs the ROS environment with ac_msgs built (pixi run build)")
 class LocalizationNode(unittest.TestCase):
     """The node on its own graph (a private ROS domain and namespaced topics, never the game's; UDP only: no
-    shared-memory segments), fed a streamed accel run with 2 s standing at the start, as on the start line."""
+    shared-memory segments), fed a streamed accel run with 3 s standing at the start, as on the start line. Cone
+    scans come best effort, as the relay's /ac/sensing/cones; with package cones the course comes from
+    perception_course (static look at the start), fed the same scans. The vehicle state (the body motion the
+    IMU is made of) comes a frame late, after the next frame's odometry: the node orders its inputs by stamp."""
 
     DOMAIN = "53"
 
@@ -135,13 +149,8 @@ class LocalizationNode(unittest.TestCase):
         from std_msgs.msg import String
         from localization import EST_ODOM
 
-        res, frames, scans, payload = _stream_run(event)
+        res, frames, scans = _stream_run(event)
         self.assertEqual(res["status"], "ok")
-        t0 = frames[0][0]
-        stand = [(t0 - (120 - k) / 60.0, *frames[0][1:4], 0.0, 0.0, 0.0, np.zeros(4), 0.0, 0.0, 1.0)
-                 for k in range(120)]
-        frames = [(f[0] + 10.0, *f[1:]) for f in stand + frames]     # stamps > 0
-        scans = {t + 10.0: v for t, v in scans.items()}
         iso = {"FASTDDS_BUILTIN_TRANSPORTS": "UDPv4", "ROS_DOMAIN_ID": self.DOMAIN}
         env = {**os.environ, **iso}
         saved = {k: os.environ.get(k) for k in iso}
@@ -151,31 +160,42 @@ class LocalizationNode(unittest.TestCase):
         proc = subprocess.Popen([sys.executable, str(REPO / "apps" / "laplab" / "localization.py"), "node",
                                  "--package", package, "--est-model", "default", "--odom", f"{ns}/gt", "--cones", f"{ns}/cones",
                                  "--out", f"{ns}{EST_ODOM}", "--wheels", f"{ns}/wheels", "--vehicle-state", f"{ns}/vs",
-                                 "--course", f"{ns}/course", "--seconds", "150", "--idle-exit", "2",
-                                 "--summary", str(summary)],
+                                 "--seconds", "150", "--idle-exit", "2", "--summary", str(summary)],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        procs = [proc]
+        if package == "cones":     # the private domain: the course node's fixed topic names stay off the game
+            procs.append(subprocess.Popen([sys.executable, str(REPO / "apps" / "laplab" / "perception_course.py"),
+                                           "--event", f"{event}:{event}_std", "--cones", f"{ns}/cones",
+                                           "--odom", f"{ns}/gt", "--seconds", "60"],
+                                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
         got: dict[float, Odometry] = {}
         rclpy.init()
         node = rclpy.create_node("loc_test_feed")
         try:
             rel = QoSProfile(depth=200, reliability=ReliabilityPolicy.RELIABLE)
-            latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
             p_odom = node.create_publisher(Odometry, f"{ns}/gt", rel)
             p_w = node.create_publisher(WheelState, f"{ns}/wheels", rel)
             p_vs = node.create_publisher(VehicleState, f"{ns}/vs", rel)
-            p_c = node.create_publisher(ConeArray, f"{ns}/cones", rel)
-            p_course = node.create_publisher(String, f"{ns}/course", latched)
+            p_c = node.create_publisher(ConeArray, f"{ns}/cones",
+                                        QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT))
+            p_cmd = node.create_publisher(String, "/ac/perception/course_cmd", rel)
+            course: list = []
+            node.create_subscription(String, "/ac/perception/course", lambda m: course.append(json.loads(m.data)),
+                                     QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE,
+                                                durability=DurabilityPolicy.TRANSIENT_LOCAL))
             node.create_subscription(Odometry, f"{ns}{EST_ODOM}",
                                      lambda m: got.__setitem__(round(m.header.stamp.sec + m.header.stamp.nanosec
                                                                      * 1e-9, 4), m), rel)
-            p_course.publish(String(data=json.dumps(payload)))
-            w0 = time.monotonic()                    # the node is up when it has matched our odometry topic
-            while p_odom.get_subscription_count() == 0 or p_w.get_subscription_count() == 0:
+            w0 = time.monotonic()                    # the nodes are up when they have matched our topics
+            while (p_odom.get_subscription_count() < len(procs) or p_w.get_subscription_count() == 0
+                   or p_c.get_subscription_count() < len(procs) or p_cmd.get_subscription_count() < len(procs)):
                 rclpy.spin_once(node, timeout_sec=0.05)
-                self.assertLess(time.monotonic() - w0, 90.0, "the node did not subscribe")
-            for f in frames:
-                t, x, y, yaw, vx, vy, r, om, dl, thr, brk = f
+                self.assertLess(time.monotonic() - w0, 90.0, "the nodes did not subscribe")
+            late = None
+            for i, f in enumerate(frames):
+                if i == 1:                           # a new run at the start, as drive.py's look_remote
+                    p_cmd.publish(String(data=json.dumps({"cmd": "reset", "episode": "t", "stamp": f[0]})))
+                t, x, y, yaw, vx, vy, r, om, dl, thr, brk, imu = f
                 stamp = divmod(int(round(t * 1e9)), 1_000_000_000)
                 w = WheelState()
                 w.header.stamp.sec, w.header.stamp.nanosec = stamp
@@ -183,8 +203,10 @@ class LocalizationNode(unittest.TestCase):
                 w.steering_angle_rad = [dl, dl, 0.0, 0.0]
                 p_w.publish(w)
                 vs = VehicleState()
+                vs.header.stamp.sec, vs.header.stamp.nanosec = stamp
                 vs.throttle_applied, vs.brake_applied = float(thr), float(brk)
-                p_vs.publish(vs)
+                vs.acceleration_base_mps2 = [imu[0], imu[1], 0.0]
+                vs.angular_velocity_base_radps = [0.0, 0.0, imu[2]]
                 if t in scans and len(scans[t]):
                     ca = ConeArray()
                     ca.header.stamp.sec, ca.header.stamp.nanosec = stamp
@@ -197,9 +219,13 @@ class LocalizationNode(unittest.TestCase):
                 o.pose.pose.orientation.z, o.pose.pose.orientation.w = math.sin(0.5 * yaw), math.cos(0.5 * yaw)
                 o.twist.twist.linear.x, o.twist.twist.linear.y, o.twist.twist.angular.z = float(vx), float(vy), float(r)
                 p_odom.publish(o)
+                if late is not None:
+                    p_vs.publish(late)
+                late = vs
                 w1 = time.monotonic()                # pace: twice real time
                 while time.monotonic() - w1 < 1.0 / 120.0:
                     rclpy.spin_once(node, timeout_sec=0.002)
+            p_vs.publish(late)
             n_last, w1 = -1, time.monotonic()        # until the estimates stop coming
             while len(got) != n_last and time.monotonic() - w1 < 30.0:
                 n_last = len(got)
@@ -209,6 +235,7 @@ class LocalizationNode(unittest.TestCase):
         finally:
             node.destroy_node()
             rclpy.shutdown()
+            outs = [q.communicate(timeout=200)[0] for q in procs[1:]]    # the course node ends by itself
             for k, v in saved.items():
                 if v is None:
                     os.environ.pop(k, None)
@@ -216,6 +243,8 @@ class LocalizationNode(unittest.TestCase):
                     os.environ[k] = v
             out, _ = proc.communicate(timeout=200)         # the node ends by itself (--idle-exit / --seconds)
         self.assertEqual(proc.returncode, 0, out)
+        if package == "cones":
+            self.assertTrue(course and course[0].get("geo"), outs)      # the course node fitted the course
         summ = json.loads(summary.read_text())
         summary.unlink()
         self.assertEqual(summ["domain"], self.DOMAIN)          # never the game's graph
@@ -240,13 +269,16 @@ class LocalizationNode(unittest.TestCase):
         self.assertLess(float(np.sqrt(np.mean(np.square(dyaw)))), 0.2)
         self.assertLess(float(np.sqrt(np.mean(np.square(dvx)))), 0.15)
         self.assertEqual(summ["resets"], 1)                 # one run frame: the standing start
+        # every frame got its own (late) IMU sample: the yaw rate is the measured one, never held or guessed
+        self.assertLess(summ["imu_missing"], 0.01 * summ["frames"])
+        self.assertLess(summ["err_vs_gt"]["r_rms_dps"], 0.5)
 
     def test_gnss_package(self):
         pairs, summ = self._run_node("gnss", "accel")
         self._check(pairs, summ, 0.08)
         self.assertGreater(summ["stats"]["gnss_used"], 50)
 
-    def test_cone_package_with_course_payload(self):
+    def test_cone_package_with_the_course_node(self):
         pairs, summ = self._run_node("cones", "accel")
         self._check(pairs, summ, 0.08)
         self.assertGreater(summ["stats"]["cone_used"], 100)
