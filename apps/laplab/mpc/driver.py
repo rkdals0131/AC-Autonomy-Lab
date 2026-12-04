@@ -911,7 +911,7 @@ class MpcDriver:
             self._grip_update(x0)
         self.sol.dist = self.dist
         self.sol.lag = self.lag
-        self.sol.fxsat = 1.0 if float(self.params["mpc_recover"]) > 0.0 else 0.0
+        self.sol.fxsat = 0.0
         self.sol.grip = self.grip
         Xg, Ug = self._guess(x0)
         stage = self.ref.stage(s_abs, Xg[:, IX["s"]])
@@ -936,6 +936,9 @@ class MpcDriver:
         elif self.sol.lim_nodes is not None:
             iters = max(iters, 2)          # far from the warm start's linearization while the slide lasts
         self.funnel_on = self.sol.lim_nodes is not None
+        # the friction-limited longitudinal force only in a slide: normal driving keeps the model it was tuned with
+        # (a launch or a braking zone near the friction limit would otherwise plan with a different car)
+        self.sol.fxsat = 1.0 if self.funnel_on else 0.0
         gate = (math.radians(float(self.params["mpc_recover_max_deg"])) if recover else
                 self.limits.alim_r + math.radians(float(self.params["mpc_slide_deg"])))
         if alpha_r > gate:
