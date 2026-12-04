@@ -148,6 +148,7 @@ class LocalizationNode(unittest.TestCase):
         from nav_msgs.msg import Odometry
         from std_msgs.msg import String
         from localization import EST_ODOM
+        from perception_course import command_to_msg, course_messages, msg_to_payload
 
         res, frames, scans = _stream_run(event)
         self.assertEqual(res["status"], "ok")
@@ -178,9 +179,11 @@ class LocalizationNode(unittest.TestCase):
             p_vs = node.create_publisher(VehicleState, f"{ns}/vs", rel)
             p_c = node.create_publisher(ConeArray, f"{ns}/cones",
                                         QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT))
-            p_cmd = node.create_publisher(String, "/ac/perception/course_cmd", rel)
+            M, _ = course_messages("auto")            # the typed course topics, or JSON on an older install
+            p_cmd = node.create_publisher(M.CourseCommand if M else String, "/ac/perception/course_cmd", rel)
             course: list = []
-            node.create_subscription(String, "/ac/perception/course", lambda m: course.append(json.loads(m.data)),
+            node.create_subscription(M.CourseEstimate if M else String, "/ac/perception/course",
+                                     lambda m: course.append(msg_to_payload(m) if M else json.loads(m.data)),
                                      QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE,
                                                 durability=DurabilityPolicy.TRANSIENT_LOCAL))
             node.create_subscription(Odometry, f"{ns}{EST_ODOM}",
@@ -194,7 +197,8 @@ class LocalizationNode(unittest.TestCase):
             late = None
             for i, f in enumerate(frames):
                 if i == 1:                           # a new run at the start, as drive.py's look_remote
-                    p_cmd.publish(String(data=json.dumps({"cmd": "reset", "episode": "t", "stamp": f[0]})))
+                    cmd = {"cmd": "reset", "episode": "t", "stamp": f[0]}
+                    p_cmd.publish(command_to_msg(cmd, M) if M else String(data=json.dumps(cmd)))
                 t, x, y, yaw, vx, vy, r, om, dl, thr, brk, imu = f
                 stamp = divmod(int(round(t * 1e9)), 1_000_000_000)
                 w = WheelState()

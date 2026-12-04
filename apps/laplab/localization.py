@@ -1034,21 +1034,30 @@ def node_main(a) -> int:
         # already late by the detector's own latency: apply at once if the filter has passed the capture time
         st["pending"].append((tm, "scan", tm, xy))
 
+    from perception_course import course_messages, msg_to_command, msg_to_payload
+    M, transport = course_messages(a.transport)
+
     def on_course(m):
-        try:
-            c = json.loads(m.data)
-        except ValueError:
-            return
+        if M is not None:
+            c = msg_to_payload(m)
+        else:
+            try:
+                c = json.loads(m.data)
+            except ValueError:
+                return
         if c.get("geo") and (a.follow_refits or c.get("episode") != st["episode"]):
             loc.set_landmarks(CourseLandmarks.from_geo(c["geo"]))
             st["episode"], st["course_seq"] = c.get("episode"), c.get("seq")
             node.get_logger().info(f"landmarks: episode {c.get('episode')} seq {c.get('seq')} ({c['geo']['kind']})")
 
     def on_cmd(m):
-        try:
-            c = json.loads(m.data)
-        except ValueError:
-            return
+        if M is not None:
+            c = msg_to_command(m)
+        else:
+            try:
+                c = json.loads(m.data)
+            except ValueError:
+                return
         if c.get("cmd") == "reset":         # a new run at the start: the landmarks of the old one are void
             loc.set_landmarks(None)
             st["episode"] = None
@@ -1058,12 +1067,12 @@ def node_main(a) -> int:
     node.create_subscription(VehicleState, a.vehicle_state, on_vs, rel)
     node.create_subscription(ConeArray, a.cones, on_cones,             # best effort: also the relay's sensor QoS
                              QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT))
-    node.create_subscription(String, a.course, on_course, latched)
-    node.create_subscription(String, a.course + "_cmd", on_cmd, QoSProfile(depth=20,
-                                                                                       reliability=ReliabilityPolicy.RELIABLE))
+    node.create_subscription(M.CourseEstimate if M else String, a.course, on_course, latched)
+    node.create_subscription(M.CourseCommand if M else String, a.course + "_cmd", on_cmd,
+                             QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE))
     import os
     node.get_logger().info(f"localization {spec.label}: {a.odom} -> {a.out} "
-                           f"(ROS_DOMAIN_ID {os.environ.get('ROS_DOMAIN_ID', '0')})")
+                           f"(course topics {transport}, ROS_DOMAIN_ID {os.environ.get('ROS_DOMAIN_ID', '0')})")
     t_end = time.monotonic() + a.seconds if a.seconds > 0 else math.inf
     try:
         while rclpy.ok() and time.monotonic() < t_end:
@@ -1175,7 +1184,9 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--cones", default="/ac/perception/cones")
     n.add_argument("--wheels", default="/ac/wheels/state")
     n.add_argument("--vehicle-state", default="/ac/vehicle/state")
-    n.add_argument("--course", default="/ac/perception/course", help="the course payload (and <course>_cmd)")
+    n.add_argument("--course", default="/ac/perception/course", help="the course estimate (and <course>_cmd)")
+    n.add_argument("--transport", default="auto", choices=["auto", "msg", "json"],
+                   help="course topics as perception_course.py --transport (auto: ac_msgs CourseEstimate when built)")
     n.add_argument("--out", default=EST_ODOM)
     n.add_argument("--follow-refits", action="store_true", help="landmarks follow every course refit (default: "
                    "the episode's first course only, no map-localization loop)")
