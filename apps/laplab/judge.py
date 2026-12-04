@@ -58,6 +58,11 @@ MOVE_MPS = 0.3              # the run starts when the car moves faster than this
 STANDSTILL_MPS = 0.3        # standstill after the scored part (episode.py's stop rule)
 TELEPORT_M = 2.0            # a jump between two frames this much longer than the speed explains: a teleport
 NO_STOP_S = 30.0            # no standstill this long after the scored part: DNF no_stop
+RULES = {"stop_fail": "dnf", "stop_penalty_s": 2.0, "cone_penalty_s": 2.0}
+STOP_FAIL_MODES = ("dnf", "penalty")
+ESTOP_OWNER = "launcher_estop"
+DISARM_ESTOP = {1: "lease_timeout", 4: "panic", 9: "res", 10: "fault"}
+AS_EMERGENCY = 5
 EVENTS = {"skidpad": "skidpad", "acceleration": "acceleration", "accel": "acceleration", "none": "none"}
 SKID_PHASES = ("entry", "right_1", "right_2", "left_1", "left_2")
 LAP_NAMES = ("right_1", "right_2", "left_1", "left_2")
@@ -80,14 +85,17 @@ class SkidpadRun:
     the car's rear passes the finish marker, then stopping; at the first standstill SkidpadCourse.stop_check."""
     event = "skidpad"
 
-    def __init__(self, course: SkidpadCourse):
+    def __init__(self, course: SkidpadCourse, rules: dict):
         self.course = course
+        self.rules = rules
         self.path = course.path({"line": 0.0})
         self.timer = course.make_timer(self.path)
         self.t_begin: float | None = None
         self.exit_off = False
         self.stop: dict | None = None    # stop_check at the standstill
         self.live_stop: dict | None = None
+        self.detail = ""
+        self.stop_penalty = 0.0
 
     def staging_pose(self) -> tuple[float, float, float]:
         return self.course.start_pose(self.path)
@@ -109,7 +117,7 @@ class SkidpadRun:
         self.live_stop = sc
         if o.speed <= STANDSTILL_MPS:
             self.stop = sc
-            return ("finished", "") if sc["in"] else ("dnf", self._stop_reason(sc))
+            return ("finished", "") if sc["in"] else stop_verdict(self, self._stop_reason(sc))
         if o.t - tm.crossings[4] > NO_STOP_S:
             return "dnf", "no_stop"
         return ("stopping" if sc["rear_past_finish_m"] > 0.0 else "exit"), ""
@@ -143,12 +151,13 @@ class SkidpadRun:
         cones = len(tm.hit)
         official = None
         if tm.status == "ok" and phase != "dnf":
-            official = tm.result()["record_s"]
+            official = _r(tm.result()["record_s"] + self.stop_penalty, 4)
         stop = self.stop or self.live_stop
         return {"laps": laps, "timed_sum_s": _r(sum(l["t_s"] for l in laps if l["timed"])) if laps else None,
                 "cones": cones, "cone_ids": list(tm.hit), "cones_hit_xy": _xy(c.geo.cones_xy, tm.hit),
                 "penalty_s": _r(c.cone_penalty * cones, 3),
                 "official_s": official, "record_rule": c.RECORD_RULE[c.scoring],
+                "stop_penalty_s": self.stop_penalty,
                 "stop": {"standstill": bool(self.stop is not None),
                          "nose_to_last_cone_m": stop["nose_to_last_cone_m"] if stop else None,
                          "in_lane": stop["in_lane"] if stop else None,
@@ -159,22 +168,31 @@ class SkidpadRun:
 
 class AccelRun:
     """An acceleration run on AccelTimer: timed from the nose crossing the start line to the nose crossing the
-    finish line (AccelCourse.length_m); braking after it until the standstill (no stop rule: reported only)."""
+    finish line (AccelCourse.length_m); braking after it until the standstill, the stop judged against the cones
+    past the finish line."""
     event = "acceleration"
 
-    def __init__(self, course: AccelCourse):
+    def __init__(self, course: AccelCourse, rules: dict):
         self.course = course
+        self.rules = rules
         self.path = course.path({})
         self.timer = AccelTimer(self.course)
         self.t_begin: float | None = None
         self.stop: dict | None = None
         self.live_stop: dict | None = None
+        self.exit_off = False
+        self.detail = ""
+        self.stop_penalty = 0.0
+        cones = np.asarray(course.cones_xy, float).reshape(-1, 2)
+        al = (cones - course.start_line) @ course.dir if len(cones) else np.zeros(0)
+        past = al[al > course.length_m + 0.5]
+        self.zone_end = float(past.max()) if len(past) else None
 
     def staging_pose(self) -> tuple[float, float, float]:
         return self.course.start_pose(self.path)
 
     def stop_check(self, o: Obs) -> dict:
-        """Nose to the lane's last cone along the axis (no cones: the end of the run-off), footprint in the lane."""
+        """Nose to the last cone past the finish line along the axis (None: no such cones), footprint in the lane."""
         c, v = self.course, self.course.vehicle
         h = np.array([math.cos(o.yaw), math.sin(o.yaw)])
         n = np.array([-h[1], h[0]])
@@ -182,9 +200,8 @@ class AccelRun:
         corners = [p + bx * h + by * n for bx in (-v.rear_m, v.front_m) for by in (-v.half_width_m, v.half_width_m)]
         al = [float((q - c.start_line) @ c.dir) for q in corners]
         la = [float((q - c.start_line) @ c.normal) for q in corners]
-        cones = np.asarray(c.cones_xy, float).reshape(-1, 2)
-        end = float(((cones - c.start_line) @ c.dir).max()) if len(cones) else c.length_m + c.run_out_m
-        return {"nose_to_last_cone_m": round(end - max(al), 2),
+        end = self.zone_end
+        return {"nose_to_last_cone_m": None if end is None else round(end - max(al), 2),
                 "in_lane": bool(max(abs(x) for x in la) <= c.half_width_m)}
 
     def update(self, o: Obs) -> tuple[str, str]:
@@ -196,9 +213,17 @@ class AccelRun:
             return "dnf", tm.reason
         if tm.status != "ok":
             return "run", ""
-        self.live_stop = self.stop_check(o)
+        self.live_stop = sc = self.stop_check(o)
+        if self.zone_end is not None and not sc["in_lane"]:
+            self.exit_off = True
         if o.speed <= STANDSTILL_MPS:
-            self.stop = self.live_stop
+            self.stop = sc
+            if self.zone_end is None:
+                return "finished", ""
+            if sc["nose_to_last_cone_m"] < 0.0:
+                return stop_verdict(self, "stop_past_last_cone")
+            if self.exit_off:
+                return stop_verdict(self, "exit_off_course")
             return "finished", ""
         if o.t - tm.t_finish > NO_STOP_S:
             return "dnf", "no_stop"
@@ -220,13 +245,26 @@ class AccelRun:
         return {"laps": laps, "timed_sum_s": laps[0]["t_s"] if laps else None, "cones": cones,
                 "cone_ids": list(tm.hit), "cones_hit_xy": _xy(self.course.cones_xy, tm.hit),
                 "penalty_s": _r(self.course.CONE_PENALTY_S * cones, 3),
-                "official_s": res["cost"] if tm.status == "ok" and phase != "dnf" else None,
+                "official_s": _r(res["cost"] + self.stop_penalty, 4) if tm.status == "ok" and phase != "dnf" else None,
                 "record_rule": f"start -> finish line ({self.course.length_m:g} m, nose) "
                                f"+ {self.course.CONE_PENALTY_S:g} s/cone",
+                "stop_penalty_s": self.stop_penalty,
                 "splits": res["splits"], "v_finish_mps": res["v_finish"],
                 "stop": {"standstill": bool(self.stop is not None),
                          "nose_to_last_cone_m": stop["nose_to_last_cone_m"] if stop else None,
-                         "in_lane": stop["in_lane"] if stop else None, "in_area": None}}
+                         "in_lane": stop["in_lane"] if stop else None, "in_area": None,
+                         "zone_end_m": _r(self.zone_end, 2), "exit_off": self.exit_off}}
+
+
+def stop_verdict(run, why: str) -> tuple[str, str]:
+    """A failed stop: DNF stop_fail, or finished with stop_penalty_s in "penalty" mode; before the finish: DNF."""
+    if why == "stop_before_finish":
+        return "dnf", why
+    run.detail = why
+    if run.rules["stop_fail"] == "penalty":
+        run.stop_penalty = float(run.rules["stop_penalty_s"])
+        return "finished", ""
+    return "dnf", "stop_fail"
 
 
 # ----------------------------------------------------------------------------------------------- the judge
@@ -242,7 +280,7 @@ class EventJudge:
         self.tracks_dir = Path(tracks_dir)
         self.sink = sink
         self.cones_xy: np.ndarray | None = None
-        self.sel = {"event": "none", "track": "", "driver": "", "scoring": ""}
+        self.sel = {"event": "none", "track": "", "driver": "", "scoring": "", "rules": dict(RULES)}
         self.run = None
         self.course = None
         self.phase, self.reason = "idle", ""
@@ -253,6 +291,12 @@ class EventJudge:
         self.frames = 0
         self.wall_start: float | None = None
         self.logged: list[dict] = []
+        self.detail = ""
+        self.estop: dict | None = None
+        self.discarded = ""
+        self._as_prev: int | None = None
+        self._car_prev: bool | None = None
+        self._ds_prev: tuple | None = None
 
     # ------------------------------------------------------------------ inputs
     def set_vehicle(self, vehicle: VehicleInfo, source: str) -> None:
@@ -287,21 +331,39 @@ class EventJudge:
                "driver": str(sel.get("driver") or ""), "scoring": str(sel.get("scoring") or "")}
         if new["event"] == "skidpad" and not new["scoring"]:
             new["scoring"] = "ksae"
+        rules, bad = dict(RULES), ""
+        try:
+            rules["stop_fail"] = str(sel.get("stop_fail") or RULES["stop_fail"]).lower()
+            for k in ("stop_penalty_s", "cone_penalty_s"):
+                rules[k] = float(sel[k]) if sel.get(k) is not None else RULES[k]
+                if not (math.isfinite(rules[k]) and rules[k] >= 0.0):
+                    bad = f"{k} must be >= 0"
+        except (TypeError, ValueError) as e:
+            bad = f"bad rule value: {e}"
+        if rules["stop_fail"] not in STOP_FAIL_MODES:
+            bad = f"stop_fail must be one of {STOP_FAIL_MODES}"
+        new["rules"] = rules
         if new == self.sel and self.phase in RUNNING + ("staging",):
             return False
+        if ev == "none":
+            dropped = self.run_id if self.phase in RUNNING else ""
+            self._idle(new, "measure_off")
+            self.discarded = dropped
+            return True
         if self.phase in RUNNING:
             self._end("dnf", "reselected")
         if ev is None:
             self._idle(new, f"unknown event {sel.get('event')!r}")
             return True
-        if ev == "none":
-            self._idle(new, "")
+        if bad:
+            self._idle(new, f"bad selection: {bad}")
             return True
         return self._arm(new)
 
     def _idle(self, sel: dict, reason: str) -> None:
         self.sel, self.run, self.course = sel, None, None
         self.phase, self.reason, self.run_id = "idle", reason, ""
+        self.detail, self.estop, self.discarded = "", None, ""
 
     def _arm(self, sel: dict) -> bool:
         try:
@@ -326,6 +388,7 @@ class EventJudge:
             return SkidpadCourse(geo, v, scoring=sel["scoring"])
         course = (AccelCourse.standard(v) if tid in ("", "accel_std")
                   else AccelCourse.load(tid, v, tracks_dir=self.tracks_dir))
+        course.CONE_PENALTY_S = float(sel["rules"]["cone_penalty_s"])
         if gt is not None:      # the GT topic has every cone of the map: those along this lane
             rel = gt - course.start_line
             al, la = rel @ course.dir, rel @ course.normal
@@ -335,14 +398,15 @@ class EventJudge:
 
     def _new_run(self):
         if self.sel["event"] == "skidpad":
-            return SkidpadRun(self.course)
-        return AccelRun(self.course)
+            return SkidpadRun(self.course, self.sel["rules"])
+        return AccelRun(self.course, self.sel["rules"])
 
     def _staging(self) -> None:
         self.n_runs += 1
         self.run_id = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{self.sel['event'][:5]}-{self.n_runs}"
         self.run = self._new_run()
         self.phase, self.reason = "staging", ""
+        self.detail, self.estop, self.discarded = "", None, ""
         self.frames = 0
         self.wall_start = None
 
@@ -400,6 +464,7 @@ class EventJudge:
         self.frames += 1
         phase, why = self.run.update(o)
         if phase in ("finished", "dnf"):
+            self.detail = self.run.detail
             self._end(phase, why, o)
         else:
             self.phase = phase
@@ -411,6 +476,44 @@ class EventJudge:
         if self.sink is not None:
             self.sink(st)
 
+    # ------------------------------------------------------------------ safety signals
+    def _emergency(self, cause: str, source: str, detail: str = "") -> bool:
+        """A run in progress ends DNF "emergency" at once."""
+        if self.phase not in RUNNING:
+            return False
+        o = self.last
+        self.estop = {"cause": cause, "source": source, "detail": detail, "stamp": _r(o.t if o else None, 4),
+                      "wall": round(time.time(), 3), "phase": self.phase}
+        self.detail = cause
+        self._end("dnf", "emergency")
+        return True
+
+    def on_as_state(self, state: int, reason: str = "") -> bool:
+        """/ac/as/state: the change to EMERGENCY."""
+        prev, self._as_prev = self._as_prev, int(state)
+        if int(state) == AS_EMERGENCY and prev is not None and prev != AS_EMERGENCY:
+            return self._emergency("as_emergency", "/ac/as/state", reason)
+        return False
+
+    def on_as_car(self, emergency_stop: bool) -> bool:
+        """/ac/as/car: emergency_stop rising."""
+        prev, self._car_prev = self._car_prev, bool(emergency_stop)
+        if emergency_stop and prev is False:
+            return self._emergency("res", "/ac/as/car", "emergency_stop")
+        return False
+
+    def on_drive_state(self, armed: bool, owner: str, disarm_reason: int) -> bool:
+        """/ac/drive/state: a disarm in DISARM_ESTOP, or the drive taken by ESTOP_OWNER."""
+        prev, self._ds_prev = self._ds_prev, (bool(armed), str(owner))
+        if prev is None:
+            return False
+        if prev[0] and not armed and int(disarm_reason) in DISARM_ESTOP:
+            return self._emergency(DISARM_ESTOP[int(disarm_reason)], "/ac/drive/state",
+                                   f"disarm_reason {int(disarm_reason)}, owner {prev[1]}")
+        if armed and owner == ESTOP_OWNER and (not prev[0] or prev[1] != ESTOP_OWNER):
+            return self._emergency("launcher_estop", "/ac/drive/state", f"owner {ESTOP_OWNER}")
+        return False
+
     # ------------------------------------------------------------------ output
     def state(self, o: Obs | None = None) -> dict:
         o = o or self.last
@@ -421,11 +524,14 @@ class EventJudge:
                "driver": self.sel["driver"], "run_id": self.run_id, "phase": self.phase,
                "laps": [], "current_s": None, "timed_sum_s": None, "cones": 0, "cone_ids": [], "penalty_s": 0.0,
                "official_s": None, "stop": {"standstill": False, "nose_to_last_cone_m": None, "in_lane": None},
-               "dnf": self.phase == "dnf", "reason": self.reason,
+               "dnf": self.phase == "dnf", "reason": self.reason, "reason_detail": self.detail,
+               "estop": self.estop, "rules": dict(self.sel["rules"]),
                "v_mps": _r(o.speed, 2) if o is not None else None,
                "vehicle": {"front_m": self.vehicle.front_m, "rear_m": self.vehicle.rear_m,
                            "half_width_m": self.vehicle.half_width_m, "source": self.vehicle_source},
                "cones_source": "gt" if self.cones_xy is not None and len(self.cones_xy) else "track"}
+        if self.discarded:
+            out["discarded_run_id"] = self.discarded
         if self.run is not None and self.phase != "staging":
             out.update(self.run.fields(self.phase))
             if t is not None and self.run.t_begin is not None:
@@ -464,6 +570,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--track", default="", help="tracks/<id>.json (skidpad_std / accel_std: the rule layouts)")
     ap.add_argument("--driver", default="", help="stack or manual (reported only)")
     ap.add_argument("--scoring", default="", help="skidpad: ksae (default), fs or laps4")
+    ap.add_argument("--stop-fail", default=RULES["stop_fail"], choices=STOP_FAIL_MODES,
+                    help="a failed stop (past the last exit-lane cone / out of the lane after the finish): DNF "
+                         "(default) or a time penalty")
+    ap.add_argument("--stop-penalty-s", type=float, default=RULES["stop_penalty_s"], help="stop_fail penalty, s")
+    ap.add_argument("--cone-penalty-s", type=float, default=RULES["cone_penalty_s"],
+                    help="Acceleration: s per cone")
     ap.add_argument("--vehicle", default="", help="vehicle spec / sensor fragment for the footprint (default: "
                                                   "/ac/sensors/config's vehicle block)")
     ap.add_argument("--odom", default=GT_ODOM)
@@ -503,7 +615,8 @@ def main(argv: list[str] | None = None) -> int:
             node.get_logger().warning(f"bad selection JSON: {m.data[:200]}")
             return
         if isinstance(sel, dict) and judge.select(sel):
-            print(f"event_judge: selected {judge.sel} -> {judge.phase} {judge.reason}", flush=True)
+            print(f"event_judge: selected {judge.sel} -> {judge.phase} {judge.reason}"
+                  + (f" (dropped run {judge.discarded}, not logged)" if judge.discarded else ""), flush=True)
             publish()
 
     def on_odom(m) -> None:
@@ -512,6 +625,18 @@ def main(argv: list[str] | None = None) -> int:
 
     def on_cones(m) -> None:
         judge.set_cones([(c.position.x, c.position.y) for c in m.cones])
+
+    def on_as_state(m) -> None:
+        if judge.on_as_state(m.state, m.reason):
+            publish()
+
+    def on_as_car(m) -> None:
+        if judge.on_as_car(m.emergency_stop):
+            publish()
+
+    def on_drive_state(m) -> None:
+        if judge.on_drive_state(m.armed, m.owner, m.disarm_reason):
+            publish()
 
     def on_config(m) -> None:
         if a.vehicle:
@@ -526,26 +651,43 @@ def main(argv: list[str] | None = None) -> int:
     node.create_subscription(String, SELECT_TOPIC, on_select, latched)   # a latched selection made before we started
     node.create_subscription(Odometry, a.odom, on_odom, rel)
     try:
-        from ac_msgs.msg import ConeArray
+        from ac_msgs.msg import AsCarSignals, AsState, ConeArray, DriveState
         node.create_subscription(ConeArray, GT_CONES, on_cones, latched)
+        be = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
+        node.create_subscription(AsState, "/ac/as/state", on_as_state,
+                                 QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
+                                            durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        node.create_subscription(AsCarSignals, "/ac/as/car", on_as_car, be)
+        node.create_subscription(DriveState, "/ac/drive/state", on_drive_state, be)
     except ImportError:
-        pass
+        print("event_judge: no ac_msgs: no GT cones, no emergency-stop inputs", flush=True)
     node.create_subscription(String, "/ac/sensors/config", on_config, latched)
     node.create_timer(1.0 / a.hz, publish)
     if a.event != "none":
-        judge.select({"event": a.event, "track": a.track, "driver": a.driver, "scoring": a.scoring})
+        judge.select({"event": a.event, "track": a.track, "driver": a.driver, "scoring": a.scoring,
+                      "stop_fail": a.stop_fail, "stop_penalty_s": a.stop_penalty_s, "cone_penalty_s": a.cone_penalty_s})
         print(f"event_judge: selected {judge.sel} -> {judge.phase} {judge.reason}", flush=True)
     publish()
     t_end = time.monotonic() + a.seconds if a.seconds > 0 else None
     seen = 0
     t_runs = None
     try:
+        bad_takes = 0
         while rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.05)
+            try:
+                rclpy.spin_once(node, timeout_sec=0.05)
+            except (TypeError, RuntimeError) as e:
+                # EXT(rclpy): take_message raises "Unable to convert call argument" when a message does not
+                # deserialize into our type (a publisher built against another ac_msgs); drop it, keep judging
+                bad_takes += 1
+                if bad_takes <= 5 or bad_takes % 1000 == 0:
+                    print(f"event_judge: dropped a message ({bad_takes}): {type(e).__name__}: {e}", flush=True)
+                continue
             if len(judge.logged) > seen:
                 for st in judge.logged[seen:]:
                     print("event_judge: run " + json.dumps({k: st.get(k) for k in (
-                        "run_id", "phase", "reason", "laps", "cones", "penalty_s", "official_s", "stop")}), flush=True)
+                        "run_id", "phase", "reason", "reason_detail", "estop", "laps", "cones", "penalty_s",
+                        "stop_penalty_s", "official_s", "stop")}), flush=True)
                 seen = len(judge.logged)
             if a.runs and seen >= a.runs:
                 if t_runs is None:
@@ -557,7 +699,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        publish()
+        if rclpy.ok():               # EXT(rclpy): its SIGINT handler has already shut the context down
+            publish()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

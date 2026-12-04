@@ -68,12 +68,12 @@ def main_checkout() -> Path:
     worktree."""
     if (REPO / "ros2" / "install").is_dir():
         return REPO
-    try:
-        common = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--git-common-dir"], capture_output=True,
-                                text=True, timeout=5, creationflags=_NO_WINDOW).stdout.strip()
-        root = (REPO / common).resolve().parent if common else REPO
+    try:        # EXT(git): a worktree's .git is a file "gitdir: <main>/.git/worktrees/<name>" with a commondir
+        gitdir = Path((REPO / ".git").read_text(encoding="utf-8").split("gitdir:", 1)[1].strip())
+        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+        root = common.parent
         return root if (root / "ros2").is_dir() else REPO
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, IndexError):
         return REPO
 
 

@@ -4,10 +4,13 @@
    judge's laps, cones, official record and stop check agree with the episode's own timer within one frame
    (Skidpad KSAE on the rule layout and, when installed, the surveyed ACL layout with its cone-lined exit lane;
    Acceleration on the rule layout).
-2. The judge node as a process on its own ROS graph (domain 60, never the game's 43), armed over /ac/event/select
-   and fed a hand-built manual-driving trajectory as ground-truth odometry: lap times against the trajectory's own
-   geometry, a cone hit costs its penalty, a nose past the last exit-lane cone fails the stop check, a teleport
-   back to the start resets the run; every finished / DNF run is one line in the log.
+2. The judge node as a process on its own ROS graph (domain 74, LOCALHOST, never the game's 43), armed over
+   /ac/event/select and fed a hand-built manual-driving trajectory as ground-truth odometry: lap times against the
+   trajectory's own geometry, a cone hit costs its penalty, a nose past the last exit-lane cone is a failed stop
+   (DNF stop_fail; with stop_fail "penalty" a finished run with the stop penalty on its record), a teleport back to
+   the start resets the run, the measure-off (event none) mid-run drops the run to idle without a log line, the AS
+   node going to EMERGENCY mid-run and the platform's lease TIMEOUT each end the run DNF "emergency" within 0.5 s;
+   every finished / DNF run is one line in the log. A judge that dies fails the test.
 """
 from __future__ import annotations
 
@@ -42,7 +45,7 @@ except ImportError:
 
 TRACKS = REPO / "tracks"
 ACL = "acl_proving_ground-skidpad"
-DOMAIN = 60
+DOMAIN = 74
 
 
 class Tap:
@@ -202,10 +205,10 @@ def odom_msg(o: Obs):
 @pytest.mark.slow
 @unittest.skipIf(not HAVE_ROS, "needs the ROS environment (pixi)")
 class JudgeNodeManualDriving(unittest.TestCase):
-    def test_penalty_stop_check_and_teleport_reset(self):
+    def test_penalty_stop_check_teleport_measure_off_and_emergency(self):
         import rclpy
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-        from ac_msgs.msg import Cone, ConeArray
+        from ac_msgs.msg import AsState, Cone, ConeArray, DriveState
         from nav_msgs.msg import Odometry
         from std_msgs.msg import String
 
@@ -245,17 +248,27 @@ class JudgeNodeManualDriving(unittest.TestCase):
         t = runs["cone"][-1].t + 1.0
         runs["overrun"] = drive(route, route.stop_s + 0.5, t)                   # nose 0.5 m past it
         t = runs["overrun"][-1].t + 1.0
+        runs["measure_off"] = drive(route, route.stop_s - 1.0, t, until_s=s_mid)
+        t = runs["measure_off"][-1].t + 1.0
         runs["teleport"] = drive(route, route.stop_s, t, until_s=0.5 * (cs[0] + cs[1]))   # put back mid right_1
         x0, y0, yaw0 = route.pose_at(0.0)
         t = runs["teleport"][-1].t + 1.0 / 30.0
         runs["teleport"] += [Obs(t=t + k / 30.0, x=x0, y=y0, yaw=yaw0, vx=0.0) for k in range(15)]
+        for name in ("estop", "timeout"):
+            t = runs[list(runs)[-1]][-1].t + 1.0
+            runs[name] = drive(route, route.stop_s - 1.0, t, until_s=s_mid)
+        t = runs["timeout"][-1].t + 1.0
+        runs["overrun_penalty"] = drive(route, route.stop_s + 0.5, t)
 
         log_dir = tmp / "events"
-        env = {**os.environ, "ROS_DOMAIN_ID": str(DOMAIN), "FASTDDS_BUILTIN_TRANSPORTS": "UDPv4"}
+        env = {**os.environ, "ROS_DOMAIN_ID": str(DOMAIN), "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST",
+               "FASTDDS_BUILTIN_TRANSPORTS": "UDPv4"}
+        self.assertNotEqual(env["ROS_DOMAIN_ID"], "43")
+        judge_log = open(tmp / "judge.log", "w")        # EXT(OS): a full pipe would block the judge
         proc = subprocess.Popen([sys.executable, str(REPO / "apps" / "laplab" / "judge.py"), "--domain", str(DOMAIN),
-                                 "--tracks-dir", str(tmp), "--log-dir", str(log_dir), "--runs", "4",
-                                 "--seconds", "240"],
-                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                 "--tracks-dir", str(tmp), "--log-dir", str(log_dir), "--runs", "7",
+                                 "--seconds", "300"],
+                                env=env, stdout=judge_log, stderr=subprocess.STDOUT, text=True)
         ctx = rclpy.Context()
         rclpy.init(context=ctx, domain_id=DOMAIN)
         node = rclpy.create_node("judge_test_feed", context=ctx)
@@ -271,6 +284,9 @@ class JudgeNodeManualDriving(unittest.TestCase):
             p_odom = node.create_publisher(Odometry, "/ac/ground_truth/ego/odom",
                                            QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
             p_cones = node.create_publisher(ConeArray, "/ac/ground_truth/cones", latched)  # as the relay: latched
+            p_as = node.create_publisher(AsState, "/ac/as/state", latched)
+            p_ds = node.create_publisher(DriveState, "/ac/drive/state",
+                                         QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE))
             cones_msg = ConeArray()
             for i, (x, y) in enumerate(gt_cones):
                 c = Cone()
@@ -286,14 +302,16 @@ class JudgeNodeManualDriving(unittest.TestCase):
                 ex.spin_once(timeout_sec=0.05)
                 self.assertIsNone(proc.poll(), "the judge exited")
                 self.assertLess(time.monotonic() - w0, 60.0, "the judge did not come up")
-            p_sel.publish(String(data=json.dumps({"event": "skidpad", "track": tid, "driver": "manual"})))
+            sel = {"event": "skidpad", "track": tid, "driver": "manual"}
+            p_sel.publish(String(data=json.dumps(sel)))
 
             def wait(cond, what, timeout=15.0):
                 end = time.monotonic() + timeout
                 while not cond():
                     ex.spin_once(timeout_sec=0.02)
                     self.assertIsNone(proc.poll(), f"the judge exited waiting for {what}")
-                    self.assertLess(time.monotonic(), end, f"timed out waiting for {what}")
+                    self.assertLess(time.monotonic(), end, f"timed out waiting for {what}: last state "
+                                    f"{ {k: states[-1].get(k) for k in ('phase', 'stamp', 'reason')} if states else None}")
 
             wait(lambda: states and states[-1]["phase"] == "staging" and states[-1]["track"] == tid
                  and states[-1]["cones_source"] == "gt", "staging on the game's cones")
@@ -306,11 +324,48 @@ class JudgeNodeManualDriving(unittest.TestCase):
                     wait(lambda: states[-1]["stamp"] is not None and states[-1]["stamp"] >= round(last, 4) - 1e-4,
                          f"the frame at {last:.2f}")
 
-            ends = {}
-            for name in ("clean", "cone", "overrun", "teleport"):
+            def as_msg(state, reason=""):
+                m = AsState()
+                m.state, m.reason = state, reason
+                return m
+
+            def ds_msg(armed, reason):
+                m = DriveState()
+                m.armed, m.owner, m.epoch, m.disarm_reason = armed, "stack", 3, reason
+                return m
+
+            def signal(publish, what):
+                n1 = len(states)
+                t0 = time.monotonic()
+                publish()
+                wait(lambda: any(s["phase"] == "dnf" for s in states[n1:]), what, timeout=5.0)
+                return time.monotonic() - t0, next(s for s in states[n1:] if s["phase"] == "dnf")
+
+            p_as.publish(as_msg(3))
+            ends, latency = {}, {}
+            for name in ("clean", "cone", "overrun", "measure_off", "teleport", "estop", "timeout", "overrun_penalty"):
                 n0 = len(states)
+                if name == "overrun_penalty":
+                    p_sel.publish(String(data=json.dumps({**sel, "stop_fail": "penalty", "stop_penalty_s": 2.0})))
+                    wait(lambda: states[-1]["phase"] == "staging" and states[-1]["rules"]["stop_fail"] == "penalty",
+                         "staging in penalty mode")
+                if name == "timeout":
+                    p_ds.publish(ds_msg(True, 0))
                 feed(runs[name])
-                ends[name] = states[-1]
+                if name in ("measure_off", "estop", "timeout"):
+                    self.assertEqual(states[-1]["phase"], "right_2", name)
+                if name == "measure_off":
+                    p_sel.publish(String(data=json.dumps({"event": "none", "track": tid, "driver": "manual"})))
+                    wait(lambda: states[-1]["phase"] == "idle", "idle after the measure-off")
+                    ends[name] = states[-1]
+                    p_sel.publish(String(data=json.dumps(sel)))
+                    wait(lambda: states[-1]["phase"] == "staging", "staging again")
+                elif name == "estop":
+                    latency[name], ends[name] = signal(lambda: p_as.publish(as_msg(5, "emergency_stop")), "AS EMERGENCY")
+                elif name == "timeout":
+                    latency[name], ends[name] = signal(lambda: p_ds.publish(ds_msg(False, 1)), "lease TIMEOUT")
+                else:
+                    ends[name] = states[-1]
                 phases = [s["phase"] for s in states[n0:]]
                 if name == "clean":
                     order = ["staging", "entry", "right_1", "right_2", "left_1", "left_2", "exit", "stopping",
@@ -318,13 +373,14 @@ class JudgeNodeManualDriving(unittest.TestCase):
                     got = [p for i, p in enumerate(phases) if i == 0 or p != phases[i - 1]]
                     self.assertEqual([p for p in order if p in got], got)       # in the event's order
                     self.assertTrue({"right_2", "left_2", "exit", "finished"} <= set(got), got)
-                if name != "teleport":
+                if name not in ("teleport", "measure_off", "overrun_penalty"):
                     # put back at the start (a teleport): staging, a new run
                     x0, y0, yaw0 = route.pose_at(0.0)
                     tt = runs[name][-1].t + 0.5
                     feed([Obs(t=tt + k / 30.0, x=x0, y=y0, yaw=yaw0, vx=0.0) for k in range(10)])
                     self.assertEqual(states[-1]["phase"], "staging")
                     self.assertNotEqual(states[-1]["run_id"], ends[name]["run_id"])
+            self.assertEqual(states[-1]["phase"], "finished")
             proc.wait(timeout=30)
         finally:
             node.destroy_node()
@@ -332,7 +388,8 @@ class JudgeNodeManualDriving(unittest.TestCase):
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=10)
-            out = proc.stdout.read()
+            judge_log.close()
+            out = (tmp / "judge.log").read_text(errors="replace")
         self.assertEqual(proc.returncode, 0, out)
         self.assertIn(f"domain {DOMAIN}", out)
 
@@ -351,15 +408,34 @@ class JudgeNodeManualDriving(unittest.TestCase):
         self.assertIn(cone["cones"], (1, 2, 3))
         self.assertAlmostEqual(cone["penalty_s"], 0.125 * cone["cones"], places=6)
         self.assertAlmostEqual(cone["official_s"], cone["timed_sum_s"] + cone["penalty_s"], places=3)
-        # the overrun: the score was there, the stop check fails it
-        self.assertEqual((over["phase"], over["dnf"], over["reason"]), ("dnf", True, "stop_past_last_cone"))
+        self.assertEqual((over["phase"], over["dnf"], over["reason"], over["reason_detail"]),
+                         ("dnf", True, "stop_fail", "stop_past_last_cone"))
+        self.assertEqual(over["rules"]["stop_fail"], "dnf")
         self.assertAlmostEqual(over["stop"]["nose_to_last_cone_m"], -0.5, delta=0.02)
         self.assertIsNone(over["official_s"])
         self.assertEqual(len([lap for lap in over["laps"] if lap["timed"]]), 2)
+        pen = ends["overrun_penalty"]
+        self.assertEqual((pen["phase"], pen["dnf"], pen["reason_detail"], pen["stop_penalty_s"]),
+                         ("finished", False, "stop_past_last_cone", 2.0))
+        self.assertAlmostEqual(pen["official_s"], pen["timed_sum_s"] + pen["penalty_s"] + 2.0, places=3)
+        mo = ends["measure_off"]
+        self.assertEqual((mo["phase"], mo["reason"], mo["event"]), ("idle", "measure_off", "none"))
+        self.assertTrue(mo["discarded_run_id"])
+        for name, cause, src in (("estop", "as_emergency", "/ac/as/state"), ("timeout", "lease_timeout", "/ac/drive/state")):
+            e = ends[name]
+            self.assertLessEqual(latency[name], 0.5, name)
+            self.assertEqual((e["phase"], e["reason"], e["reason_detail"]), ("dnf", "emergency", cause))
+            self.assertEqual((e["estop"]["cause"], e["estop"]["source"], e["estop"]["phase"]), (cause, src, "right_2"))
+            self.assertIsNone(e["official_s"])
+        self.assertEqual(ends["estop"]["estop"]["detail"], "emergency_stop")
 
         lines = [json.loads(x) for f in sorted(log_dir.glob("*.jsonl")) for x in f.read_text().splitlines()]
-        self.assertEqual([(x["phase"], x["reason"]) for x in lines],
-                         [("finished", ""), ("finished", ""), ("dnf", "stop_past_last_cone"), ("dnf", "teleport")])
-        self.assertEqual(len({x["run_id"] for x in lines}), 4)
+        self.assertEqual([(x["phase"], x["reason"], x["reason_detail"]) for x in lines],
+                         [("finished", "", ""), ("finished", "", ""), ("dnf", "stop_fail", "stop_past_last_cone"),
+                          ("dnf", "teleport", ""), ("dnf", "emergency", "as_emergency"),
+                          ("dnf", "emergency", "lease_timeout"), ("finished", "", "stop_past_last_cone")])
+        self.assertEqual(len({x["run_id"] for x in lines}), 7)
+        self.assertNotIn(mo["discarded_run_id"], {x["run_id"] for x in lines})
+        self.assertEqual(lines[4]["estop"]["cause"], "as_emergency")
         self.assertEqual(lines[3]["laps"], [])          # put back during right_1: nothing timed
         self.assertEqual(ends["teleport"]["phase"], "staging")

@@ -1,8 +1,8 @@
 """Feature: the launcher window (apps/launcher, PySide6) runs an event, shows its progress and timing, and stops the
 car on the emergency stop.
 
-Headless (QT_QPA_PLATFORM=offscreen), on ROS domain 61 (set in this process; the game's 43 is refused), never on
-the game's lock file (a lock path in a temporary folder).
+Headless (QT_QPA_PLATFORM=offscreen), on ROS domain 74 with LOCALHOST discovery (set in this process and every
+child; the game's 43 is refused), never on the game's lock file (a lock path in a temporary folder).
 
 - run plan: the run panel's default selection builds exactly the real-car command used in the game
   (realcar_bringup --game <track> --vehicle --model --mission skidpad --episodes 1); the L20 LiDAR / an estimated
@@ -12,13 +12,16 @@ the game's lock file (a lock path in a temporary folder).
   game lock; the test plays the game (GT cones latched, GT odometry of a person's Skidpad run on a rule-layout track
   with a cone-lined exit lane, test_judge.py's trajectories): the timing panel shows the judge's phase, at-start,
   lap times, the official record (R2 + L2 + cones), the session best and the stop check; a second run past the
-  last cone is a DNF (stop_past_last_cone) with no record and the best kept; "계측 해제" sends the judge to idle and
+  last cone is a DNF (stop_fail: stop_past_last_cone, the default rule, shown with the rule values) with no record and
+  the best kept; the timing panel's "계측 해제" mid-run sends the judge to idle and the run is not logged; Stop
   frees the lock. The status bar shows no game and no relay on this domain. A held game lock: Start shows its
   holder and launches nothing.
 - emergency stop: a DynEnv platform (dyn_platform.py, the relay's drive-by-wire contract) and the stack's AS node
   (as_state.py) with a stand-in car_bridge + driver that drives the car to the AS DRIVING state and on at full
-  throttle; the button gets a full-brake command to the platform within 0.1 s, the AS to EMERGENCY, the car to a
-  standstill while the stand-in driver keeps commanding throttle, and the drive disarmed.
+  throttle, from the event judge's Skidpad staging pose (the judge started by the window, armed for the track);
+  the button gets a full-brake command to the platform within 0.1 s, the judge's run to DNF "emergency" within
+  0.5 s (shown in the timing panel with its cause and logged), the AS to EMERGENCY, the car to a standstill while
+  the stand-in driver keeps commanding throttle, and the drive disarmed.
 """
 from __future__ import annotations
 
@@ -36,7 +39,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "apps" / "launcher"))
 sys.path.insert(0, str(REPO / "apps" / "laplab"))
-DOMAIN = "61"
+DOMAIN = "74"
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -53,6 +56,7 @@ time.sleep(120)
 @pytest.fixture(scope="module")
 def app():
     os.environ["ROS_DOMAIN_ID"] = DOMAIN
+    os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
     assert os.environ["ROS_DOMAIN_ID"] != "43"
     import launcher
     launcher.offscreen_fonts()
@@ -75,6 +79,7 @@ def pump(app, pred, timeout_s: float) -> bool:
 def child_env() -> dict:
     env = {k: v for k, v in os.environ.items() if k != "AC_AUTONOMY_SHM_NAMESPACE"}
     env["ROS_DOMAIN_ID"] = DOMAIN
+    env["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
     return env
 
 
@@ -233,7 +238,7 @@ def test_measure_only_run_with_the_judge_timing_panel_status_and_held_lock(app):
             assert int(gamelock.read_lock(tmp / ".game.lock")["pid"]) == os.getpid()
             assert until(lambda: w.statusbar.lock.text.text().startswith("launcher 계측만"), 5.0)
             assert until(lambda: game.states[-1]["phase"] == "staging" and game.states[-1]["track"] == tid
-                         and game.states[-1]["cones_source"] == "gt", 15.0), game.states[-1]
+                         and game.states[-1]["cones_source"] == "gt", 15.0), {k: game.states[-1].get(k) for k in ("phase", "reason", "event", "track", "cones_source")}
             assert game.states[-1]["driver"] == "manual" and game.states[-1]["scoring"] == "ksae"
             x0, y0, yaw0 = route.pose_at(0.0)
             feed([Obs(t=5.0 + k / 30.0, x=x0, y=y0, yaw=yaw0, vx=0.0) for k in range(10)])
@@ -265,11 +270,24 @@ def test_measure_only_run_with_the_judge_timing_panel_status_and_held_lock(app):
                          and w.timing.state.get("run_id") != js["run_id"], 5.0)
             feed(drive(route, route.stop_s + 0.5, game.states[-1]["stamp"] + 1.0))
             assert until(lambda: w.timing.state.get("phase") == "dnf", 10.0), w.timing.state
-            assert game.states[-1]["reason"] == "stop_past_last_cone" and game.states[-1]["official_s"] is None
-            assert t.official[1].text() == "DNF" and t.dnf.isVisible() and "stop_past_last_cone" in t.dnf.text()
-            assert "실패 (stop_past_last_cone)" in t.stop.text(), t.stop.text()
+            js = game.states[-1]
+            assert (js["reason"], js["reason_detail"], js["official_s"]) == ("stop_fail", "stop_past_last_cone", None)
+            assert t.official[1].text() == "DNF" and t.dnf.isVisible() and "정지 실패" in t.dnf.text()
+            assert "앞코가 마지막 출구 콘 통과" in t.dnf.text() and "stop_past_last_cone" in t.dnf.text(), t.dnf.text()
+            assert "실패 (stop_fail/stop_past_last_cone)" in t.stop.text(), t.stop.text()
+            assert t.rules.text() == "규칙: 정지 실패 = DNF" and "stop_fail" in t.rules.toolTip(), t.rules.text()
             assert t.best[1].text() == best
-            # disarm: the judge to idle, the lock free again
+            feed([Obs(t=js["stamp"] + 1.0 + k / 30.0, x=x0, y=y0, yaw=yaw0, vx=0.0) for k in range(10)])
+            assert until(lambda: w.timing.state.get("phase") == "staging", 5.0)
+            feed(drive(route, route.stop_s, game.states[-1]["stamp"] + 1.0, until_s=40.0))
+            assert w.timing.state.get("phase") in ("right_1", "right_2"), w.timing.state.get("phase")
+            assert t.measure_off.isEnabled()
+            t.measure_off.click()
+            assert until(lambda: w.timing.state.get("phase") == "idle", 5.0), w.timing.state
+            assert game.states[-1]["reason"] == "measure_off" and game.states[-1]["discarded_run_id"]
+            assert "계측 해제" in t.title.text() and game.states[-1]["discarded_run_id"] in t.title.text()
+            assert not t.measure_off.isEnabled()
+            assert w.run.state == "running" and gamelock.holder(tmp / ".game.lock") is not None
             rp.stop.click()
             assert until(lambda: w.run.state == "ended" and w.timing.state.get("phase") == "idle", 10.0)
             assert gamelock.holder(tmp / ".game.lock") is None
@@ -332,6 +350,9 @@ class StandIn:
         n = self.node = rclpy.create_node("standin", context=self.ctx)
         assert self.ctx.get_domain_id() == int(DOMAIN) != 43
         self.M = (AsCarSignals, DriveCommand, DriveControl)
+        from ac_msgs.srv import SimCommand
+        self.cli_sim = n.create_client(SimCommand, "/ac/sim/command")
+        self.SimCommand = SimCommand
         self.go_count, self.epoch, self.seq, self.armed_req = 0, 0, 0, False
         self.v, self.as_state, self.as_reason, self.ds = 0.0, None, "", None
         self.estop_cmds: list = []          # (perf_counter, brake, throttle) of the launcher's commands
@@ -401,6 +422,17 @@ class StandIn:
             time.sleep(0.01)
         self.epoch, self.armed_req = int(fut.result().epoch), True
 
+    def teleport(self, x: float, y: float, yaw: float):
+        """TELEPORT, standing (the platform refuses it while armed)."""
+        assert self.cli_sim.wait_for_service(timeout_sec=10)
+        r = self.SimCommand.Request()
+        r.command, r.x, r.y, r.yaw = 1, float(x), float(y), float(yaw)
+        fut = self.cli_sim.call_async(r)
+        end = time.monotonic() + 5
+        while not fut.done() and time.monotonic() < end:
+            time.sleep(0.01)
+        assert fut.done() and fut.result().accepted, fut.result() if fut.done() else "no answer"
+
     def close(self):
         self.stop.set()
         self.th.join(5)
@@ -410,9 +442,10 @@ class StandIn:
 
 @pytest.mark.slow
 @pytest.mark.skipif(bool(_estop_missing()), reason=_estop_missing())
-def test_emergency_stop_brakes_within_100ms_as_emergency_and_disarms(app):
+def test_emergency_stop_brakes_within_100ms_judge_dnf_as_emergency_and_disarms(app):
     import core
     import vehicle_spec as VS
+    from skidpad import SkidpadCourse, SkidpadGeometry
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         spec_path = REPO / "docs" / "profiles" / "fs_spec_example.json"
@@ -426,10 +459,21 @@ def test_emergency_stop_brakes_within_100ms_as_emergency_and_disarms(app):
                  core.ManagedProc("as", [py, str(REPO / "apps" / "laplab" / "as_state.py"), "--critical", "laplab",
                                          "--mission", "skidpad"], tmp / "as.log", env=env)]
         si = StandIn()
-        w = make_window(tmp)
+        import launcher
+        tracks = core.main_checkout() / "tracks"
+        w = launcher.MainWindow(launcher.Config(domain=DOMAIN, lock_path=tmp / ".game.lock", log_root=tmp / "logs",
+                                                probe_s=0.5, judge_args=["--tracks-dir", str(tracks), "--log-dir",
+                                                                         str(tmp / "events"), "--vehicle",
+                                                                         str(spec_path)]))
         try:
             w.show()
             logs = lambda: "".join(p.log_path.read_text(errors="replace")[-1500:] for p in procs)   # noqa: E731
+            assert pump(app, lambda: "judge" in w.owned and w.timing.state.get("phase") == "idle", 60.0), logs()
+            w.ros.publish_select({"event": "skidpad", "track": "FSK-2026-Skidpad", "driver": "stack"})
+            course = SkidpadCourse(SkidpadGeometry.load("FSK-2026-Skidpad", tracks), VS.vehicle_info_file(str(spec_path)))
+            si.teleport(*course.start_pose(course.path({"line": 0.0})))
+            assert pump(app, lambda: w.timing.state.get("phase") == "staging" and w.timing.state.get("at_start"),
+                        15.0), {k: w.timing.state.get(k) for k in ("phase", "at_start", "reason", "event", "track")}
             assert pump(app, lambda: si.as_state == "READY", 60.0), (si.as_log, logs())
             assert "CHECK" in [s for _, s, _ in si.as_log]
             assert pump(app, lambda: w.timing.as_badge.text().startswith("AS READY"), 2.0)
@@ -438,8 +482,15 @@ def test_emergency_stop_brakes_within_100ms_as_emergency_and_disarms(app):
             si.arm()
             assert pump(app, lambda: si.v > 4.0, 20.0), (si.v, si.ds_log[-1:], logs())
             assert pump(app, lambda: w.timing.as_badge.text() == "AS DRIVING", 2.0)
+            assert w.timing.state.get("phase") in ("entry", "right_1"), w.timing.state
             t_click = time.perf_counter()
             w.runp.estop.click()
+            assert pump(app, lambda: w.timing.state.get("phase") == "dnf", 0.5), w.timing.state
+            js = w.timing.state
+            assert time.perf_counter() - t_click <= 0.55 and js["reason"] == "emergency", js
+            assert js["estop"]["cause"] in ("res", "as_emergency", "launcher_estop"), js["estop"]
+            assert w.timing.dnf.isVisible() and "비상 정지" in w.timing.dnf.text(), w.timing.dnf.text()
+            assert js["estop"]["source"] in w.timing.dnf.text() and w.timing.official[1].text() == "DNF"
             assert pump(app, lambda: getattr(w, "last_estop", None) is not None, 15.0), w.runp.estop_report.text()
             r = w.last_estop
             assert r["t_brake_s"] is not None and r["t_brake_s"] <= 0.1, r
@@ -457,6 +508,10 @@ def test_emergency_stop_brakes_within_100ms_as_emergency_and_disarms(app):
             assert si.v < 0.15
             assert pump(app, lambda: w.timing.as_badge.text() == "AS EMERGENCY", 2.0)
             assert "해제됨" in w.runp.estop_report.text()
+            logged = [json.loads(x) for f in (tmp / "events").glob("*.jsonl")
+                      for x in f.read_text(encoding="utf-8").splitlines()]
+            assert [(x["phase"], x["reason"], x["estop"]["cause"]) for x in logged] == [
+                ("dnf", "emergency", js["estop"]["cause"])], logged
         finally:
             w.close()
             si.close()

@@ -67,6 +67,44 @@ PHASE_KO = {"staging": "출발 대기", "entry": "진입", "right_1": "우 1 (�
             "finished": "완료", "dnf": "DNF", "run": "가속 (계시)", "braking": "제동"}
 AS_COLORS = {"OFF": DIM, "CHECK": WARN, "READY": "#f0c419", "DRIVING": ACCENT, "FINISHED": OK, "EMERGENCY": BAD}
 REFERENCE = {"skidpad": "국내 최상위 9초대 (참고)"}
+DNF_KO = {"emergency": "비상 정지", "stop_fail": "정지 실패", "stop_before_finish": "피니시 전에 정지",
+          "no_stop": "30 s 안에 정지 안 함", "timeout": "주행 시간 초과", "off_course": "코스 이탈", "spun": "스핀",
+          "stuck": "멈춤", "teleport": "텔레포트 / 리셋", "reset": "주행 중 출발 위치로 돌아옴",
+          "reselected": "주행 중 종목 변경"}
+DETAIL_KO = {"res": "RES (/ac/as/car)", "as_emergency": "AS EMERGENCY", "lease_timeout": "명령 lease 시간 초과 (TIMEOUT)",
+             "launcher_estop": "런처 비상 정지", "panic": "패닉 버튼", "fault": "차량 고장",
+             "stop_past_last_cone": "앞코가 마지막 출구 콘 통과", "exit_off_course": "피니시 뒤 레인 이탈",
+             "stop_out_of_lane": "레인 밖에서 정지"}
+RULES_TIP = ("판정 규칙 값 (docs/19 2절):\n"
+             "· 정지 실패 (앞코가 출구 레인 마지막 콘 통과, 피니시 뒤 레인 이탈) = DNF. "
+             "'penalty' 모드면 DNF 대신 정지 실패 페널티 초를 더함\n"
+             "· Acceleration 콘 페널티: 2 s/개\n"
+             "선택 JSON의 stop_fail / stop_penalty_s / cone_penalty_s, 또는 judge.py --stop-fail 등으로 바꿉니다.")
+
+
+def dnf_text(s: dict) -> str:
+    """A DNF banner: the reason and its detail in words, then the codes."""
+    why, det = str(s.get("reason") or "?"), str(s.get("reason_detail") or "")
+    text = f"DNF: {DNF_KO.get(why, why)}"
+    es = s.get("estop") or {}
+    if why == "emergency" and es:
+        text += f" · {DETAIL_KO.get(es.get('cause'), es.get('cause'))} ({es.get('source', '?')}"
+        text += f", {es['detail']})" if es.get("detail") else ")"
+    elif det:
+        text += f" · {DETAIL_KO.get(det, det)}"
+    return text + f"  [{why}{'/' + det if det else ''}]"
+
+
+def rules_text(s: dict) -> str:
+    r = s.get("rules") or {}
+    if not r:
+        return ""
+    sf = r.get("stop_fail", "dnf")
+    pen = "DNF" if sf == "dnf" else "+" + fmt_s(r.get("stop_penalty_s"), 1) + " s"
+    out = f"정지 실패 = {pen}"
+    if str(s.get("event", "")).startswith("acc"):
+        out += f" · 콘 {fmt_s(r.get('cone_penalty_s'), 1)} s/개"
+    return "규칙: " + out
 
 
 def font(px: int, bold: bool = False, mono: bool = False) -> QFont:
@@ -241,7 +279,11 @@ class TimingPanel(QFrame):
         self.as_badge.setMinimumWidth(240)
         self.as_detail = QLabel("")
         set_color(self.as_detail, DIM)
+        self.measure_off = QPushButton("계측 해제")
+        self.measure_off.setToolTip("판정 노드를 idle로 (/ac/event/select event none): 진행 중인 주행은 기록 없이 버립니다")
+        self.measure_off.setEnabled(False)
         top.addWidget(self.title, 1)
+        top.addWidget(self.measure_off)
         top.addWidget(self.judge)
         asv = QVBoxLayout()
         asv.addWidget(self.as_badge)
@@ -264,7 +306,13 @@ class TimingPanel(QFrame):
         self.reference = QLabel(REFERENCE["skidpad"])
         self.reference.setAlignment(Qt.AlignRight)
         set_color(self.reference, DIM)
-        v.addWidget(self.reference)
+        self.rules = QLabel("")
+        self.rules.setToolTip(RULES_TIP)
+        set_color(self.rules, WARN)
+        refs = QHBoxLayout()
+        refs.addWidget(self.rules, 1)
+        refs.addWidget(self.reference)
+        v.addLayout(refs)
         grid = QGridLayout()
         self.laps_box = grid
         v.addLayout(grid)
@@ -325,8 +373,12 @@ class TimingPanel(QFrame):
             self._make_strip(ACCEL_STRIP if accel else SKIDPAD_STRIP)
         phase = str(s.get("phase", ""))
         drv = {"stack": "스택", "manual": "직접 운전"}.get(str(s.get("driver")), str(s.get("driver", "")))
+        self.measure_off.setEnabled(phase not in ("idle", ""))
+        self.rules.setText(rules_text(s) if phase not in ("idle", "") else "")
         if phase == "idle" or ev in ("none", ""):
             bad = str(s.get("reason") or "")
+            if bad == "measure_off":
+                bad = "계측 해제" + (f" (주행 {s['discarded_run_id']} 기록 없이 버림)" if s.get("discarded_run_id") else "")
             self.title.setText("판정: 선택 없음 (idle)" + (f" · {bad}" if bad else ""))
         else:
             self.title.setText(f"{EVENTS.get('acceleration' if accel else 'skidpad')} · {s.get('track', '?')} · "
@@ -391,7 +443,9 @@ class TimingPanel(QFrame):
         cones = s.get("cones")
         self.cones.setText(f"콘 {cones if cones is not None else '—'}")
         set_color(self.cones, BAD if cones else "#e6e9ee")
-        self.penalty.setText(f"페널티 +{fmt_s(s.get('penalty_s'), 3)} s")
+        sp = s.get("stop_penalty_s") or 0.0
+        self.penalty.setText(f"페널티 +{fmt_s(s.get('penalty_s'), 3)} s"
+                             + (f" · 정지 실패 +{fmt_s(sp, 3)} s" if sp else ""))
         if accel:
             v = self.v_top if self.v_top is not None else self.vmax
             vf = s.get("v_finish_mps")
@@ -403,13 +457,17 @@ class TimingPanel(QFrame):
         if st and phase in ("exit", "stopping", "braking", "finished", "dnf"):
             final = phase in ("finished", "dnf")
             stop_dnf = dnf and str(s.get("reason", "")).startswith(("stop_", "exit_off", "no_stop"))
+            stop_pen = phase == "finished" and bool(s.get("stop_penalty_s"))
             ok = st.get("pass")
             if ok is None:
-                ok = not stop_dnf if final else None
+                ok = not (stop_dnf or stop_pen) if final else None
             d = st.get("nose_to_last_cone_m")
             mark = lambda x: "✓" if x else ("✗" if x is not None else "—")    # noqa: E731
             area = f" · 정지 구역 {mark(st.get('in_area'))}" if "in_area" in st else ""
-            verdict = "판정 전" if ok is None else ("통과" if ok else f"실패 ({s.get('reason')})")
+            why = "/".join(x for x in (s.get("reason"), s.get("reason_detail")) if x)
+            verdict = "판정 전" if ok is None else ("통과" if ok else f"실패 ({why or 'stop_fail'})")
+            if stop_pen:
+                verdict += f" → +{fmt_s(s.get('stop_penalty_s'), 3)} s"
             self.stop.setText(f"정지 확인: 앞코 → 마지막 출구 콘 {fmt_s(d, 2)} m · 정지 {mark(st.get('standstill'))} · "
                               f"레인 안 {mark(st.get('in_lane'))}{area} → {verdict}")
             set_color(self.stop, "#e6e9ee" if ok is None else (OK if ok else BAD))
@@ -417,7 +475,8 @@ class TimingPanel(QFrame):
             self.stop.setText("정지 확인 —")
             set_color(self.stop, DIM)
         if dnf:
-            self.dnf.setText(f"DNF: {s.get('reason') or '?'}")
+            self.dnf.setText(dnf_text(s))
+            self.dnf.setWordWrap(True)
             self.dnf.setStyleSheet(f"background: {BAD}; color: white; border-radius: 6px; padding: 6px;")
             self.dnf.show()
         else:
@@ -744,6 +803,7 @@ class MainWindow(QMainWindow):
         self.runp.start.clicked.connect(self.on_start)
         self.runp.stop.clicked.connect(self.on_stop)
         self.runp.estop.clicked.connect(self.on_estop)
+        self.timing.measure_off.clicked.connect(self.on_measure_off)
         self.runp.wait_btn.clicked.connect(self.on_wait)
         self.runp.cancel_wait.clicked.connect(self.cancel_wait)
 
@@ -825,7 +885,8 @@ class MainWindow(QMainWindow):
         plan = build_plan(sel, stamp="x")
         self.runp.start.setEnabled(not running and not plan.errors and self.wait_until is None)
         self.runp.stop.setEnabled(running and self.run.state == "running")
-        self.runp.stop.setText("계측 해제" if running and self.run.sel.stack == "manual" else "중지")
+        self.runp.stop.setToolTip("계측만: 판정 노드를 idle로 하고 게임 락을 돌려줍니다" if running and
+                                  self.run.sel.stack == "manual" else "실행한 프로세스를 Ctrl+C로 멈춥니다")
         for w in (self.runp.event, self.runp.stack, self.runp.track):
             w.setEnabled(not running)
 
@@ -916,6 +977,13 @@ class MainWindow(QMainWindow):
         if self.run.sel.stack == "manual" and self.ros is not None:
             self.ros.publish_select({"event": "none", "track": self.run.sel.track, "driver": "manual"})
         self.stop_run("중지")
+
+    def on_measure_off(self) -> None:
+        """The judge to idle (event none); the processes and the game lock stay."""
+        if self.ros is not None:
+            self.ros.publish_select({"event": "none", "track": str(self.timing.state.get("track") or ""),
+                                     "driver": str(self.timing.state.get("driver") or "")})
+        self.set_status("계측 해제: 판정 노드 idle", ACCENT)
 
     def stop_run(self, why: str) -> None:
         run = self.run
