@@ -260,10 +260,11 @@ class PathDriver:
     stop_grip: tuple[float, float, float, float] | None = None
     STOP_CREEP_MPS, STOP_CREEP_U = 3.0, 0.15
 
-    def stop_speed(self, s: float, v: float) -> tuple[float, float]:
+    def stop_speed(self, s: float, v: float, dpsi: float = 0.0) -> tuple[float, float]:
         """Stop phase: (speed target, upper bound of the pedal command u). Without a stop line on the route: zero
         and at least 0.6 brake. With one (route.stop_s, e.g. where the nose reaches the skidpad's last exit cone):
-        no throttle (u <= 0; below STOP_CREEP_MPS at most STOP_CREEP_U) and the target follows a braking curve at
+        no throttle (u <= 0; rolling forward below STOP_CREEP_MPS, heading along the path (dpsi: yaw - path heading),
+        before the line: at most STOP_CREEP_U) and the target follows a braking curve at
         a = min(route.stop_decel, route.stop_grip_frac * planned grip acceleration) to the line minus a margin, fixed when the
         stop phase starts at speed v0: the braking distance's uncertainty at the grip in use,
         k * (sd / mu_hat) * v0^2 / (2 a) (the decel the brakes get scales with the grip), plus route.stop_pos_tol."""
@@ -283,7 +284,9 @@ class PathDriver:
         a, margin = st.stop_plan
         # pedal bound: no throttle while braking down to the line; below STOP_CREEP_MPS a little, so a stop line
         # that a refit moved further (more of the exit lane mapped) is approached instead of crept towards
-        u_max = self.STOP_CREEP_U if v < self.STOP_CREEP_MPS else 0.0
+        # (never after a spin or a stop off the route: the car must roll forward along the path, short of the line)
+        creep = 0.3 < v < self.STOP_CREEP_MPS and abs(dpsi) < 0.35 and s < float(s_stop) - margin
+        u_max = self.STOP_CREEP_U if creep else 0.0
         return math.sqrt(2.0 * a * max(float(s_stop) - margin - s - v * p["t_preview"], 0.0)), u_max
 
     def predicted_time(self) -> float:
@@ -308,7 +311,7 @@ class PathDriver:
         steer = max(-1.0, min(1.0, delta / veh.max_wheel_steer_rad))
 
         # speed: profile value a little ahead (actuator/latency preview), PI to throttle/brake
-        v_t, u_max = self.stop_speed(pr.s, v) if self.stop_mode else (
+        v_t, u_max = self.stop_speed(pr.s, v, wrap_pi(o.yaw - pr.heading)) if self.stop_mode else (
             trk.interp(self.profile, pr.s + v * p["t_preview"]), 1.0)
         if p["k_dv"] > 0.0 and not self.stop_mode:
             k_here = trk.interp(trk.curvature, pr.s)

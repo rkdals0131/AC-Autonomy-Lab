@@ -539,6 +539,7 @@ class MpcDriver:
         self.grip_saved = False
         self.tc_cut = 0.0
         self.ay_f = None                  # (t, vy, a_meas low-passed, a_model low-passed) for mpc_grip_ay
+        self.yaw_off_n = 0                # grip updates made with the yaw disturbance at its bound
         self.t_sure = None                # time into the run when the grip sd first reached mpc_grip_sigma_done
         self.grip = self._mu_cmd(0.0) if float(p["mpc_grip_bayes"]) > 0 else float(p["mpc_grip0"])
         self.frames: list[dict] = []
@@ -1039,7 +1040,9 @@ class MpcDriver:
           the observer's lateral disturbance) over the model's, a Kalman update with noise mpc_grip_r / weight;
         - below the limit (both slip angles under 85 % of the peak slip): the lateral acceleration reached without
           saturating bounds the grip from below (x 0.95 margin), a truncated-normal update, once per new best bound.
-        Neither while a wheel spins or locks (spin: slip ratio above mpc_grip_sr_max).
+        Neither while a wheel spins or locks (spin: slip ratio above mpc_grip_sr_max). With the yaw disturbance at
+        its bound (the model's axle balance is off): the lateral acceleration reached over the model's limit at grip
+        1, read as the limit (a DR plant with a 14 % weaker rear spun otherwise; never seen on the game car).
         Random-walk drift mpc_grip_q per sqrt(s). The MPC plans with _mu_cmd (friction parameters and the speed
         target, sqrt, up to mpc_grip_vref_max)."""
         p = self.params
@@ -1059,6 +1062,15 @@ class MpcDriver:
                 a_meas, a_lat = self._ay_measured(x0, t, a_lat)
             ell = max(float(T["ell_f"]), float(T["ell_r"]))
             w = min(max((ell - 0.7) / 0.25, 0.0), 1.0)
+            # the yaw disturbance at its bound: the model no longer explains the car's yaw (its axle balance is off,
+            # e.g. a weaker rear than modelled). Its utilisation then says nothing; the lateral acceleration reached
+            # is read as the limit instead (z = a / the model's limit at grip 1), and no lower-bound evidence.
+            yaw_off = abs(float(self.dist[2])) >= 0.95 * self.DIST_MAX[2]
+            if yaw_off and a_meas is not None and abs(a_meas) >= 3.0:
+                z = abs(a_meas) / float(np.interp(vx, self.ay_cap1[0], self.ay_cap1[1]))
+                mu, var = grip_measure(mu, var, z, float(p["mpc_grip_r"]) ** 2)
+                self.yaw_off_n += 1
+                w, a_meas = 0.0, None
             if a_meas is None:
                 w = 0.0
             elif w > 0.0 and abs(a_lat) >= 3.0:
