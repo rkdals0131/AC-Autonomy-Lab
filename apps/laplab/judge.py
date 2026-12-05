@@ -343,7 +343,7 @@ class EventJudge:
         if rules["stop_fail"] not in STOP_FAIL_MODES:
             bad = f"stop_fail must be one of {STOP_FAIL_MODES}"
         new["rules"] = rules
-        if new == self.sel and self.phase in RUNNING + ("staging",):
+        if new == self.sel and (self.phase in RUNNING + ("staging",) or (ev == "none" and self.phase == "idle")):
             return False
         if ev == "none":
             dropped = self.run_id if self.phase in RUNNING else ""
@@ -444,7 +444,7 @@ class EventJudge:
             self.last_in_area = in_area
             return
         if self.phase in ("finished", "dnf"):
-            if in_area:                     # driven (or put) back to the start: the next run
+            if in_area and o.speed <= MOVE_MPS:     # driven (or put) back to the start and standing: the next run
                 self._staging()
         elif self.phase == "staging":
             if in_area and self.last_in_area and o.speed > MOVE_MPS and self.last is not None:

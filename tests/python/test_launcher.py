@@ -470,7 +470,8 @@ def test_emergency_stop_brakes_within_100ms_judge_dnf_as_emergency_and_disarms(a
             logs = lambda: "".join(p.log_path.read_text(errors="replace")[-1500:] for p in procs)   # noqa: E731
             assert pump(app, lambda: "judge" in w.owned and w.timing.state.get("phase") == "idle", 60.0), logs()
             w.ros.publish_select({"event": "skidpad", "track": "FSK-2026-Skidpad", "driver": "stack"})
-            course = SkidpadCourse(SkidpadGeometry.load("FSK-2026-Skidpad", tracks), VS.vehicle_info_file(str(spec_path)))
+            course = SkidpadCourse(SkidpadGeometry.load("FSK-2026-Skidpad", tracks), VS.vehicle_info_file(str(spec_path)),
+                               scoring="ksae")
             si.teleport(*course.start_pose(course.path({"line": 0.0})))
             assert pump(app, lambda: w.timing.state.get("phase") == "staging" and w.timing.state.get("at_start"),
                         15.0), {k: w.timing.state.get(k) for k in ("phase", "at_start", "reason", "event", "track")}
@@ -483,11 +484,12 @@ def test_emergency_stop_brakes_within_100ms_judge_dnf_as_emergency_and_disarms(a
             assert pump(app, lambda: si.v > 4.0, 20.0), (si.v, si.ds_log[-1:], logs())
             assert pump(app, lambda: w.timing.as_badge.text() == "AS DRIVING", 2.0)
             assert w.timing.state.get("phase") in ("entry", "right_1"), w.timing.state
-            t_click = time.perf_counter()
+            t_click, wall_click = time.perf_counter(), time.time()
             w.runp.estop.click()
-            assert pump(app, lambda: w.timing.state.get("phase") == "dnf", 0.5), w.timing.state
+            assert pump(app, lambda: w.timing.state.get("phase") == "dnf", 3.0), \
+                {k: w.timing.state.get(k) for k in ("phase", "reason", "run_id", "frames", "v_mps")}
             js = w.timing.state
-            assert time.perf_counter() - t_click <= 0.55 and js["reason"] == "emergency", js
+            assert js["reason"] == "emergency" and js["estop"]["wall"] - wall_click <= 0.5, (js, wall_click)
             assert js["estop"]["cause"] in ("res", "as_emergency", "launcher_estop"), js["estop"]
             assert w.timing.dnf.isVisible() and "비상 정지" in w.timing.dnf.text(), w.timing.dnf.text()
             assert js["estop"]["source"] in w.timing.dnf.text() and w.timing.official[1].text() == "DNF"

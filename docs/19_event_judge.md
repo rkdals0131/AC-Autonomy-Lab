@@ -55,7 +55,7 @@ ros2 topic pub --once /ac/event/select std_msgs/msg/String \
 - **staging → 출발:** 출발 구역 안에서 속도가 0.3 m/s를 넘으면 런이 시작됩니다(직전 정지 프레임부터 타이머에 넣으므로 선 통과 보간이 에피소드와 같음). 출발 구역을 굴러서 지나가도 시작됩니다.
 - **리셋:**
   - 텔레포트(두 프레임 사이 이동이 `2 m + 1.5·v·dt`보다 큼, 또는 시계가 거꾸로 감): 진행 중이면 DNF `teleport`로 로그에 남기고 staging, 새 `run_id`.
-  - 끝난 뒤 출발 구역으로 돌아오면(몰고 오든 옮기든) staging, 새 `run_id`.
+  - 끝난 뒤 출발 구역에 서 있으면(몰고 와서 세우든 옮기든) staging, 새 `run_id`.
   - 진행 중 출발 구역에 다시 들어오면(entry/run 단계 제외) DNF `reset` 후 staging.
 - **정지(standstill):** 점수가 정해진 뒤 속도 ≤ 0.3 m/s가 되는 첫 프레임(`episode.py`의 정지 규칙과 같음). 그 프레임에서 정지 판정을 합니다. 점수 뒤 30 s 안에 서지 않으면 DNF `no_stop`.
 
