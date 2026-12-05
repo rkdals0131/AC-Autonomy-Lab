@@ -55,7 +55,7 @@ def main_checkout() -> Path:
     worktree."""
     if (REPO / "ros2" / "install").is_dir():
         return REPO
-    try:        # EXT(git): a worktree's .git is a file "gitdir: <main>/.git/worktrees/<name>" with a commondir
+    try:        # a git worktree's .git is a file "gitdir: <main>/.git/worktrees/<name>" with a commondir
         gitdir = Path((REPO / ".git").read_text(encoding="utf-8").split("gitdir:", 1)[1].strip())
         common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
         root = common.parent

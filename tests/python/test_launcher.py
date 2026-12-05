@@ -1,27 +1,11 @@
-"""Feature: the launcher window (apps/launcher, PySide6) runs an event, shows its progress and timing, and stops the
-car on the emergency stop.
+"""The launcher window (apps/launcher, PySide6), headless on ROS domain 74 (LOCALHOST) with a temporary game lock.
 
-Headless (QT_QPA_PLATFORM=offscreen), on ROS domain 74 with LOCALHOST discovery (set in this process and every
-child; the game's 43 is refused), never on the game's lock file (a lock path in a temporary folder).
-
-- run plan: the run panel's default selection builds exactly the real-car command used in the game
-  (realcar_bringup --game <track> --vehicle --model --mission skidpad --episodes 1); the L20 LiDAR / an estimated
+- run plan: the default selection builds the real-car command used in the game; the L20 LiDAR / an estimated
   position put their nodes in front and remap the stack's inputs.
-- measure only + the event judge (apps/laplab/judge.py, docs/19): the window starts the judge itself (none runs on
-  the domain) and stops it on close; Start arms it (/ac/event/select: skidpad, ksae, driver manual) and holds the
-  game lock; the test plays the game (GT cones latched, GT odometry of a person's Skidpad run on a rule-layout track
-  with a cone-lined exit lane, test_judge.py's trajectories): the timing panel shows the judge's phase, at-start,
-  lap times, the official record (R2 + L2 + cones), the session best and the stop check; a second run past the
-  last cone is a DNF (stop_fail: stop_past_last_cone, the default rule, shown with the rule values) with no record and
-  the best kept; the timing panel's "계측 해제" mid-run sends the judge to idle and the run is not logged; Stop
-  frees the lock. The status bar shows no game and no relay on this domain. A held game lock: Start shows its
-  holder and launches nothing.
-- emergency stop: a DynEnv platform (dyn_platform.py, the relay's drive-by-wire contract) and the stack's AS node
-  (as_state.py) with a stand-in car_bridge + driver that drives the car to the AS DRIVING state and on at full
-  throttle, from the event judge's Skidpad staging pose (the judge started by the window, armed for the track);
-  the button gets a full-brake command to the platform within 0.1 s, the judge's run to DNF "emergency" within
-  0.5 s (shown in the timing panel with its cause and logged), the AS to EMERGENCY, the car to a standstill while
-  the stand-in driver keeps commanding throttle, and the drive disarmed.
+- measure only: the window starts and stops the judge, Start arms it and holds the lock; on test_judge's Skidpad
+  trajectories the timing panel shows phase, laps, the record (R2 + L2 + cones), the best and the stop check; a run
+  past the last cone is a DNF; "계측 해제" mid-run idles the judge without a log line; a held lock launches nothing.
+- emergency stop: full brake within 0.1 s, the judge's run DNF "emergency" within 0.5 s, AS EMERGENCY, standstill.
 """
 from __future__ import annotations
 

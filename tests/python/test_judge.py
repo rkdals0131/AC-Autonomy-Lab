@@ -1,16 +1,10 @@
-"""The event judge (apps/laplab/judge.py, docs/19): the officials' timing from ground truth only, for any driver.
+"""The event judge (apps/laplab/judge.py): the officials' timing from ground truth only, for any driver.
 
-1. A DynEnv closed loop (the driver + episode path drive.py runs) with its frames streamed through the judge: the
-   judge's laps, cones, official record and stop check agree with the episode's own timer within one frame
-   (Skidpad KSAE on the rule layout and, when installed, the surveyed ACL layout with its cone-lined exit lane;
-   Acceleration on the rule layout).
-2. The judge node as a process on its own ROS graph (domain 74, LOCALHOST, never the game's 43), armed over
-   /ac/event/select and fed a hand-built manual-driving trajectory as ground-truth odometry: lap times against the
-   trajectory's own geometry, a cone hit costs its penalty, a nose past the last exit-lane cone is a failed stop
-   (DNF stop_fail; with stop_fail "penalty" a finished run with the stop penalty on its record), a teleport back to
-   the start resets the run, the measure-off (event none) mid-run drops the run to idle without a log line, the AS
-   node going to EMERGENCY mid-run and the platform's lease TIMEOUT each end the run DNF "emergency" within 0.5 s;
-   every finished / DNF run is one line in the log. A judge that dies fails the test.
+1. A DynEnv closed loop streamed through the judge: laps, cones, record and stop check agree with the episode's own
+   timer within one frame (Skidpad KSAE, the surveyed ACL layout when installed, Acceleration).
+2. The judge node on its own ROS domain (74, LOCALHOST), fed a hand-built manual trajectory as GT odometry: lap
+   times, cone penalty, failed stop (DNF, or the stop penalty), teleport reset, measure-off to idle without a log
+   line, AS EMERGENCY and lease TIMEOUT -> DNF "emergency" within 0.5 s; one log line per run; the judge stays up.
 """
 from __future__ import annotations
 
@@ -264,7 +258,7 @@ class JudgeNodeManualDriving(unittest.TestCase):
         env = {**os.environ, "ROS_DOMAIN_ID": str(DOMAIN), "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST",
                "FASTDDS_BUILTIN_TRANSPORTS": "UDPv4"}
         self.assertNotEqual(env["ROS_DOMAIN_ID"], "43")
-        judge_log = open(tmp / "judge.log", "w")        # EXT(OS): a full pipe would block the judge
+        judge_log = open(tmp / "judge.log", "w")        # a full pipe would block the judge
         proc = subprocess.Popen([sys.executable, str(REPO / "apps" / "laplab" / "judge.py"), "--domain", str(DOMAIN),
                                  "--tracks-dir", str(tmp), "--log-dir", str(log_dir), "--runs", "7",
                                  "--seconds", "300"],

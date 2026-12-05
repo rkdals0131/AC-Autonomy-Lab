@@ -886,7 +886,7 @@ class MpcDriver:
             self.sol.set_model(self.st, self.limits, self.cfg)
         x0, s_abs = self.x0_from(o)
         self._observe(x0)
-        if self.mu_truth is not None:      # EXT(DynEnv): the plant's true grip; no real car can measure it
+        if self.mu_truth is not None:      # the simulated plant's true grip (privileged, benchmark only)
             self.grip = float(np.clip(self.mu_truth(), MU_MIN, MU_MAX))
             self.post = [self.grip, 0.0, 0.0]
         elif float(self.params["mpc_grip_bayes"]) > 0:

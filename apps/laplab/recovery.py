@@ -339,7 +339,7 @@ def run_one(job: dict) -> dict:
     seed = int(job.get("seed", 0))
     s_inj = sc.s_inj + float(np.random.default_rng(seed).uniform(0.0, 10.0)) if sc.s_inj > 0 else 0.0
     pe = PerturbEnv(env, path, sc, s_inj)
-    if priv:        # EXT(DynEnv): the plant's true grip; no real car can measure it
+    if priv:        # the simulated plant's true grip (privileged, benchmark only)
         inner_driver(drv).mu_truth = lambda: float(pe.env.model.grip) / pe.grip0
     w0 = time.time()
     try:

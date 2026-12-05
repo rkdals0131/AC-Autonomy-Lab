@@ -53,7 +53,7 @@ class TestDistilledStudent(unittest.TestCase):
             if r["job"][0] == "ring_beta-10":
                 self.assertFalse(r["spin"], name)
                 self.assertIsNotNone(r["t_rec"], f"{name}: never back inside the sideslip / yaw-rate bands")
-                self.assertLess(r["dev_max_m"], 0.75, name)                  # EXT(KSAE rules): 3 m lane, car half width
+                self.assertLess(r["dev_max_m"], 0.75, name)                  # EXT(Rules): 3 m lane, car half width
 
     def test_inference_fits_the_frame(self):
         import numpy as np

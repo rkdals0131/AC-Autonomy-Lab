@@ -663,7 +663,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 rclpy.spin_once(node, timeout_sec=0.05)
             except (TypeError, RuntimeError) as e:
-                # EXT(rclpy): take_message raises "Unable to convert call argument" when a message does not
+                # EXT(ROS2): rclpy's take_message raises "Unable to convert call argument" when a message does not
                 # deserialize into our type (a publisher built against another ac_msgs); drop it, keep judging
                 bad_takes += 1
                 if bad_takes <= 5 or bad_takes % 1000 == 0:
@@ -685,7 +685,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        if rclpy.ok():               # EXT(rclpy): its SIGINT handler has already shut the context down
+        if rclpy.ok():               # rclpy's SIGINT handler may already have shut the context down
             publish()
         node.destroy_node()
         if rclpy.ok():
