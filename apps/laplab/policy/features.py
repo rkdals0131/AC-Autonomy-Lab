@@ -1,24 +1,10 @@
-"""Research inputs and action semantics beyond contract v1 (docs/11_imitation.md section 8): is the label noise of DAgger data hidden
-teacher state, and would an estimator-derived input recover it? NOT part of the contract: a model that uses them is
-an experimental 'ac-drive-policy-x' ONNX (XPolicyDriver below), never a v1 policy.
+"""Research inputs and action semantics beyond contract v1: is DAgger label noise hidden teacher state, and would an
+estimator-derived input recover it? NOT part of the contract: a model that uses them is an experimental
+'ac-drive-policy-x' ONNX (XPolicyDriver), never a v1 policy.
 
-Recorded per frame as dataset extras x_<name> (policy/dataset.py), the same code builds them at deployment:
-  deployable (from the estimator output and the executed-action history only):
-    af, ar      single-track front / rear slip angle (deg) from the estimated vx, vy, r and the last executed steer
-    beta        body slip angle (deg) at the vy reference point
-    rerr        yaw-rate error r - vx * kappa(path at the car) (rad/s)
-    af_f, ar_f  |af| low-passed with 0.25 s, |ar| with 0.05 s (the trim teacher's slip filters)
-    hist        executed actions 4..10 back (steer, long; 14 values; actions 1..3 are in the v1 observation)
-  oracle / privileged (diagnosis only, not available at deployment):
-    t_alpha_f, t_alpha_r, t_ie, t_v_t, t_thr, t_brk, t_integ, t_turn   the teacher's internal state (trim)
-    true_af, true_ar   the simulator's true mean front / rear slip angle (deg)
-Groups (FEATURE_GROUPS) are the unit of the feature test: --extra slip,slipf ...
-
-Action semantics (metadata act_mode, act_steer_rate R in normalized steer per s; XPolicyDriver applies them, the
-same code in training rollouts and deployment):
-  abs  + R > 0   the steering output is a target; the driver moves the steering towards it by at most R * dt
-  rate (R > 0)   the steering output u in [-1, 1] is a rate: steer = last executed steer + u * R * dt
-The long action is absolute in both (the pedals have their own lags in the car).
+Dataset extras x_<name>, built by the same code at deployment: deployable slip / yaw-rate / history features and
+oracle teacher state (diagnosis only); FEATURE_GROUPS are the unit of the feature test (--extra slip,slipf ...).
+act_mode: abs (+ slew limit R) or rate (steer = last executed steer + u * R * dt); the long action is absolute.
 """
 from __future__ import annotations
 

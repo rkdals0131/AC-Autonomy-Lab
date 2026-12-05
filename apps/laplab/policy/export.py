@@ -1,14 +1,11 @@
-"""Torch policy -> ONNX (contract `ac-drive-policy`, docs/09_policy_contract.md) and a torch vs onnxruntime parity check.
+"""Torch policy -> ONNX (contract `ac-drive-policy`) and a torch vs onnxruntime parity check.
 
     from policy.export import PolicyMLP, export, parity
     net = PolicyMLP()                      # takes NORMALIZED obs, returns [steer, long] in [-1, 1]
     export(net, "bridge/recordings/models/policy/x.onnx", mean, std, obs_source="estimator:st")
     parity(net, path, mean, std)           # max |onnx - torch| <= 1e-5
 
-The exported graph is Normalized(net): input `obs` float32 [N, OBS_SIZE] in raw units, (obs - mean) / std inside
-the graph, output `act` float32 [N, 2]; opset 17; metadata_props from contract.onnx_metadata. The TorchScript
-exporter (dynamo=False, verbose=False: the dynamo exporter's progress print fails on a cp949 console). Export
-and parity run on the CPU. ONNX files live under bridge/recordings/models/, never in git.
+Normalization inside the graph, opset 17; TorchScript exporter: the dynamo one's progress print fails on cp949.
 """
 from __future__ import annotations
 

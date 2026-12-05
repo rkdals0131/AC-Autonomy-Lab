@@ -1,16 +1,9 @@
-"""Run-to-run learning launch (A4, docs/10 section 13.4): acceleration has 4 attempts and the best counts, so each
-run can teach the next one what the tyres want - here the traction control's slip-ratio target, the parameter a
-spec sheet gets most wrong (the game's tuned value is 0.28, DynEnv's best lies near 0.05).
+"""Run-to-run learning launch: acceleration has 4 attempts and the best counts, so each run proposes the next run's
+traction-control slip target (tc_slip).
 
-LearningLaunch is accel.LaunchDriver that times its own run (launch to the finish, where it switches to stopping)
-and, at the next reset(), proposes the next run's tc_slip: a search over the attempts in log space - the prior,
-then x learn_step down, then x learn_step up from the better one, then the vertex of a parabola through the best
-three (clipped to the tried range), always keeping the best run's value once the search has no better proposal.
-The run time is the only unbiased signal: the acceleration measured against the slip ratio while the traction
-control cuts the throttle makes any target look like the peak (tried first; it settled wherever it started).
-That slip-ratio peak and the peak acceleration over g (a longitudinal grip estimate) are still logged per run.
-The learned state lives on the driver object (one object per car and event), as the harness keeps one driver for
-repeated attempts.
+LearningLaunch is accel.LaunchDriver that times its own run and, at reset(), proposes tc_slip by a log-space search
+over the attempts (prior, down, up, parabola vertex), keeping the best run's value. The run time is the signal;
+the slip-ratio peak and the peak acceleration are only logged. The state lives on the driver object.
 """
 from __future__ import annotations
 
@@ -26,8 +19,7 @@ G = 9.81
 
 def peak_slip(slip: np.ndarray, ax: np.ndarray, bins: int = 12, min_n: int = 4) -> tuple[float, bool, float]:
     """(slip ratio of the highest acceleration bin, whether that bin is the highest slip reached, peak accel).
-    Bins span the slip range reached; the bin's acceleration is its 85th percentile (the force the tyre gave
-    there, not the moments the throttle was cut)."""
+    The bin's acceleration is its 85th percentile."""
     slip, ax = np.asarray(slip, float), np.asarray(ax, float)
     ok = np.isfinite(slip) & np.isfinite(ax)
     slip, ax = slip[ok], ax[ok]

@@ -1,26 +1,11 @@
 """Vehicle spec (`laplab-vehicle-spec/1`): what a team knows about its car from CAD and data sheets -> every model the
 lab uses (DynEnv /2 model, actuator profile, MPC config, sensor preset fragment) plus domain-randomization ranges.
 
-  pixi run python apps/laplab/vehicle_spec.py validate <spec.json>
-  pixi run python apps/laplab/vehicle_spec.py build <spec.json> -o <dir> [--name n]       # model + profile + mpc + sensors
-  pixi run python apps/laplab/vehicle_spec.py sample <spec.json> -n 16 --seed 0 -o <dir>  # DR model set
-  pixi run python apps/laplab/vehicle_spec.py fields                                       # the schema table
-  pixi run python apps/laplab/vehicle_spec.py from-ac --car-dir <AC>/content/cars/<car>/data -o <git-ignored json>
+  pixi run python apps/laplab/vehicle_spec.py validate|build|sample|fields <spec.json> ...   (see --help)
 
-Spec file: JSON, SI units; the unit is in every key's suffix (_kg, _m, _deg, _nm, _kw, _rpm, ...). A numeric leaf is a
-bare number or {"value": x, "unc": {"abs": a} | {"rel": r} | {"range": [lo, hi]}, "source": "cad|datasheet|measured|
-estimate|..."}. `unc` is the +- half width of a uniform DR range (treat it as ~2 sigma in the prior). A leaf without
-`unc` gets the schema's default uncertainty, a missing optional leaf the schema default with its (usually larger)
-default uncertainty; both are listed in the build report so nothing is silently assumed. Unknown keys are errors.
-See FIELDS (or `fields`) and docs/15_vehicle_spec.md.
-
-Tyres: either the minimal set (peak friction, load-sensitivity exponent, peak slip angle or cornering stiffness, peak
-slip ratio, relaxation length) or an "mf" block of Magic Formula coefficients (TTC-style fit, Pacejka 2002 names);
-"mf" is reduced to the minimal set (friction, power-law load sensitivity, peak slip from the cornering stiffness).
-`surface_mu_scale` carries the test-rig -> road friction factor (TTC belt vs asphalt; the team's choice).
-
-Data policy: specs in the repo (docs, tests) are invented numbers. `from-ac` builds a PROXY spec from a game car's
-plain data folder for validating this pipeline; it refuses to write anywhere that git does not ignore.
+JSON, SI units in the key suffixes; a leaf is a number or {"value", "unc", "source"} (unc: uniform DR half width).
+Missing optional leaves get schema defaults, listed in the build report. Specs in the repo are invented numbers;
+`from-ac` writes a proxy spec from a game car only to a gitignored path.
 """
 from __future__ import annotations
 
@@ -594,12 +579,8 @@ def build_model(spec: dict, name: str | None = None) -> dict:
 
 # ============================================================================ actuator profile
 def actuator_profile(spec: dict, name: str | None = None) -> dict | None:
-    """Spec "actuator" (physical units) -> laplab-vehicle-profile/1 (normalized commands, docs/14).
-
-    steer: delay_s, model (none|first_order|second_order), tau_s | wn_rad_s + zeta, rate_max_deg_s (road wheel,
-    no load), rate_derate {k_v, k_ay, min_frac, v_knots, v_scale}, backlash_deg, deadzone_deg (road wheel).
-    throttle / brake: the profile's keys (delay_s, tau_s, rate_up, rate_down; 1/s of the normalized pedal).
-    dr: the profile's dr entries; with physical keys steer.rate_max_deg_s / steer.backlash_deg allowed (converted)."""
+    """Spec "actuator" (physical units) -> laplab-vehicle-profile/1 (normalized commands). steer / throttle / brake
+    keys as the profile's, steering in road-wheel degrees; dr entries may use the physical steering keys."""
     a = spec.get("actuator")
     if not a:
         return None
@@ -850,8 +831,7 @@ FUSION_QUANTITIES = {
     "brake_front": (lambda p: p["brakes"]["front_nm"], ("brakes", "front_nm"), "brakes.front_nm"),
     "brake_rear": (lambda p: p["brakes"]["rear_nm"], ("brakes", "rear_nm"), "brakes.rear_nm"),
 }
-# 1-sigma relative identification uncertainty of a realcar-sensor campaign (docs/15 section 3: assumptions to be
-# replaced by the campaign's own repeat scatter / bootstrap)
+# 1-sigma relative identification uncertainty of a realcar-sensor campaign
 IDENT_SIGMA_REL = {"mass": 0.005, "lf": 0.01, "iz": 0.06, "mu_y_front": 0.03, "mu_y_rear": 0.03, "mu_x_front": 0.05,
                    "mu_x_rear": 0.05, "alpha_pk_front": 0.10, "alpha_pk_rear": 0.10, "relax_front": 0.5, "drag": 0.10,
                    "brake_front": 0.08, "brake_rear": 0.10}
@@ -876,12 +856,9 @@ def prior_sigmas(spec: dict, prior_model: dict) -> dict:
 
 def fuse(prior_model: dict, prior_sigma: dict, ident_model: dict, ident_sigma_rel: dict | None = None,
          conflict_k: float = 3.0) -> tuple[dict, dict]:
-    """Bayesian-ish per-quantity fusion (independent Gaussians): posterior = precision-weighted mean of the spec
-    prior and the identified value, posterior sigma = (1/sp^2 + 1/si^2)^-1/2. Returns (posterior model = the
-    identified model with the fused quantities, table). Quantities the campaign does not identify (sigma None)
-    keep the prior. Prior-data conflict: when |ident - prior| > conflict_k sqrt(sp^2 + si^2) the prior is wrong
-    (e.g. data-sheet friction vs the real surface, docs/15 section 5): it is dropped (posterior = identified) and the
-    quantity is flagged, instead of pulling the identified value towards it."""
+    """Per-quantity fusion of independent Gaussians: precision-weighted mean of the spec prior and the identified
+    value. Quantities the campaign does not identify keep the prior; when |ident - prior| > conflict_k
+    sqrt(sp^2 + si^2) the prior is dropped and flagged. Returns (posterior model, table)."""
     ident_sigma_rel = IDENT_SIGMA_REL if ident_sigma_rel is None else ident_sigma_rel
     post = copy.deepcopy(ident_model)
     rows = {}
@@ -914,9 +891,8 @@ def fuse(prior_model: dict, prior_sigma: dict, ident_model: dict, ident_sigma_re
 
 
 def coverage(spec: dict, ident_model: dict) -> dict:
-    """Is an identified model inside the spec's DR envelope? Per fusion quantity z = (ident - prior) / prior sigma
-    (sigma = range half width / 2): |z| <= 2 means inside the uniform DR range. Outside -> widen that leaf's
-    uncertainty before trusting policies trained on the spec DR (docs/16 section 4)."""
+    """Is an identified model inside the spec's DR envelope? Per fusion quantity z = (ident - prior) / prior sigma;
+    |z| <= 2 is inside the uniform DR range."""
     prior = build_model(spec)
     sig = prior_sigmas(spec, prior)
     rows = {}
@@ -931,8 +907,8 @@ def coverage(spec: dict, ident_model: dict) -> dict:
 
 
 def dynfit_priors(spec: dict) -> dict:
-    """Spec -> what dynfit / realcar take today (acdata.priors format for the initial values + realcar's geometry and
-    CG-height prior) plus 1-sigma for a future prior-penalized fit (proposed `dynfit --prior-spec`, C2)."""
+    """Spec -> dynfit / realcar priors (acdata.priors format + realcar's geometry and CG-height prior) plus their
+    1-sigma."""
     s = resolve_tyres(spec)
     m = build_model(s)
     pri = {"iz": m["chassis"]["iz"]}
@@ -956,10 +932,8 @@ def dynfit_priors(spec: dict) -> dict:
 
 # ============================================================================ proxy spec from a game car (local only)
 def from_ac(car_dir: str | Path, name: str = "") -> dict:
-    """PROXY spec from a game car's plain data folder (acdata.parse_ini / answer_key). For validating this pipeline
-    against identified models only; the result holds game values: keep it git-ignored, never commit it.
-    Items a team would know (mass, geometry, CG, tyre data sheet, motor curves, brakes, aero) are taken from the
-    files; items the files do not state get the schema defaults with their uncertainty."""
+    """PROXY spec from a game car's plain data folder (acdata) for validating this pipeline; it holds game values:
+    keep it gitignored. Items the files do not state get the schema defaults with their uncertainty."""
     import acdata
     d = Path(car_dir)
     ini = lambda n: acdata.parse_ini(d / n) if (d / n).exists() else {}  # noqa: E731

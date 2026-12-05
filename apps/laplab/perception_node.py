@@ -1,44 +1,18 @@
 """Real-time cone detection node: the hoop LiDAR cone detector (+ camera colour) -> ac_msgs/ConeArray.
 
   pixi run python apps/laplab/perception_node.py [--source front|lidar] [--topic /ac/perception/cones]
-      [--cam-model data/recordings/perception/cam/m2/cone_cam.onnx] [--clf <perception_color JSON>]
-      [--hz 10] [--stats-out <json>] [--seconds 0]
+      [--cam-model <cone_cam.onnx>] [--clf <perception_color JSON>] [--hz 10] [--stats-out <json>] [--seconds 0]
 
-Sources:
-  front  C_FRONT depth (+ RGB): a 64-beam rotating LiDAR at the main hoop emulated from the depth image
-         (perception_sim.emulate_lidar 'os1_64', sweep motion distortion from the car's twist), the
-         'hoop_real' detector of docs/17 (deskew with the twist). Works with the default rig: the relay renders
-         C_FRONT depth while someone subscribes. No relay change.
-  lidar  the relay's /ac/lidar/<name>/points (sensor_mount_variant 'hoop' puts L_NOSE at the hoop with a
-         sweep time field); the detector's resolution is taken from the cloud (rings, samples), or for a rotating
-         column LiDAR (variant 'lidar20', L20) from its /ac/sensors/config entry (360 deg / columns, ring spacing).
-         --cloud-topic reads another cloud of that LiDAR, e.g. lidar_deskew.py's /ac/lidar/L20/deskewed (its
-         `time` is 0, so the constant-twist deskew is a no-op); --deskew none skips the twist deskew.
---markers publishes the clusters for Foxglove (/ac/viz/lidar/clusters, MarkerArray in base_link at the scan stamp):
-accepted cones as cylinders in their colour (grey = unknown) with "id n=<points>", rejected clusters as small red
-cubes with the reason (radius / top / n_pts) and point count.
-Colour: the camera net (perception_cam, ONNX, on C_FRONT RGB; LiDAR + camera fusion with its ghost rejection),
-else / for the detections no camera box took the HSV patch classifier (--clf), else unknown.
-
-The output stamp is the scan's render time: an older relay (no "camera_stamp": "capture" in /ac/sensors/config)
-stamps one game frame late, so the node subtracts 1/60 s then (consumers need not know).
-Output (default /ac/perception/cones: the relay's virtual detector owns /ac/sensing/cones while its preset has
-cone_detector.enabled; --topic /ac/sensing/cones once that is off): header.stamp = the scan's capture stamp
-(the relay stamps sensors at render time), frame_id base_link, Cone.color 1 blue / 2 yellow / 3 orange /
-4 orange large / 0 unknown, position in base_link (z 0 = ground), confidence = detector score,
-covariance_xy from the range (1.5 cm + 0.2 %).
-Processing keeps the newest frame: at most --hz scans per second; frames that arrive while a scan is processed
-are dropped (counted). Stats (/ac/perception/stats, std_msgs/String JSON, every --stats-s, and --stats-out at
-exit): processed rate, processing time per stage (p50 / p95), the scan's age when published (newest
-/ac/vehicle/state stamp - scan stamp: render -> relay -> node -> publish), drops.
-The core (`ConePipeline`) is plain numpy (tested on bag frames, docs/17 section 10).
+Sources: front (a 64-beam hoop LiDAR emulated from the C_FRONT depth) or lidar (the relay's /ac/lidar/<name>/points,
+or --cloud-topic, e.g. lidar_deskew.py's output). Output: header.stamp = the scan's render time, base_link, colour
+from the camera net, else the HSV classifier (--clf), else unknown. Keeps the newest frame, at most --hz scans/s.
 """
 from __future__ import annotations
 
 import os
 
-# One BLAS thread: the per-scan arrays are small, and several numpy nodes with a thread pool each (16 threads that
-# spin between calls) starve each other: detection 7 ms alone, seconds with three nodes (docs/17 section 11).
+# One BLAS thread: several numpy nodes with a spinning BLAS thread pool each starve each other on one machine
+# (detection 7 ms alone, seconds with three nodes).
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_k, "1")
 
@@ -88,7 +62,7 @@ def sensor_twist(v_base, w_base, mount_t) -> tuple[float, float, float]:
     return v0 - wz * float(mount_t[1]), v1 + wz * float(mount_t[0]), wz
 
 
-HSV_MIN_PROB = 0.8     # docs/17 section 10.9: below it the HSV fallback says unknown (one unknown vote in the map)
+HSV_MIN_PROB = 0.8     # below it the HSV fallback says unknown (one unknown vote in the map)
 
 
 class ConePipeline:
@@ -379,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg = json.loads(m.data)
         except ValueError:
             return
-        # older relays stamp a camera frame one game frame after its render (docs/17 section 9.1)
+        # a relay without capture stamps stamps a camera frame one game frame after its render
         st["stamp_off"] = 0.0 if cfg.get("camera_stamp") == "capture" else -1.0 / 60.0
         for e in cfg.get("lidars", []):         # a rotating column LiDAR states its resolution
             if e.get("name") == a.lidar and e.get("columns_per_rev"):

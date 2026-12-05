@@ -71,10 +71,8 @@ PARAM_SPACE: list[ParamSpec] = [
     ParamSpec("tc_slip", 0.03, 0.4, 0.15, doc="traction control: target slip ratio of the driven wheels"),
     ParamSpec("tc_gain", 0.0, 20.0, 0.0, doc="traction control: throttle cut per unit slip above the target "
                                               "(0 = off)"),
-    # launch staging (game): AC's automatic clutch starts its engagement ramp (~1/s) from a state left over from
-    # the gear engagement, so a gear request in the same frame as the throttle launches from clutch 0 / 0.13 / 0.31
-    # at random. Holding the brake in gear 1 first makes the start state deterministic (clutch 0); throttle against
-    # the brake for the last launch_pre_s of the hold pre-engages the clutch (~0.5 after 0.5 s at 0.6).
+    # EXT(AC): the auto clutch starts its engagement ramp from a state left over from the gear engagement; holding
+    # the brake in gear 1 first, then throttle against it for launch_pre_s, makes the start state deterministic
     ParamSpec("launch_hold_s", 0.0, 2.0, 0.0, doc="launch: brake held in gear 1 before the launch (s, 0 = off)"),
     ParamSpec("launch_pre_s", 0.0, 0.8, 0.0, doc="launch: throttle against the brake at the end of the hold (s)"),
     ParamSpec("launch_pre_thr", 0.0, 1.0, 0.6, doc="launch: throttle during launch_pre_s"),
@@ -130,11 +128,9 @@ class Obs:
     slip_ratio: tuple | None = None
     slip_angle_deg: tuple | None = None
     wheel_load_n: tuple | None = None
-    # time the state was measured (None: now, t). noise.NoisyEnv sets it for delayed / held estimates; the
-    # estimator (estimator.py) uses it to know how old the state is, as a ROS stack would use the header stamp
+    # time the state was measured (None: now, t), as a ROS stack's header stamp
     stamp: float | None = None
-    # applied (measured) steering in command units [-1, 1], + left: the steering encoder on the real car, the game's
-    # applied steering angle / steer lock, DynEnv's plant input after its actuator and delay (None: not measured)
+    # applied (measured) steering in command units [-1, 1], + left (None: not measured)
     steer_meas: float | None = None
     vy_sd: float | None = None
     pos_sd: float | None = None
@@ -168,10 +164,8 @@ FC_FLOOR = 0.2   # friction-circle profile: at least this share of a_brake / a_a
 def speed_profile(track, a_lat, a_acc: float, a_brake: float, v_max: float,
                   v_min: float = 3.0, friction_circle: bool = False) -> np.ndarray:
     """Speed profile: grip limit sqrt(a_lat/|k|), then braking (backward) and acceleration (forward) passes.
-    Closed tracks wrap around; open routes start from v_min and end free.
-    friction_circle: while cornering, braking and acceleration only get what the friction circle leaves,
-    a * sqrt(1 - (v^2 |k| / a_lat)^2) (at least FC_FLOOR * a). Matters where the curvature builds up gradually
-    (clothoids): without it the profile brakes late, at full a_brake, inside the turn-in."""
+    Closed tracks wrap around; open routes start from v_min and end free. friction_circle: while cornering, braking
+    and acceleration only get a * sqrt(1 - (v^2 |k| / a_lat)^2) (at least FC_FLOOR * a)."""
     k = np.abs(track.curvature)
     v = np.minimum(v_max, np.sqrt(a_lat / np.maximum(k, 1e-6)))
     v = np.maximum(v, v_min)
@@ -199,8 +193,8 @@ def speed_profile(track, a_lat, a_acc: float, a_brake: float, v_max: float,
 
 
 def stop_cap(track, prof: np.ndarray, a_brake: float) -> np.ndarray:
-    """A route with a standstill target (route.stop_s, e.g. the skidpad stop area): the speed comes to zero there,
-    braking at the route's stop_decel (else a_brake), and stays zero beyond. Unchanged without one."""
+    """A route with a standstill target (route.stop_s): the speed comes to zero there, braking at the route's
+    stop_decel (else a_brake), and stays zero beyond; prof as is without one."""
     s_stop = getattr(track, "stop_s", None)
     if s_stop is None:
         return prof
@@ -228,9 +222,8 @@ class PathDriver:
 
     @staticmethod
     def _profile(track, p: dict) -> np.ndarray:
-        """Speed profile with the course's ramp windows: (param, s0, s1, after_only). The lateral acceleration
-        limit is scaled from p[param] at s0 to 1 at s1. after_only: the slowdown must not reach back before s0
-        (it starts there as a step, e.g. right after a timing line), so the part before s0 ignores the window."""
+        """Speed profile with the course's ramp windows (param, s0, s1, after_only): the lateral acceleration limit is
+        scaled from p[param] at s0 to 1 at s1; after_only leaves the part before s0 alone."""
         windows = [w for w in (getattr(track, "ramp_windows", None) or []) if p.get(w[0], 1.0) < 1.0]
 
         def a_lat_with(ws):
@@ -256,21 +249,15 @@ class PathDriver:
         self.state = DriverState()
         self.stop_mode = False
 
-    # grip for the stop phase (MpcDriver sets it from its posterior when the stop phase starts): the planned grip
-    # as an acceleration (mu_eff x the model's limit, m/s^2), mu_hat, mu_sd, k; None: route.stop_decel and the
-    # prior's relative sd (0.2, k 1.5)
+    # grip for the stop phase (MpcDriver sets it from its posterior): (planned grip acceleration m/s^2, mu_hat,
+    # mu_sd, k); None: route.stop_decel and the prior's relative sd
     stop_grip: tuple[float, float, float, float] | None = None
     STOP_CREEP_MPS, STOP_CREEP_U = 3.0, 0.15
 
     def stop_speed(self, s: float, v: float, dpsi: float = 0.0, pos_sd: float | None = None) -> tuple[float, float]:
-        """Stop phase: (speed target, upper bound of the pedal command u). Without a stop line on the route: zero
-        and at least 0.6 brake. With one (route.stop_s, e.g. where the nose reaches the skidpad's last exit cone):
-        no throttle (u <= 0; rolling forward below STOP_CREEP_MPS, heading along the path (dpsi: yaw - path heading),
-        before the line: at most STOP_CREEP_U) and the target follows a braking curve at
-        a = min(route.stop_decel, route.stop_grip_frac * planned grip acceleration) to the line minus a margin, fixed when the
-        stop phase starts at speed v0: the braking distance's uncertainty at the grip in use,
-        k * (sd / mu_hat) * v0^2 / (2 a) (the decel the brakes get scales with the grip), plus route.stop_pos_tol,
-        plus k * pos_sd (an estimated state's position sigma along its heading, Obs.pos_sd)."""
+        """Stop phase: (speed target, upper bound of the pedal command u). Without a stop line: zero and at least
+        0.6 brake. With one (route.stop_s): no throttle except creeping, and a braking curve at min(route.stop_decel,
+        stop_grip_frac x planned grip) to the line minus a margin for the grip uncertainty and k * pos_sd."""
         trk, p, st = self.track, self.params, self.state
         s_stop = getattr(trk, "stop_s", None)
         if s_stop is None:
@@ -286,9 +273,8 @@ class PathDriver:
             st.stop_plan = (a, margin)
             st.integ = 0.0          # no speed-PI memory from driving into the stop
         a, margin = st.stop_plan
-        # pedal bound: no throttle while braking down to the line; below STOP_CREEP_MPS a little, so a stop line
-        # that a refit moved further (more of the exit lane mapped) is approached instead of crept towards
-        # (never after a spin or a stop off the route: the car must roll forward along the path, short of the line)
+        # pedal bound: no throttle while braking down to the line; below STOP_CREEP_MPS a little (heading along the
+        # path, before the line), so a stop line a refit moved further is still reached
         creep = 0.3 < v < self.STOP_CREEP_MPS and abs(dpsi) < 0.35 and s < float(s_stop) - margin
         u_max = self.STOP_CREEP_U if creep else 0.0
         return math.sqrt(2.0 * a * max(float(s_stop) - margin - s - v * p["t_preview"], 0.0)), u_max
@@ -327,7 +313,7 @@ class PathDriver:
         st.last_t = o.t
         err = v_t - v
         if 0.0 < dt < 0.2:
-            # stop phase: no positive integral (it held the brake off past the line after a slow approach)
+            # stop phase: no positive integral
             st.integ = min(max(st.integ + err * dt, -4.0), 0.0 if self.stop_mode else 4.0)
         u = p["kp_speed"] * err + self.KI_SPEED * st.integ
         u = min(u, u_max)

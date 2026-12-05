@@ -1,29 +1,11 @@
-"""Imitation datasets of the driving policy (contract `ac-drive-policy`, docs/09_policy_contract.md section 6).
+"""Imitation datasets of the driving policy (contract `ac-drive-policy`).
 
-    bridge/recordings/datasets/<name>/
-        dataset.json        format, contract + version, obs_size, obs_source, teacher spec, conds, shard list
-        shard_<prefix>_<k>.npz
-            obs          float32 [F, obs_size]   contract.build_obs of the ESTIMATOR output (v4: 92, v3: 76, v1/v2: 74)
-            act_teacher  float32 [F, 2]          what the teacher would do ([steer, long])
-            act_exec     float32 [F, 2]          what was executed (BC: = teacher; DAgger: the student / mix)
-            ep           int32   [F]             episode id (unique within the dataset)
-            cond         int16   [F]             index into cond_names of this shard
-            done         uint8   [F]             1 on the last frame of an episode
-            t            float32 [F]             time since the episode start (s)
-            cond_names   str     [C]
-            meta         str     []              JSON: the writer's header (contract, teacher, obs_source, prefix)
-            x_<name>     float32 [F] or [F, k]   optional per-frame extras (NOT part of the contract: research
-                                                 features, teacher internals; docs/11). Missing values are NaN.
+    bridge/recordings/datasets/<name>/dataset.json   format, contract + version, obs_size, obs_source, teacher, shards
+    bridge/recordings/datasets/<name>/shard_<prefix>_<k>.npz   obs, act_teacher, act_exec, ep, cond, done, t,
+        cond_names, meta, optional x_<name> extras (not part of the contract; NaN where missing)
 
-Workers write their own shards (unique prefix, an episode never spans two shards); the parent process calls
-index_dataset() once they are done. Datasets never go into git (bridge/recordings/ is ignored).
-
-Recording inside an episode (episode.run_episode(..., recorder=...), plan section 3.3):
-    rec = DatasetRecorder(writer, path, corridor, event="skidpad", vehicle=veh, model_params=nominal_json,
-                          estimator="st", cond="nominal", ep=17, teacher="exec")
-    run_episode(env, driver, timer, start, recorder=rec); rec.finish()
-The recorder runs its OWN estimator (same spec and nominal model as the driver's) on obs_seen and commits the
-executed command, so the observation is the estimator output whatever the driver does internally.
+Workers write their own shards; the parent calls index_dataset() once they are done. DatasetRecorder runs its OWN
+estimator on obs_seen and commits the executed command, so obs is the estimator output whatever the driver does.
 """
 from __future__ import annotations
 
@@ -264,14 +246,9 @@ def load_dataset(root) -> Dataset:
 
 # ---------------------------------------------------------------------------------------------- recorder
 class DatasetRecorder:
-    """Frame recorder for run_episode(..., recorder=...) (plan section 3.3):
-    on_frame(t, obs_true, obs_seen, cmd, shadows, driver_log).
-
-    teacher: 'exec' (the executed command is the label: BC from the driving teacher) or the name of a shadow
-    driver in `shadows` (DAgger: the student or a mix drives, the teacher runs in shadow; a frame where that
-    shadow has no command (None) is skipped). Frames after on_phase('stop') or with driver_log['stop_mode'] true
-    are skipped unless record_stop. on_episode_end / on_episode_abort (run_episode hooks) call finish(); a
-    recorder records one episode."""
+    """Frame recorder for run_episode(..., recorder=...). teacher: 'exec' (the executed command is the label: BC) or
+    the name of a shadow driver in `shadows` (DAgger; frames where it has no command are skipped). Frames after
+    on_phase('stop') or with driver_log['stop_mode'] are skipped unless record_stop. One recorder, one episode."""
 
     def __init__(self, writer: DatasetWriter, path, corridor, event: str, vehicle=None, model_params: dict | None = None,
                  estimator: str | None = "st", cond: str = "nominal", ep: int = 0, teacher: str = "exec",

@@ -1,18 +1,9 @@
 """Acceleration event (FS-style): standing start, front of the car 0.30 m behind the start line, timed from the
 start line to the finish line (75 m), cone down/out +2 s, the whole car outside the lane is a DNF.
 
-Courses:
-- AccelCourse.standard(): the rulebook layout (75 m, 3 m wide, cones every 5 m), synthetic; for offline runs.
-- AccelCourse.from_json() / load(): a track JSON with an "accel" block (start_line, finish_line, lane_width_m,
-  stage_gap_m, run_off_m; points as lat/lng in the file's projection) and cones tagged "event": "accel", e.g.
-  the generated tools/trackgen tracks.
-- AccelCourse.launch_on_skidpad(): a short sprint on the skidpad's entry -> exit axis, so launch control can be
-  tuned in the game while the skidpad map is loaded (the first 20 m decide most of an acceleration run).
-
-The launch driver keeps the path follower's steering and replaces the speed controller: throttle ramp from
-`launch_thr` to 1 over `launch_ramp_s`, then traction control on the driven wheels' slip ratio. Optional staging
-before that (`launch_hold_s`, `launch_pre_s`, `launch_pre_thr`): brake held in gear 1, the last part with throttle
-against the brake, so the game's automatic clutch starts the launch from a known state.
+Courses: AccelCourse.standard() (the rulebook layout, synthetic), from_json() / load() (a track JSON "accel" block),
+launch_on_skidpad() (a short sprint on the skidpad axis). LaunchDriver keeps the path follower's steering: throttle
+ramp, then traction control on the driven wheels' slip ratio, with optional staging (brake held in gear 1).
 """
 from __future__ import annotations
 

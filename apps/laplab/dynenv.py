@@ -1,50 +1,11 @@
 """Data-driven lightweight vehicle simulator (planar double-track), fitted to logged game data by dynfit.py.
 
-DynEnv has the same interface as KinematicEnv / AcRosEnv:
+    obs = env.reset(x, y, yaw); obs = env.step(cmd); env.release(); env.close()   # as KinematicEnv / AcRosEnv
 
-    obs = env.reset(x, y, yaw)   # standstill there
-    obs = env.step(cmd)          # one game frame (sub-stepped inside)
-    env.release(); env.close()
-
-Model (all numpy, batch-vectorized so dynfit can roll out many start points at once):
-- planar rigid body at the centre of gravity: vx, vy (body), yaw rate r; aero drag + rolling resistance;
-- quasi-static wheel loads: Fz_i = fz0_i + k_ax_i ax + k_ay_i ay + k_v2_i vx^2 (regressed), ax/ay low-passed;
-- tyres: normalized combined slip (sx = kappa/kappa_pk, sy = alpha/alpha_pk, s = |(sx, sy)|) with a Magic Formula
-  shape per direction and power-law load sensitivity of the friction coefficient (friction ellipse);
-- wheel spin: one rotational state per wheel, semi-implicit (linearized tyre stiffness) so wheelspin is stable at
-  the frame rate; brakes lock a wheel when they can stop it within the sub-step;
-- powertrain: front wheels each get the front-wheel torque map, the rear axle gets the rear map through a
-  torque-sensitive viscous limited-slip differential; maps are bilinear tables over (throttle, speed);
-- steering: applied command -> per-wheel angle (odd polynomial, Ackermann via the inner/outer asymmetry),
-  dead time in frames (no rate limit observed);
-- Obs.slip_ratio is the slip ratio as the game reports it: a relaxation-length lag of the wheel-speed slip
-  (sim.slip_obs_relax_m; the tyre forces use the wheel-speed slip). Traction-control drivers react to it.
-- optional throttle response lag (powertrain.throttle_tau_s, default 0: the fit found it hurts closed-loop
-  agreement of traction-control launches).
-
-Optional terms of format laplab-dynenv/2 (absent or zero = the /1 behaviour, bit for bit):
-- steering.compliance_tau_s: the wheel angle follows the applied angle with a first-order lag while the car moves
-  (full lag above steering.compliance_v_full, none at standstill): the game's wheel angle reaches ~76 % of a step
-  one frame after the command is applied when driving, 100 % when standing;
-- tyre_*.relax_m: lateral relaxation length; the slip angle the tyre force uses (and Obs.slip_angle_deg reports)
-  follows the geometric one like d alpha/dx = (alpha_geo - alpha) / sigma;
-- tyre_*.mu_y_v2: lateral friction rises with speed at constant load, mu_y * (1 + mu_y_v2 vx^2) (the reported
-  wheel loads already include the downforce, see loads.k_v2; the rest is a grip-vs-speed effect);
-- residual: a bounded MLP correction of (vx_dot, vy_dot, r_dot) per sub-step (ResidualMLP, numpy inference),
-  weights in a separate .npz next to the model ("residual": {"file": ...}).
-- thermal: a tyre temperature state per wheel (State.t_tyre, deg C) heated by the tyre's slip power and cooled
-  toward the ambient temperature (faster with speed), and a friction factor of that temperature on mu_x and mu_y
-  (thermal_grip(); docs/12 section 10). Block "thermal": t_amb_c, t_init_c (start value; default t_amb_c),
-  heat_k_per_kj (K per kJ of slip work), cool_per_s, cool_per_s_v (extra cooling per m/s), grip_t_ref_c, grip_k1
-  (per K), grip_k2 (per K^2), grip_k0 (default 1), grip_min, grip_max. thermal.enabled false (or no block) = off.
-
-Optional plant actuator block (any format; absent or identity = unchanged, bit for bit): "actuator" (actuator.py,
-docs/14): the commands go through actuator.Actuator (steering motor / pedal dynamics on the normalized commands,
-load from vx and the filtered ay) before the transport delay queues. DynEnv.step only; dynfit's rollouts ignore it.
-
-Sign conventions follow the game's logs: slip angle > 0 gives a positive (leftward) lateral force; slip ratio is
-(omega R - v_long) / |v_long|. Obs x, y are the rear-axle point (base_link); Obs.vy is reported at the point the
-game reports it (chassis "obs_vy_ref_m" ahead of the rear axle; the game's odom twist is not at base_link).
+Planar rigid body with regressed quasi-static loads, Magic Formula combined-slip tyres, one spin state per wheel,
+table powertrain with a rear limited-slip differential and a polynomial steering map. Format /2 adds optional terms
+(steering compliance, relaxation length, speed grip, residual MLP, thermal block); an "actuator" block puts
+actuator.Actuator before the delay queues. Signs follow the game's logs; Obs x, y are base_link.
 """
 from __future__ import annotations
 
@@ -246,12 +207,9 @@ RES_ODD_OUT = np.array([0, 1, 1], dtype=float)
 
 
 class ResidualMLP:
-    """Bounded MLP correction of the body accelerations, numpy only (no torch in the simulation workers).
-
-    y(x) = fade(x) * 0.5 (g(x) + M g(M x)),   g(x) = cap * tanh(MLP((x - mean) / std))
-    M flips the odd features / outputs (left/right mirror): y is exactly mirror symmetric. fade is 1 inside the
-    training-support box [lo, hi] (per feature), falls linearly to 0 over `margin` outside it, and goes from 0 at
-    |vx| <= v_off to 1 at v_on (no correction at standstill). cap <= 15 % of the channel's max acceleration."""
+    """Bounded, exactly mirror-symmetric MLP correction of the body accelerations, numpy only:
+    y(x) = fade(x) * 0.5 (g(x) + M g(M x)), g(x) = cap * tanh(MLP((x - mean) / std)); fade is 1 inside the
+    training-support box and goes to 0 outside it and at standstill."""
 
     def __init__(self, w: dict):
         self.Ws = [np.asarray(w[f"W{i}"], float) for i in range(int(w["n_layers"]))]
@@ -385,7 +343,7 @@ class DynModel:
                                 self.b_y, self.c_y, self.e_y, self.b_x, self.c_x, self.e_x, self.x_drive)
         st = params["steering"]
         self.steer_poly = np.asarray(st["poly_fl"], float)  # FL angle = a1 u + a2 u^2 + a3 u^3
-        # format /2 optional terms (zero = off; then the /1 code path runs unchanged)
+        # format /2 optional terms (zero = off)
         self.steer_tau = float(st.get("compliance_tau_s", 0.0) or 0.0)
         self.steer_tau_v = float(st.get("compliance_v_full", 2.0) or 2.0)
         self.relax = np.array([float(tf_.get("relax_m", 0.0) or 0.0)] * 2 + [float(tr_.get("relax_m", 0.0) or 0.0)] * 2)
@@ -639,7 +597,7 @@ class DynEnv:
         self._q_pedal: deque = deque()
         self._applied = Command(steer=0.0, throttle=0.0, brake=1.0, gear=0)
         self._steer_meas = 0.0               # steering the plant applied last frame (Obs.steer_meas)
-        self.actuator = None              # plant actuator block (docs/14); None: commands go straight to the queues
+        self.actuator = None              # plant actuator block; None: commands go straight to the queues
         if params.get("actuator"):
             from actuator import Actuator
             act = Actuator(params["actuator"], 1, self.model.dt)
@@ -649,7 +607,7 @@ class DynEnv:
         self.s = State(1)
         self.model.set_rear_axle_pose(self.s, np.array([x]), np.array([y]), np.array([yaw]))
         self.s.fz[:] = self.model.loads(self.s)
-        self.gear = 0  # the game puts the car in neutral after a teleport; the driver asks for gear 1
+        self.gear = 0  # EXT(AC): the game puts the car in neutral after a teleport; the driver asks for gear 1
         self.s.gear_on[:] = False
         self.t += 1.0
         self.frames = 0

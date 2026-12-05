@@ -1,27 +1,10 @@
 """Identifiability check of the sysid campaign without the game: synthetic campaign data from DynEnv with known
-parameters, fitted with dynfit, parameters compared with the truth; leave-one-group-out ablations show which
-maneuver groups matter. Also the answer-key grading of a real campaign fit (metrics only).
+parameters, fitted with dynfit and compared with the truth (leave-one-group-out ablations); also the answer-key
+grading of a real campaign fit (relative errors only; outputs from game models stay under bridge/recordings/).
 
-  # truth = a model JSON (+ the format /2 terms set below), campaign catalog driven in DynEnv(truth), bag-like npz
   pixi run python apps/laplab/sysid_ident.py gen --truth bridge/recordings/models/<model>.json --out <dir>
-  pixi run python apps/laplab/sysid_ident.py gen --truth <model.json> --out <dir> --plan maneuvers   # old 105-run plan
-  # fits (dynfit --structured) on all data and with each maneuver group left out, then the recovery table
   pixi run python apps/laplab/sysid_ident.py fit --data <dir> --ablate steady,transient,combined,longitudinal
   pixi run python apps/laplab/sysid_ident.py report --data <dir> [--data <dir2> ...]
-  # a real campaign fit against the car's plain data files (acdata.py): relative errors only
-  pixi run python apps/laplab/sysid_ident.py grade --model <fit.json> --car-dir <AC>/content/cars/<car>/data
-
-`gen` writes <dir>/truth.json, <dir>/session/ (a campaign session: runs.jsonl, traj, meta, plan, design check) and
-<dir>/synth.npz in bagdata.py's format (one row per frame: GT pose/twist, applied pedals, per-wheel forces, loads,
-slip angles / ratios, wheel speeds and angles, body accelerations, the commands, armed/epoch, man_kind labels).
-`fit` runs dynfit.py as a subprocess per data variant (<dir>/fit_<variant>.json); variants: all, and no_<group>
-(the group's frames disarmed). `report` compares every fit with the truth: physical quantities (static loads,
-inertia, peak friction at several loads, cornering stiffness, speed grip, relaxation length, steering angles,
-compliance, torque maps, brakes, drag, rolling resistance, load transfer, downforce) as relative errors ->
-<dir>/ident.json + ident.md.
-
-Data policy: a truth built from a game-fitted model lives under bridge/recordings/ (git-ignored); the tests use
-dynenv.default_params only.
 """
 from __future__ import annotations
 
@@ -48,7 +31,7 @@ from driver import Command  # noqa: E402
 import dynenv as _de  # noqa: E402
 from dynenv import DynEnv, DynModel, State, default_params, load_params, tyre_eval  # noqa: E402
 
-FORMAT_V2 = getattr(_de, "FORMAT_V2", None)     # the /2 terms (compliance, relaxation, speed grip) come with dynenv v2
+FORMAT_V2 = getattr(_de, "FORMAT_V2", None)     # the /2 terms (compliance, relaxation, speed grip)
 
 V2_TERMS = {"compliance_tau_s": 0.012, "compliance_v_full": 2.0, "relax_m": 0.30, "mu_y_v2": 1.0e-4}
 ROW_LEN = 18 + 7 * 4        # SynthRecorder row: 18 scalars + 7 per-wheel quadruples
@@ -177,7 +160,7 @@ def generate(truth: dict, out_dir: Path, area: mv.Area, keepout: list, plan: str
         if code != 0:
             raise RuntimeError(f"campaign in DynEnv ended with {status} ({detail})")
         cp.design_check(sess_dir)
-    elif plan == "maneuvers":            # the earlier default plan (maneuvers.py, 105 runs), for comparison
+    elif plan == "maneuvers":            # maneuvers.py plan (105 runs), for comparison
         (sess_dir / "traj").mkdir(parents=True, exist_ok=True)
         runs = []
         for i, m in enumerate(mv.default_plan()):
@@ -392,9 +375,8 @@ def geometric_slip(d: dict, chassis: dict, v_eps: float = 1.0) -> np.ndarray:
 
 
 def relax_direct(d: dict, chassis: dict, mask: np.ndarray, sigmas=None) -> dict:
-    """Lateral relaxation length per axle from the reported slip angle following the geometric one,
-    d alpha / dx = (alpha_geo - alpha) / sigma (grid search, front and rear wheels separately), on the frames in
-    mask (contiguous runs of the same epoch, vx > 5 m/s). Needs a reported slip angle that is the relaxed one."""
+    """Lateral relaxation length per axle from the reported slip angle following the geometric one (grid search),
+    on the frames in mask (contiguous runs of one epoch, vx > 5 m/s)."""
     sigmas = np.r_[0.0, np.linspace(0.05, 1.2, 47)] if sigmas is None else np.asarray(sigmas)
     ag, vl = geometric_slip(d, chassis)
     ar = np.radians(d["w_slip_angle_deg"])

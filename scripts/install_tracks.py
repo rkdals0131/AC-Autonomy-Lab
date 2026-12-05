@@ -1,10 +1,8 @@
 """Install FSK 2026 Assetto Corsa tracks from their course export ZIPs.
 
-Each FSK-2026-<name>.zip holds the course JSON (RTK cone survey), a preview PNG and a nested
-<id>-track.zip with the AC track. The AC track goes into the game; the JSON and PNG are copied into
-this repo's tracks/ folder, which is git-ignored (the track data is not redistributed here).
+Each FSK-2026-<name>.zip holds the course JSON (RTK cone survey), a preview PNG and a nested <id>-track.zip with the
+AC track. The AC track goes into the game; the JSON and PNG go into the git-ignored tracks/ folder.
 
-Usage:
     pixi run python scripts/install_tracks.py [ZIP ...] [--search-dir DIR] [--ac-root DIR]
 Without ZIP arguments, FSK-2026-*.zip files are searched under --search-dir (default: ~/Downloads).
 """

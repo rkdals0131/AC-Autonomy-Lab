@@ -1,22 +1,11 @@
-"""Tyre temperature / pressure side channel: AC's own physics shared memory (`Local\\acpmf_physics`, the public
-SPageFilePhysics layout of the AC shared-memory interface) sampled next to the relay, merged into bagdata npz by
-wall clock.
+"""Tyre temperature / pressure side channel: AC's physics shared memory (`Local\acpmf_physics`) sampled next to the
+relay with the wall clock, merged into bagdata npz by wall clock (lag checked on the wheel speeds).
 
-The relay (ac_relay_node, ac_ipc_layout.hpp) does not carry tyre temperatures or pressures; adding them there means
-an ABI change of the CSP app and the relay. This sampler only reads the game's standard shared memory, so it needs
-neither. Timing: each sample gets the wall clock (time.time()); bagdata's `t_rx` is the bag receive wall clock of
-the same machine, so the merge interpolates onto t_rx. The relay is 1 kHz, temperatures change over seconds; the
-merge checks the alignment by the wheel angular speeds both sources carry (lag estimate, `merge_info`).
+  pixi run python apps/laplab/tyretemp.py check | record --out <dir> [--hz 20] | merge <npz...> --samples <dir>
 
-  pixi run python apps/laplab/tyretemp.py check                                   # one read: layout sanity
-  pixi run python apps/laplab/tyretemp.py record --out <dir> [--hz 20] [--seconds 0] [--until-file <f>]
-  pixi run python apps/laplab/tyretemp.py merge <npz...> --samples <dir> [--inplace]
-
-campaign.py --tyre-temp runs the sampler for the whole campaign (<session>/tyretemp/) and its post-step merges it.
-Channels added to an npz (per wheel FL, FR, RL, RR): tyre_core_c, tyre_inner_c, tyre_mid_c, tyre_outer_c (deg C),
-tyre_press (the game's pressure unit, psi), tyre_wear; air_temp_c, road_temp_c; NaN where no sample is within
---max-gap-s.
+Channels per wheel: tyre_core/inner/mid/outer_c, tyre_press (psi), tyre_wear; air_temp_c, road_temp_c.
 """
+# EXT(AC): AC's public SPageFilePhysics shared memory carries the tyre temperatures the relay ABI does not
 from __future__ import annotations
 
 import argparse
@@ -134,11 +123,9 @@ def sanity(p: Physics) -> dict:
 
 
 class Sampler(threading.Thread):
-    """Background sampler: rows [wall, columns...] at `hz` (only new physics packets); every `flush_s` (and at stop)
-    the rows since the last flush go to a new chunk file <out>/tyretemp_<start>_<k>.npz, so a flush never grows with
-    the session. Run it in its own process next to a driver (campaign.py does): a flush holds the interpreter for a
-    moment, and a driver loop that stalls longer than the bridge's command lease gets disarmed. A missing game waits
-    and retries."""
+    """Background sampler: rows [wall, columns...] at `hz`; every `flush_s` the new rows go to a new chunk file.
+    Run it in its own process next to a driver: a flush holds the interpreter, and a stalled driver loop loses the
+    command lease. A missing game waits and retries."""
 
     def __init__(self, out: Path, hz: float = 20.0, flush_s: float = 20.0, log=print):
         super().__init__(daemon=True, name="tyretemp")

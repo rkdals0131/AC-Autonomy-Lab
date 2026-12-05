@@ -1,24 +1,11 @@
-"""P1 perception bench on recorded bags: detector runs per sensor source, colour classifier, the relay's virtual
-detector, the fitted error table and the relay preset fit (docs/17_perception.md).
+"""Perception bench on recorded bags: detector runs per sensor source, colour classifier, the relay's virtual
+detector, the fitted error table and the relay preset fit.
 
   pixi run python apps/laplab/perception_bench.py run --bags <dir> [<dir> ...] --source hoop_real --out <dir>
   pixi run python apps/laplab/perception_bench.py colour --bags ... --out <dir>     # train the colour classifier
   pixi run python apps/laplab/perception_bench.py offset --bags ... --source hoop  # stamp vs capture time
   pixi run python apps/laplab/perception_bench.py virtual --bags ... --out <dir>    # /ac/sensing/cones
   pixi run python apps/laplab/perception_bench.py table --runs <dir>/run_*.npz --out table.json
-
-Sources (how a LiDAR scan is made from a recorded frame):
-  nose       the relay's /ac/lidar/L_NOSE/points as recorded (16 rings from the nose camera's depth)
-  hoop       the relay's algorithm (perception_sim.lidar_from_depth, a port of depth_lidar.cpp) on the C_FRONT depth:
-             32 rings -16..+4 deg about the camera axis (pitched 6 deg down), 100 deg, 600 columns: a perfect LiDAR
-  hoop_real  perception_sim.emulate_lidar on the C_FRONT depth: a 64-beam spinning sensor (0.35 deg columns,
-             2 cm range noise, range-dependent dropouts, beam footprint / mixed pixels, motion distortion of the
-             10 Hz sweep from the GT twist): the realistic case the error model is fitted on
-The image bag of C_FRONT is `<bag>_front` (decimated to 10 Hz by the recorder). Poses: GT odometry at
-stamp + t_offset (default -1/60 s: the relay stamps a camera frame one game frame after it was rendered,
-measured with `offset`).
-Outputs: run_<bag>_<source>.npz (per frame: t, pose, detections, colours; per GT cone rows for the metrics) and a
-summary JSON. Everything stays under data/ (game-derived).
 """
 from __future__ import annotations
 
@@ -150,7 +137,7 @@ def load_ev(files: list[Path]) -> E.FrameEval:
             ev = E.FrameEval(sensor_xy=tuple(z["sensor_xy"]), fov_deg=float(z["fov_deg"]), max_range=40.0)
         base = ev.n_frames
         k = files.index(f)
-        # older runs have 10 columns (no gt_id / t); ids are made unique per file (tracks never span files)
+        # 10-column runs carry no gt_id / t; ids are made unique per file (tracks never span files)
         ev.gt_rows += [tuple(x[:9]) + (x[9] + base,) + ((x[10] + 100000 * k if x[10] >= 0 else -1, x[11])
                                                        if len(x) >= 12 else (-1, float("nan"))) for x in z["G"]]
         ev.det_rows += [tuple(x[:3]) + (x[3] + base,) + (tuple(x[4:9]) if len(x) >= 9 else (-2, np.nan, np.nan, -1, np.nan))

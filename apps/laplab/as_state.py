@@ -1,19 +1,11 @@
-"""The autonomous-system (AS) state machine of the stack and its ROS node (contract v2, docs/16 section 2.3).
+"""The autonomous-system (AS) state machine of the stack (AsMachine, time as an argument) and its ROS node.
 
     python apps/laplab/as_state.py [--critical laplab,perception_course] [--mission skidpad]
 
-States (ac_msgs/AsState, KSAE driverless rules 2026 v6): OFF -> CHECK (DSMS on, art. 6 (4)) -> READY (RTAD: every
-condition met for >= 5 s of CHECK, art. 6 (5) / 37 (2)) -> DRIVING (start button = go, art. 26 (2)) -> FINISHED
-(the driver reports the mission done and the car stands, art. 6 (6) / 35 (3)). EMERGENCY: the stack's latched stop
-(RES / stop button, DSB fired, a critical node's heartbeat lost, the car's signals lost, the driver disarmed or
-failed, a READY condition lost). FINISHED and EMERGENCY are left only by the car-side procedure: DSMS off (EMERGENCY
-also needs the car standing) -> OFF.
-
-Inputs: the car_bridge's AsCarSignals (/ac/as/car), the mission (SelectMission service /ac/as/select_mission), the
-critical stack nodes' heartbeats on /diagnostics (contract.Heartbeat; the driver's carries ready / mission), the
-platform's DriveState (/ac/drive/state). Output: AsState on /ac/as/state (20 Hz and on change). The driver
-(ros_env, --as-gate) arms only while the state is DRIVING and brakes to a stop and disarms when it leaves it.
-AsMachine is the deterministic part (time is an argument); the node only feeds it.
+KSAE driverless rules 2026 v6: OFF -> CHECK (DSMS on, art. 6 (4)) -> READY (all conditions met >= 5 s, art. 6 (5) /
+37 (2)) -> DRIVING (start button, art. 26 (2)) -> FINISHED (art. 6 (6) / 35 (3)). EMERGENCY is the latched stop.
+FINISHED and EMERGENCY leave only by DSMS off (EMERGENCY also at standstill) -> OFF.
+In: /ac/as/car, /ac/as/select_mission, /diagnostics heartbeats, /ac/drive/state. Out: /ac/as/state (20 Hz + change).
 """
 from __future__ import annotations
 

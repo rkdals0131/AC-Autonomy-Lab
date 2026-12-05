@@ -1,17 +1,10 @@
-"""Offline closed loop: recorded detections -> ConeMapper -> CourseEstimator (perception.py), course-fit errors
-against the GT course, for several detection sources on the SAME recorded poses:
-
-  run:<source>     a perception_bench.py detector run (run_<bag>_<source>.npz)
-  virtual          the relay's /ac/sensing/cones scans in the bag
-  model:<spec>     perception.py's ConeDetector with a PercNoise spec (e.g. 'mid', 'table:<perc_table.json>'),
-                   drawn from the GT cones at the recorded poses (10 Hz)
+"""Offline closed loop: recorded detections -> ConeMapper -> CourseEstimator, course-fit errors against the GT course
+for several detection sources on the same recorded GT poses (run:<source>, virtual, model:<PercNoise spec>).
 
   pixi run python apps/laplab/perception_loop.py --bags <bag> ... --runs-dir <eval dir> \
       --sources run:hoop_real run:hoop virtual model:mid model:table:<file> [--seeds 5]
 
-Poses are GT (perfect localization: the comparison isolates perception). Protocols: static = the frames while the
-car stands at the start (the first `look_s` seconds there), survey = every frame of the run from the start on.
-Track / course: the bag's track id (acl_proving_ground-all), event from the bag name (skid / accel).
+Protocols: static (the frames while the car stands at the start), survey (every frame from the start on).
 """
 from __future__ import annotations
 

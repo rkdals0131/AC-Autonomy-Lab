@@ -5,10 +5,7 @@ with lighting-robust features, classify with a small softmax regression (numpy).
     f = patch_features(rgb, box)                     # (F,) or None (too small / off image)
     clf = ColourClassifier.fit(F, y); clf.predict(F) -> class index, prob
 
-Classes: blue, yellow, orange (orange_large is told from orange by the LiDAR height, not by colour).
-Features: per horizontal band of the crop (6 bands, tip to base) the chromaticity (r, g, b over their sum) and the
-brightness relative to the crop mean (the white / black stripe), plus a 12-bin hue histogram of the saturated
-pixels. Robust to exposure, not to strong colour casts (a real camera needs white balance / its own data).
+Classes: blue, yellow, orange (orange_large from the LiDAR height); band chromaticity + hue histogram features.
 """
 from __future__ import annotations
 

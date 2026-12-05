@@ -1,33 +1,11 @@
 """Frenet tracking NMPC with acados: formulation, build cache, solver handle.
 
-    cfg = MpcConfig()
-    sol = build_solver(cfg)               # generates + compiles once per structure (cached), then loads
-    sol.set_model(st, limits)             # StParams (model_st.fit_st) and limits -> runtime parameters / bounds
-    status = sol.solve(x0, stage)         # stage: (N+1, len(STAGE_NAMES)) track data per shooting node
-    X, U = sol.x, sol.u
-    sol.close()                           # unloads the DLL (Windows keeps a loaded DLL locked)
+    sol = build_solver(MpcConfig())       # generates + compiles once per structure (cached), then loads
+    sol.set_model(st, limits); status = sol.solve(x0, stage); X, U = sol.x, sol.u; sol.close()
 
-OCP: x = [s, n, mu, vx, vy, r, delta, Fx, delta_a], u = [delta_dot, Fx_dot] (delta: commanded, delta_a: actual wheel angle, A4); dynamics model_st.st_terms with the path
-curvature kappa(s) = kappa0 + dkappa (s - s_hat) per node (linearized around the node's predicted arc length).
-Cost (nonlinear least squares, Gauss-Newton): lateral offset, course angle error mu + atan(vy / vx), speed error
-vs v_ref, yaw rate error vs vx kappa, input rates. Soft constraints (L1 + small L2 slack penalties) at the
-intermediate and terminal nodes:
-  corridor     (n - c) / hw in [-1, 1]            (c, hw: corridor centre and half width after margins)
-  friction     ell_f / lam^2 <= 1, ell_r / lam^2 <= 1   (axle friction-ellipse use, model_st)
-  slip         alpha_f / alim_f in [-1, 1], alpha_r / alim_r in [-1, 1]
-  power        Fx vx / p_drive <= 1
-and soft bounds on delta (+-delta_max) and Fx ([-fx_brake_max, fx_drive_max]); hard bounds on the input rates.
-Every fitted value and every track value is a runtime parameter (p per node) or a runtime bound: the generated C
-code is built with the synthetic dynenv.default_params() values as placeholders only, and one build serves any
-model, course and scenario.
-
-Solver: SQP_RTI, PARTIAL_CONDENSING_HPIPM, ERK (4 stages) with per-node step counts so that no integration step is
-longer than `h_max`, non-uniform shooting intervals (first ones one frame long).
-
-Build cache: <repo>/data/build/acados/<hash> (the gitignored local data root; ACAC_BUILD_ROOT overrides; without
-it ~/.cache/laplab_acados), hash of
-the formulation source + the structural config. The build runs once (file lock; parallel callers wait) with the
-compiler at below-normal priority and 2 jobs; later loads use generate=False, build=False.
+x = [s, n, mu, vx, vy, r, delta, Fx, delta_a], u = [delta_dot, Fx_dot]; soft corridor, friction, slip and power
+constraints (H_NAMES). Fitted and track values are runtime parameters, so one build serves any model and course.
+SQP_RTI with PARTIAL_CONDENSING_HPIPM; build cache under _build_root(), keyed by the formulation and structure.
 """
 from __future__ import annotations
 
@@ -53,7 +31,7 @@ from mpc.model_st import ST_NAMES, StParams, casadi_ops, st_terms  # noqa: E402
 
 STAGE_NAMES = ["kappa0", "dkappa", "s_hat", "c_corr", "hw_corr", "v_ref", "lam", "alim_f", "alim_r", "p_drive"]
 DIST_NAMES = ["dax", "day", "dr"]       # disturbance accelerations (offset-free tracking), constant over the horizon
-LAG_NAMES = ["w_lag", "k_lag"]          # steering lag (A4): weight 0/1 of the lagged wheel angle, 1 / time constant
+LAG_NAMES = ["w_lag", "k_lag"]          # steering lag: weight 0/1 of the lagged wheel angle, 1 / time constant
 SAT_NAMES = ["w_fxsat"]                 # friction-limited longitudinal force (recovery): weight 0/1
 P_NAMES = ST_NAMES + STAGE_NAMES + DIST_NAMES + LAG_NAMES + SAT_NAMES
 NX, NU = 9, 2
@@ -62,7 +40,7 @@ LAG_OFF = (0.0, 20.0)                   # w_lag, k_lag without a lag (delta_a in
 NH = 6
 STATUS_BAD_INPUT = -3                   # solve() refused: non-finite initial state, parameters or guess
 STATUS_HUNG = -4
-STATUS_NAN = 1                      # acados ACADOS_NAN_DETECTED                        # a guarded solve did not return before its deadline (solver now dead)
+STATUS_NAN = 1                      # acados ACADOS_NAN_DETECTED
 H_NAMES = ["corridor", "fric_f", "fric_r", "slip_f", "slip_r", "power"]
 def _build_root() -> Path:
     """Where generated solvers live: ACAC_BUILD_ROOT, else the repo's gitignored local data root (data/), else a
@@ -360,13 +338,12 @@ class MpcSolver:
         self.lag = np.array(LAG_OFF)      # (w_lag, k_lag), runtime (driver: mpc_steer_tau)
         self.fxsat = 0.0                  # w_fxsat, runtime (driver: mpc_recover)
         self.grip = 1.0                   # friction scale on the fitted model (online grip estimate)
-        self.slip_f_lo = None             # (N+1,) signed floor of alpha_f / alim_f per node (driver: the front slip
-        #                                   band in an understeer; 0 = none); None: the symmetric bound [-1, 1]
+        self.slip_f_lo = None             # (N+1,) signed floor of alpha_f / alim_f per node; None: [-1, 1]
         self._slip_f_set = False
-        self.lim_nodes = None             # (N+1, 4) per-node [lam, alim_f, alim_r, p_drive] (driver: recovery
-        #                                   funnel); None: set_model's limits at every node
-        self.dead = False                 # not usable any more: a guarded solve did not return in time (hung) or a
-        self.hung = False                 # NaN QP retired it (the call after one has hung HPIPM)
+        self.lim_nodes = None             # (N+1, 4) per-node [lam, alim_f, alim_r, p_drive]; None: set_model's
+        # EXT(HPIPM): the call after a NaN QP has hung inside HPIPM, so a hung or NaN instance is retired (dead)
+        self.dead = False
+        self.hung = False
         self._job = None
         self.x = np.zeros((self.N + 1, NX))
         self.u = np.zeros((self.N, NU))
@@ -434,8 +411,7 @@ class MpcSolver:
     def solve(self, x0: np.ndarray, stage: np.ndarray, x_init: np.ndarray | None = None,
               u_init: np.ndarray | None = None, iters: int = 1, deadline_s: float | None = None) -> int:
         """One RTI step (iters SQP iterations). deadline_s: run it on the solver's worker thread and give up after
-        that long: the solver is then marked dead (STATUS_HUNG; ctypes releases the GIL, so the caller keeps
-        driving while the stuck call holds this instance, which is never used or freed again)."""
+        that long; the instance is then dead (STATUS_HUNG) and never used or freed again."""
         if self.dead:
             return STATUS_HUNG
         if deadline_s is None:
@@ -513,11 +489,8 @@ class MpcSolver:
             with contextlib.suppress(Exception):
                 qp_nan = bool(np.any(np.asarray(sol.get_stats("qp_stat")) == STATUS_NAN))
             self.stats["qp_nan"] = qp_nan
-            # a QP failure (status 4) whose QP reported NaN is the same case: on the kinematic plant the call
-            # after one hung for good (F1, 2026-12-04: it never came back)
+            # EXT(HPIPM): after a NaN QP the next call can spin in HPIPM forever, even after a memory reset
             if status == STATUS_NAN or not finite or qp_nan:
-                # seen twice in A2 benches: the call after a NaN QP never returned from HPIPM (spinning a core), even
-                # after the reset. Retire the instance instead (dead, but nothing is stuck in it: close() frees it)
                 self.dead = True
         return status
 
@@ -525,9 +498,8 @@ class MpcSolver:
     H_UP = np.ones(NH)
 
     def _slip_f_bounds(self) -> None:
-        """The front slip constraint's bounds per node (h[3] = alpha_f / alim_f): slip_f_lo > 0 a floor (and the
-        upper bound 1), < 0 a ceiling of the negative side at its value (and the lower bound -1); 0 or None the
-        symmetric [-1, 1]. Runtime bounds: the build is unchanged. Written only while a floor is set or to clear it."""
+        """The front slip constraint's bounds per node (h[3] = alpha_f / alim_f): slip_f_lo > 0 a floor (upper bound
+        1), < 0 a ceiling of the negative side (lower bound -1); 0 or None the symmetric [-1, 1]."""
         lo = self.slip_f_lo
         if lo is None and not self._slip_f_set:
             return
@@ -543,9 +515,8 @@ class MpcSolver:
         self._slip_f_set = lo is not None
 
     def revive(self) -> bool:
-        """A hung instance whose late call has come back (a transient miss: the machine was busy) is usable again:
-        its solver memory is reset and the late result dropped. False while the call is still out, for an instance
-        retired after a NaN QP (the call after one has hung HPIPM, even after a reset), or when it is not dead."""
+        """A hung instance whose late call has come back is usable again (memory reset, late result dropped). False
+        while the call is still out, after a NaN QP, or when it is not dead."""
         j = self._job
         if not (self.dead and getattr(self, "hung", False)) or j is None or not j["done"].is_set():
             return False

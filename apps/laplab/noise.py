@@ -4,34 +4,8 @@
     obs = env.reset(x, y, yaw)        # TRUE state (for the timer, cone hits, logs)
     seen = env.observe(obs)           # what the driver gets (run_episode calls this when the env has it)
 
-The wrapper keeps the environment interface (reset / step / release); `step` and `reset` return the true
-observation so that timers and penalties stay on GT, and `observe(obs)` returns the estimate for the same frame.
-episode.run_episode feeds the timer with the return value of `step` and the driver with `env.observe(...)`.
-
-Noise model (all per episode, seeded; `LocNoise` holds the numbers, `LOC_LEVELS` the presets):
-- position: white noise (sigma_pos_m, per axis, world frame) + a slowly drifting bias per axis, a first-order
-  Gauss-Markov process (stationary std pos_bias_m, correlation time bias_tau_s). Drift is what odometry/SLAM and
-  GNSS multipath look like over a lap; white noise alone averages out in a controller.
-- yaw: white (sigma_yaw_deg) + Gauss-Markov bias (yaw_bias_deg, same tau);
-- speed: a scale error constant over the episode (speed_scale, std of the factor - 1; wheel radius / odometry
-  calibration) + white noise (sigma_v_mps) on vx and vy;
-- yaw rate: a constant bias (yaw_rate_bias_dps, gyro offset) + white noise (sigma_yaw_rate_dps);
-- latency (latency_s): the driver gets the newest frame that is at least this old;
-- dropouts: per frame a dropout starts with probability dropout_p and lasts a geometric number of frames with mean
-  dropout_mean_frames; meanwhile the last delivered estimate is held.
-  In both cases the driver's clock (Obs.t) is the current time, only the state is stale: a controller runs on its
-  own clock with the newest estimate it has.
-
-privileged=False strips what a real car does not measure directly: per-wheel slip angles, slip ratios and wheel
-loads (Obs.slip_angle_deg / slip_ratio / wheel_load_n = None). vy stays (an INS with dual-antenna GNSS or an
-optical sensor measures it) with the noise above. slip_est=True then fills the slip angles back in with a
-single-track (bicycle) estimate from the noisy vx, vy, yaw rate and the last steering command:
-    alpha_f = delta - atan((vy_ref + r (L - p_ref)) / vx),   alpha_r = -atan((vy_ref - r p_ref) / vx)
-(p_ref: where on the car vy is measured, from the rear axle; delta: command x max wheel angle, no delay model).
-Slip ratios have no such estimate (they need wheel speeds); they stay None. (The formula lives in
-estimator.single_track_slip; estimator.py also predicts it forward over latency and actuator dead time.)
-vy=False: the stack has no lateral-velocity measurement; Obs.vy is 0 (the slip estimate then assumes vy = 0).
-Obs.stamp of the estimate is the time of the true frame it was made from (latency, dropouts).
+Noise per episode, seeded (LocNoise, LOC_LEVELS): white + Gauss-Markov pose biases, speed scale, gyro bias, latency,
+dropouts. privileged=False strips per-wheel signals; slip_est fills the slip angles back in (single-track estimate).
 """
 from __future__ import annotations
 
@@ -92,7 +66,7 @@ LOC_GROUPS = {
 }
 
 # Presets. low ~ RTK-GNSS + tactical INS; mid ~ good LiDAR odometry / SLAM with a consumer IMU; high ~ a stack
-# that works but drifts (visual odometry, cheap IMU, loaded CPU). The numbers are judgement, not measurements.
+# that drifts (visual odometry, cheap IMU, loaded CPU).
 LOC_LEVELS: dict[str, LocNoise] = {
     "none": LocNoise(),
     "low": LocNoise(sigma_pos_m=0.02, pos_bias_m=0.03, sigma_yaw_deg=0.2, yaw_bias_deg=0.2, bias_tau_s=30.0,
@@ -185,14 +159,9 @@ class LocalizationNoise:
 
 
 class NoisyEnv:
-    """Environment wrapper: the true observation from reset/step, the estimate from observe().
-
-    loc: LocNoise, preset name or spec (see loc_noise). privileged: keep the per-wheel signals. slip_est: with
-    privileged=False, estimate the slip angles (single-track model). vy_ref_m: where Obs.vy is measured, from the
-    rear axle (default: the DynEnv model's value, else 0). perception: optional object with
-    on_frame(true_obs, est_pose) called every frame (perception.OnlineMapping keeps mapping during the run).
-    loc_process: a LocalizationNoise to continue at the next reset (e.g. the one a pre-run cone map was built
-    with, so the run starts with the same pose bias the map has); seed may also be a numpy Generator."""
+    """Environment wrapper: the true observation from reset/step, the estimate from observe(). loc: see loc_noise;
+    privileged / slip_est / vy_ref_m as the module doc; perception: optional on_frame(true_obs, est_pose) hook;
+    loc_process: a LocalizationNoise continued at the next reset (the pose bias a pre-run map was built with)."""
 
     def __init__(self, env, loc=None, privileged: bool = True, slip_est: bool = False, seed=0,
                  vy_ref_m: float | None = None, perception=None, loc_process: "LocalizationNoise | None" = None,

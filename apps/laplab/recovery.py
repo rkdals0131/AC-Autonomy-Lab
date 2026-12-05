@@ -1,41 +1,11 @@
 """Recovery benchmark: how a controller gets a sliding car back (understeer, oversteer, wheelspin) in DynEnv.
 
-    pixi run python apps/laplab/recovery.py run --ctrl mpc_old,mpc_new,trim --seeds 3 --workers 4 --out r1_rec
-    pixi run python apps/laplab/recovery.py report bridge/recordings/bench/r1_rec/results.json
-    # the game (relay running, Practice on a track with the KSAE layouts; takes the game lock):
-    pixi run python apps/laplab/recovery.py game --scenarios ring_beta-10,ring_beta+15,straight_beta10 \
-        --ctrl mpc_old,mpc_new --seeds 1 --out g2_game --agent g2
+    pixi run python apps/laplab/recovery.py run --ctrl mpc_old,mpc_new,trim --seeds 3 --workers 4 --out rec
+    pixi run python apps/laplab/recovery.py report bridge/recordings/bench/rec/results.json
+    pixi run python apps/laplab/recovery.py game --scenarios ring_beta-10,ring_beta+15 --ctrl mpc_new --out rec_game
 
-A scenario drives one event (synthetic KSAE geometry: courses 'skidpad_std' / 'accel_std') with the candidate's full
-stack (estimated state, est=st) and disturbs the PLANT once at a point of the path (the GT state; the controller
-only sees it through its estimator):
-- beta:      the velocity vector rotated from the heading by beta (speed kept) - an initial sideslip, as the game
-             relay's TELEPORT with a rotated velocity does; sign + = tail out of the turn (oversteer attitude),
-             - = nose out of the turn (understeer attitude); on a straight + is to the left;
-- yawkick:   the yaw rate raised by dr in the turn's direction (tail out);
-- patch:     the surface grip x grip_scale over a stretch of path (a low-friction patch mid-corner);
-- overspeed: the speed x v_scale just before the skidpad ring (entry above the limit speed);
-- throttle:  the plant's throttle held at 1 for a while in the ring (power-on; the car's drivetrain decides
-             whether that is oversteer: the axle torque split is reported);
-- launch:    a standing Accel start without traction control on a low-grip surface (wheelspin), no injection.
-Seeds move the injection point along the path (0-10 m). `run` drives the MPC with simulated solve timing
-(mpc_sim_timing; --realtime: the wall clock): a run is a function of the scenario and the seed, not of the
-machine's load or of the runs a pool worker did before (docs/10 section 15.10).
-
-The game (`game`, docs/10 section 15): only the beta scenarios. The car drives the event on the game's track with the
-candidate's full stack (drive.py's live loop) and, at the injection point, the relay's SET_VELOCITY sim command sets
-its body velocity to the current one rotated by beta (speed kept; position, yaw rate and wheel speeds stay, the drive
-override stays armed) - the same disturbance as here, applied by the game ~1-3 frames after the request. The trace
-is the game's GT (/ac/ground_truth/ego/odom: the velocity at the point the game reports, the CG), the metrics the same.
-
-Metrics (GT, from the injection on; thresholds are physics or rule values, not tuned):
-- t_rec: first time from which, for HOLD_S, |beta - beta_ref| < BETA_OK_DEG and |r - vx kappa| < R_BAND_G g / vx
-  (10 % of the yaw rate a 1 g turn needs at that speed); beta_ref: the mean sideslip over the second before the
-  injection (steady cornering has a small sideslip of its own), 0 on a straight; None = not recovered;
-- beta_max: max |beta - beta_ref| (deg); dev_max: max |lateral offset| from the path (m);
-- spin: |beta| > SPIN_BETA_DEG or |heading - path heading| > SPIN_HEAD_DEG at any time;
-- cones, DNF (the course timer, rules), the run's scored time;
-- who drove from the injection on (MPC frame modes): mpc / tail / trim share, why of the fallbacks.
+A scenario disturbs the plant once (beta, yawkick, patch, overspeed, throttle, launch) on the KSAE skidpad or accel
+course; `game` applies beta as the relay's SET_VELOCITY kick. Metrics from the GT: t_rec, beta_max, dev_max, spin.
 """
 from __future__ import annotations
 
@@ -105,11 +75,8 @@ def scenarios() -> dict[str, Scenario]:
     return {s.name: s for s in out}
 
 
-# controllers: the real-car MPC configuration before R3 (spec_stack.mpc_params without mpc_recover / mpc_abs) without
-# the grip store (no file written); mpc_new is the real-car configuration since R3, mpc_abs the front-lock limit alone.
-# The benchmark's MPC runs with simulated solve timing (mpc_sim_timing, docs/10 section 15.9): a run's result is a
-# function of the scenario and the seed, not of the machine's load (with the wall clock, the same seed gave 0-2
-# spins of 3 in ring_throttle); run --realtime for the wall-clock budget and watchdog of the game and the car
+# controllers: mpc_old = the real-car MPC params without mpc_recover / mpc_abs and without the grip store, mpc_new
+# with both, mpc_abs the front-lock limit alone; simulated solve timing unless --realtime
 REAL = {"mpc_grip_bayes": 1.0, "mpc_grip_store": 0.0, "mpc_grip_k": 1.5, "mpc_grip_vref_max": 1.6,
         "mpc_a_lat": 0.0, "mpc_tc_slip": 0.3}
 SIM_TIMING = {"mpc_sim_timing": 1.0}
@@ -324,10 +291,9 @@ _BLAS_LIBS = {"win32": ("mkl_rt.3.dll", "mkl_rt.2.dll", "mkl_rt.dll"), "linux": 
 
 
 def blas_one_thread() -> str:
-    """numpy's BLAS (MKL here) on one thread in this process. Its results depend on its thread count: the same run
-    gave another trace with OMP/MKL_NUM_THREADS=1, which a pytest process inherits from modules that set it at import
-    (lidar_deskew, perception_node) and passes to its pool workers (docs/10 section 15.10). The count can be changed
-    at run time (MKL's CBWR branch cannot). Returns the library pinned ('' if none was found)."""
+    """numpy's BLAS on one thread in this process; returns the library pinned ('' if none was found)."""
+    # EXT(MKL): results depend on the thread count, which pytest workers inherit (OMP/MKL_NUM_THREADS set at import
+    # by other modules); the count can change at run time, MKL's CBWR branch cannot
     import ctypes
     for name in _BLAS_LIBS.get(sys.platform, ()):
         try:
@@ -460,9 +426,7 @@ def cmd_run(a) -> int:
 
 
 def cmd_game(a) -> int:
-    """The beta scenarios in the game (GameInject) for each controller x seed, one game lock for all. The lock
-    guards the game's graph (ROS domain 43, pixi's default): a stand-in platform on another domain (dyn_platform.py,
-    mock_ac + relay) runs without it."""
+    """The beta scenarios in the game (GameInject) for each controller x seed, under one game lock (domain 43)."""
     if os.environ.get("ROS_DOMAIN_ID", "0") != "43":
         return _game(a)
     from gamelock import GameLock, GameLockHeld
@@ -491,7 +455,7 @@ def _game(a) -> int:
     from ros_env import AcRosEnv
     from track import TRACKS_DIR
     from tune import find_track_file
-    above_normal()                     # the live loop as drive.py runs it (docs/16 section 2.2)
+    above_normal()                     # the live loop as drive.py runs it
     sys.setswitchinterval(0.001)
     threads = ControlThreads()
     threads.tick()

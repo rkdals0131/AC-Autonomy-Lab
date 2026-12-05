@@ -1,58 +1,10 @@
-"""Localization without ground truth: an EKF on the sensors a real FS car has (docs/07 section 8).
+"""Localization without ground truth: an EKF on the sensors a real FS car has, publishing in the GT convention.
 
-The stack used to read its pose and velocities from the ground truth (/ac/ground_truth/ego/odom). This module
-estimates them from real-car sensors instead and publishes the estimate in the same convention, so every consumer
-only swaps the topic (or the env wrapper):
-
-    package  sensors
-    gnss     IMU (ax, ay, yaw rate) + four wheel speeds + steering encoder + RTK GNSS (dual antenna: antenna
-             position, heading, Doppler velocity; 20 Hz, 30 ms latency)
-    cones    IMU + wheel speeds + steering encoder + cone detections matched against the course fitted from
-             perception (skidpad rings / accel lane cones: the layout the rules fix, placed by the course fit)
-    dr       IMU + wheel speeds + steering encoder only (dead reckoning; the lower bound)
-  'cones*2' etc.: every realcar.NOISE sigma x 2 (the robustness check).
-
-Sensor emulation (`SensorEmulator`, simulation only): from consecutive true frames, with realcar.NOISE (the
-real-sensor noise / bias model of dynfit --sensors realcar) and SENSORS below for what NOISE does not cover
-(rates, latencies, the effective rolling radius, gravity leaking into the IMU through body roll and pitch). The
-IMU sample of a frame is the mean specific force and yaw rate over the frame interval at base_link (lever arm
-known and compensated): from the pose differences in DynEnv, from the simulator's own body acceleration and yaw
-rate in the game and its recordings (the game's pose is sampled at a physics step, not at the frame stamp).
-The same emulator runs in DynEnv (`FusionEnv`), on recorded bags (`replay`) and in the game (`node`, from the GT
-odometry + /ac/wheels/state + /ac/vehicle/state; a real car feeds its sensors instead). The wheel radius is the
-calibrated effective rolling radius (`calibrate`: a drive with a reference speed; a loaded tyre rolls on a
-smaller radius than its nominal one).
-
-Filter (`Localizer`): EKF, state [X, Y, psi, u, v, b_gyro, k_R] (base_link = rear-axle point, body velocities of
-that point, gyro bias, wheel-radius scale error). Prediction with the IMU at base_link (exact rotation over
-the frame; a measured acceleration is carried there from its point, Geometry.acc_ref);
-per-frame updates:
-  - wheel speeds: one wheel per frame, by the sign of the CG's ax (driving: the slowest wheel, braking: the
-    fastest, else the median), its rigid-body longitudinal velocity with the encoder's wheel angle; sigma grows
-    with the used friction (slip), chi-square gate;
-  - lateral velocity: the identified model's tyres (estimator.SingleTrackModel) give the lateral force at the
-    filter's slip, measured against the IMU's lateral acceleration (sigma = 0.6 deg of slip angle, docs/07
-    section 6, plus FY_FRAC of the force; weighted by its correlation time VY_TAU_S, not per frame); at the
-    model's force peak it carries no information; below 3 m/s the rear axle does not slide;
-  - standstill (all wheels stopped, IMU quiet): zero velocity and the gyro bias (the car stands at the start line
-    before every run: the static look).
-GNSS fixes that fail the gate are down-weighted, never dropped (no lock-out once the filter's own error is large).
-Delayed measurements (GNSS, cone scans; stamped with the measurement time) are applied at their frame and the
-frames after it are filtered again from a buffer of the per-frame inputs (no unknown latency).
-Landmarks (`CourseLandmarks`): each detected cone (base_link, capture stamp; with the detector's covariance when it
-reports one, else SENSORS['cone_sigma'] by range) becomes a constraint against the
-course: its distance from the nearer circle centre = that ring's radius (skidpad); on accel the mapped lane cone it
-belongs to (both coordinates: across and along the lane), else its offset from the lane axis = +-half width; the
-ring radii are re-measured from the course's own map cones (the fit's r_inner/r_outer are
-the conservative extremes). Ambiguous cones (two rings within the gate) and outliers (chi-square) are skipped.
-
-  # offline: DynEnv benchmark conditions 'fusion gnss', 'fusion cones', ... (bench.py) / FusionEnv
-  # open-loop on recorded runs (prepared npz from bagdata.py, or a bag):
-  pixi run python apps/laplab/localization.py replay --npz <data.npz> [--package gnss] [--noise 2]
-  # the game / a bag replay: publishes nav_msgs/Odometry on /ac/estimation/odom (GT frame convention)
-  pixi run python apps/laplab/localization.py node --package cones --est-model <model.json> --wheel-cal <cal.json>
-  # the effective rolling radius from recordings with a reference speed (local JSON, not committed)
-  pixi run python apps/laplab/localization.py calibrate --npz <data.npz> --est-model <model.json> --out <cal.json>
+    packages: gnss (IMU + wheel speeds + steering encoder + RTK GNSS), cones (IMU + wheels + encoder + cone
+    detections against the perception course), dr (dead reckoning); 'cones*2': realcar.NOISE sigmas x 2
+    pixi run python apps/laplab/localization.py replay --npz <data.npz> [--package gnss] [--noise 2]
+    pixi run python apps/laplab/localization.py node --package cones --est-model <model.json> --wheel-cal <cal.json>
+    pixi run python apps/laplab/localization.py calibrate --npz <data.npz> --est-model <model.json> --out <cal.json>
 """
 from __future__ import annotations
 
@@ -78,12 +30,12 @@ PACKAGES = ("gnss", "cones", "dr")
 G = 9.81
 EST_ODOM = "/ac/estimation/odom"
 
-# What realcar.NOISE does not cover. Data-sheet / FS-practice values, not fitted to the game.
+# What realcar.NOISE does not cover: data-sheet / FS-practice values.
 SENSORS = {
     "gnss_hz": 20.0,                 # RTK solution rate (dual-antenna receiver)
     "gnss_latency_s": 0.03,          # solution latency after the measurement epoch
     "gnss_lever_m": (0.8, 0.0),      # antenna baseline centre from base_link (body frame), surveyed
-    "cones_latency_s": 0.05,         # cone detector capture -> detections (docs/17 10.2: 33 / 50 ms p50 / p95 live)
+    "cones_latency_s": 0.05,         # cone detector capture -> detections
     "cone_sigma": (0.015, 0.002),    # detection position sigma a + b * range (perception_node covariance)
     "course_sigma_m": 0.02,          # course fit / cone placement (static map 1 cm, cone placement ~1-2 cm)
     "wheel_radius": 0.003,           # effective rolling radius after a distance calibration (relative, 1 sigma)
@@ -96,13 +48,11 @@ Q_POS = 0.002        # m / sqrt(s)
 Q_BIAS = 2e-5        # rad/s / sqrt(s): MEMS gyro bias instability
 Q_KR = 1e-5          # 1 / sqrt(s)
 SLIP_PER_G = 0.05    # wheel slip velocity / speed per g of used friction (the least slipping wheel)
-SLIP_DEG = 0.6       # lateral-velocity measurement: slip-angle accuracy (docs/07 section 6)
-# The lateral-force measurement's error is tyre-model error: it follows the slip state, so it is correlated over
-# the sideslip dynamics, ~0.1 s for an FS car (m u / (C_f + C_r)), not white per 16 ms frame. Weighted per frame it
-# would count as 6 independent looks in that time and the filter would follow the model's bias near the limit;
-# each frame gets dt / VY_TAU_S of one look's information instead (independent of the frame rate).
+SLIP_DEG = 0.6       # lateral-velocity measurement: slip-angle accuracy
+# The lateral-force measurement's error is tyre-model error, correlated over the sideslip dynamics (~0.1 s): each
+# frame gets dt / VY_TAU_S of one look's information.
 VY_TAU_S = 0.1
-FY_FRAC = 0.05       # the model's lateral force: accuracy as a fraction of the force (judgement, not a fit)
+FY_FRAC = 0.05       # the model's lateral force: accuracy as a fraction of the force
 
 
 # ----------------------------------------------------------------------------------------------- spec
@@ -142,8 +92,7 @@ class Geometry:
     and the single-track model (lateral-velocity observer) of the nominal DynEnv model JSON."""
 
     def __init__(self, params: dict | None, vehicle: VehicleInfo | None = None, radius_scale: float = 1.0):
-        """radius_scale: the calibrated effective rolling radius / the model's nominal wheel radius (a loaded
-        tyre rolls on a smaller radius than its nominal one; calibrate_radius, wheel_cal)."""
+        """radius_scale: the calibrated effective rolling radius / the model's nominal wheel radius (wheel_cal)."""
         vehicle = vehicle or VehicleInfo()
         if params:
             c = params["chassis"]
@@ -156,9 +105,8 @@ class Geometry:
             L, lf, tf, tr = vehicle.wheelbase_m, 0.5 * vehicle.wheelbase_m, 1.2, 1.2
             self.R, self.p_ref, self.st = 0.23, 0.0, None
         self.R *= float(radius_scale)
-        # where a measured body acceleration refers to, ahead of base_link: the simulator's body motion
-        # (/ac/vehicle/state, a recording's acc) is that of its body point, the one whose velocity the odometry
-        # reports (p_ref); a car's IMU: its surveyed mount. The emulator carries it to base_link (lever arm).
+        # where a measured body acceleration refers to, ahead of base_link: the simulator's body point (p_ref), on a
+        # car the IMU mount; the emulator carries it to base_link
         self.acc_ref = self.p_ref
         self.L, self.lf, self.lr = L, lf, L - lf
         self.wx = (L, L, 0.0, 0.0)                     # from base_link (rear axle), FL FR RL RR
@@ -265,13 +213,11 @@ class SensorEmulator:
 
     def step(self, t: float, x: float, y: float, yaw: float, vx: float, vy_ra: float, omega, delta: float,
              imu_truth: tuple | None = None) -> dict:
-        """One frame: (x, y) base_link, vy_ra the lateral velocity of base_link, omega the four wheel speeds
-        (rad/s), delta the mean front wheel angle (rad). Returns {'imu': (ax, ay, gz) or None (first frame / a
-        jump), 'omega', 'delta', 'gnss': [(t, z)]}.
-        imu_truth: the simulator's own body acceleration (ax, ay; at Geometry.acc_ref, carried to base_link here)
-        and yaw rate at this frame, when it has them (the game: /ac/vehicle/state). Without them the IMU is the motion between the frame poses, which is exact
-        in DynEnv but not in the game: its pose is sampled at the last physics step before the frame (5 or 6
-        steps per frame), so pose differences jitter by about 9 % of the motion per frame (docs/07 section 8)."""
+        """One frame: (x, y) base_link, vy_ra the lateral velocity of base_link, omega the four wheel speeds (rad/s),
+        delta the mean front wheel angle. Returns {'imu', 'omega', 'delta', 'gnss': [(t, z)]}. imu_truth: the
+        simulator's body acceleration and yaw rate (the game: /ac/vehicle/state), else pose differences."""
+        # EXT(AC): the game's pose is sampled at the last physics step before the frame, so pose differences jitter
+        # by ~9 % of the motion per frame; the game's own body acceleration does not
         N, rng = self.N, self.rng
         c, s = math.cos(yaw), math.sin(yaw)
         vw = (vx * c - vy_ra * s, vx * s + vy_ra * c)
@@ -282,8 +228,7 @@ class SensorEmulator:
             dt = t - p[0]
             if 1e-4 < dt < 0.25 and math.hypot(x - p[1], y - p[2]) < 2.0 + 0.25 * abs(vx) * dt * 4:
                 if imu_truth is not None:
-                    # an IMU frame is the mean over the frame interval (integrated at its own high rate): the
-                    # simulator's instantaneous values at both ends (trapezoid)
+                    # an IMU frame is the mean over the frame interval: trapezoid of the values at both ends
                     pi = p[5] if p[5] is not None else imu_truth
                     ax, ay, gz = (0.5 * (float(a) + float(b)) for a, b in zip(imu_truth, pi))
                     gz_true = gz
@@ -339,8 +284,8 @@ class _Frame:
 
 
 class Localizer:
-    """EKF localizer (see the module doc). frame() once per sensor frame; add_gnss() / add_scan() with the
-    measurement time (delayed: the frames after it are filtered again)."""
+    """EKF localizer. frame() once per sensor frame; add_gnss() / add_scan() with the measurement time (delayed:
+    the frames after it are filtered again)."""
 
     def __init__(self, geom: Geometry, spec: FusionSpec, landmarks: CourseLandmarks | None = None,
                  buffer_s: float = 1.0):
@@ -413,10 +358,8 @@ class Localizer:
         return float(x[IX]), float(x[IY]), float(wrap(x[IPSI]))
 
     def to_obs(self, o: Obs, privileged: bool = False, slip: str = "measured") -> Obs:
-        """The estimate as an Obs in the GT convention (base_link pose, Obs.vy at the model's reference point).
-        Without privileged signals the slip angles and loads are None. slip: 'measured' = slip ratios from the
-        measured wheel speeds, the estimated velocity and the radius (slipmeas.py, what a traction control on the
-        car has), 'game' = o's own (the plant's channel)."""
+        """The estimate as an Obs in the GT convention. Without privileged signals the slip angles and loads are
+        None. slip: 'measured' (slipmeas.py from the estimate) or 'game' (o's own)."""
         s = self.state()
         f = self.frames[-1]
         vy = s["v"] + s["r"] * self.g.p_ref
@@ -431,8 +374,7 @@ class Localizer:
                        vy_sd=math.sqrt(max(float(f.P[IV, IV]), 0.0)), pos_sd=math.sqrt(max(float(var_lon), 0.0)), **kw)
 
     def slip_ratios(self, f: _Frame | None = None) -> tuple:
-        """Measured slip ratios of frame f (slipmeas.MeasuredSlip): the frame's wheel speeds and encoder angle, the
-        filter's velocity, yaw rate, radius scale and vx sigma, the IMU's ax."""
+        """Measured slip ratios of frame f (slipmeas.MeasuredSlip)."""
         f = f or self.frames[-1]
         x = f.x
         ax = self._ax_cg(f.imu, float(f.r)) if f.imu is not None else 0.0
@@ -441,8 +383,7 @@ class Localizer:
 
     # ------------------------------------------------------------------ internals
     def _ax_cg(self, imu, r: float) -> float:
-        """The body's longitudinal acceleration at the centre of gravity (what the tyre forces do: driving,
-        braking, load transfer) from the IMU's at base_link: less the centripetal part of a point lr behind it."""
+        """The body's longitudinal acceleration at the centre of gravity from the IMU's at base_link."""
         return float(imu[0]) - self.g.lr * r * r
 
     def _index(self, t: float) -> int | None:
@@ -533,9 +474,8 @@ class Localizer:
 
     def _update(self, innov: np.ndarray, H: np.ndarray, R: np.ndarray, gate: float | None,
                 only: tuple | None = None) -> bool:
-        """EKF update (Joseph form). only: the states this measurement may correct (a consider update: the
-        others keep their estimate; for pseudo-measurements whose error is slow model error, which would
-        otherwise alias into the gyro bias through the cross-covariance)."""
+        """EKF update (Joseph form). only: the states this measurement may correct (a consider update), for
+        pseudo-measurements whose slow model error would alias into the gyro bias."""
         P = self.P
         if H.shape[0] == 1:                      # scalar measurement: no matrix inverse
             ph = P @ H[0]
@@ -579,8 +519,7 @@ class Localizer:
         r = gz - x[IB]
         ax = self._ax_cg(f.imu, r)           # driving / braking, the used friction: the CG's, not base_link's
         zs = f.omega * g.R
-        # standstill: zero velocity, the gyro measures its bias. Stopped wheels alone are not enough (wheels
-        # locked under braking while the car slides): the IMU must be quiet too
+        # standstill: zero velocity, the gyro measures its bias; stopped wheels alone are not enough (locked wheels)
         if (float(np.max(np.abs(zs))) < 0.1 and abs(x[IU]) < 0.5 and abs(ax) < 0.5 and abs(ay) < 0.5
                 and abs(r) < 0.02):
             self._count("zupt")
@@ -598,8 +537,8 @@ class Localizer:
             k = 1.0 - x[IK]
             hs.append(vl * k)
             row = np.zeros(NX)
-            row[IU], row[IV] = cd * k, sd * k      # the yaw rate is an input here: one wheel's speed cannot
-            row[IK] = -vl                          # tell a gyro bias from slip / Ackermann / radius differences
+            row[IU], row[IV] = cd * k, sd * k      # the yaw rate is an input here
+            row[IK] = -vl
             rows.append(row)
         res = zs - np.array(hs)
         order = np.argsort(res)
@@ -609,10 +548,8 @@ class Localizer:
             self._count("wheel_used")
         else:
             self._count("wheel_rejected")
-        # lateral velocity: the identified tyres' lateral force at the filter's own slip against the measured
-        # lateral acceleration (Newton at the CG), or no rear slip when slow. Where the model's force no longer
-        # grows with slip (its peak) the measurement carries no information about vy, instead of a model
-        # integrated on its own that runs away once the car holds more force than the model has.
+        # lateral velocity: the identified tyres' lateral force at the filter's slip against the measured lateral
+        # acceleration, or no rear slip when slow; no information at the model's force peak
         x = self.x
         u = float(x[IU])
         H = np.zeros((1, NX))
@@ -659,8 +596,7 @@ class Localizer:
         innov = np.array(z) - h0
         innov[2] = wrap(innov[2])
         R = np.diag([N["pos"] ** 2, N["pos"] ** 2, N["yaw"] ** 2, N["vx"] ** 2, N["vx"] ** 2])
-        # an inconsistent fix is down-weighted (Huber-like: the covariance grows until it passes the gate), never
-        # dropped: a hard gate locks the filter out for good once its own error exceeds the gate
+        # an inconsistent fix is down-weighted until it passes the gate, never dropped (no lock-out)
         for k in (1.0, 4.0, 16.0, 64.0, 256.0):
             if self._update(innov, H, R * k, 25.0):
                 self.stats["gnss_used" if k == 1.0 else "gnss_downweighted"] += 1
@@ -705,8 +641,7 @@ class Localizer:
             H = np.zeros((1, NX))
             H[0, IX], H[0, IY] = grad[0], grad[1]
             H[0, IPSI] = grad[0] * (-s * dx - c * dy) + grad[1] * (c * dx - s * dy)
-            # the detection's error along this constraint: its covariance seen through the gradient (a range
-            # error of a far cone is not a lateral one), plus the map's
+            # the detection's error along this constraint: its covariance through the gradient, plus the map's
             gb = np.array([c * grad[0] + s * grad[1], -s * grad[0] + c * grad[1]])
             var = float(gb @ ck @ gb) + cs2
             if self._update(np.array([target - hval]), H, np.array([[var]]), 9.0):
@@ -749,17 +684,9 @@ class ErrStats:
 
 
 class FusionEnv:
-    """Env wrapper like noise.NoisyEnv: reset / step return the TRUE observation (timer, cone hits), observe(obs)
-    the localizer's estimate of the same frame.
-
-    spec: FusionSpec or 'gnss' / 'cones*2' / ...; params: the NOMINAL DynEnv model JSON (geometry, wheel
-    radius, the lateral observer's tyres). detector: perception.ConeDetector (the cone scans; with package
-    'cones' the localizer gets them after SENSORS['cones_latency_s']); mapping: perception.OnlineMapping of
-    the perception course (its mapper gets the same scans, at the estimated pose of the capture time);
-    landmarks: CourseLandmarks (package 'cones'; usually the static course fitted from perception).
-    slip: the slip ratios the driver sees (slipmeas.SLIP_SOURCES; default: 'measured' without privileged signals,
-    else 'game' = the plant's own channel).
-    The truth for the emulator comes from the plant: DynEnv's wheel speeds and wheel angles."""
+    """Env wrapper like noise.NoisyEnv: reset / step return the TRUE observation, observe(obs) the localizer's
+    estimate of the same frame. spec: FusionSpec or 'gnss' / 'cones*2' / ...; params: the NOMINAL DynEnv model
+    JSON; detector / mapping / landmarks: the cone scans and course of package 'cones'; slip: see Localizer.to_obs."""
 
     def __init__(self, env, spec, params: dict | None, seed=0, detector=None, mapping=None,
                  landmarks: CourseLandmarks | None = None, privileged: bool = False, standstill_s: float = 2.0,
@@ -788,8 +715,7 @@ class FusionEnv:
         o = self.env.reset(x, y, yaw)
         self.emu.reset()
         self.pending, self.next_scan, self.last_cmd = [], None, None
-        # the car stands at the start line before the run (the static look, docs/17 10.3): sensor frames at
-        # standstill, which calibrate the gyro bias (the run's frame is the start pose)
+        # standstill sensor frames at the start line calibrate the gyro bias
         n = int(round(self.standstill_s * 60.0))
         t0 = o.t - n / 60.0
         self.loc.reset(t0, o.x, o.y, o.yaw)
@@ -877,10 +803,8 @@ class FusionEnv:
 # ----------------------------------------------------------------------------------------------- open loop
 def replay_arrays(d: dict, spec: FusionSpec, params: dict | None, seed: int = 0, idx: np.ndarray | None = None,
                   landmarks: CourseLandmarks | None = None, scans=None, radius_scale: float = 1.0) -> dict:
-    """Run the localizer over recorded frames (dynfit.prepare-style arrays: t, x, y, yaw, vx, vy, r,
-    w_angular_velocity_radps, w_steering_angle_rad, throttle, brake), frames idx (one continuous stretch).
-    scans: optional [(t, det_xy base_link[, covariance])] cone scans (package cones). Returns the per-frame
-    errors."""
+    """Run the localizer over recorded frames (dynfit.prepare-style arrays), frames idx (one continuous stretch).
+    scans: optional [(t, det_xy base_link[, covariance])]. Returns the per-frame errors."""
     geom = Geometry(params, radius_scale=radius_scale)
     rng = np.random.default_rng(seed)
     emu = SensorEmulator(geom, spec, rng)
@@ -943,10 +867,9 @@ def err_summary(e: dict, mask: np.ndarray | None = None) -> dict:
 
 # ----------------------------------------------------------------------------------------------- ROS node
 def node_main(a) -> int:
-    """The localizer in the ROS graph: sensors emulated from the GT odometry + /ac/wheels/state (+ pedals from
-    /ac/vehicle/state), cone scans from a ConeArray topic and the course from /ac/perception/course (package
-    cones); publishes nav_msgs/Odometry on --out in the GT odometry's frame and convention. A jump of the GT pose
-    (teleport) or a course reset command restarts the run frame at the current pose."""
+    """The localizer in the ROS graph: sensors emulated from the GT odometry + /ac/wheels/state, cone scans and
+    the course (package cones); publishes nav_msgs/Odometry on --out in the GT convention. A teleport or a course
+    reset restarts the run frame."""
     import time
     import rclpy
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -990,11 +913,8 @@ def node_main(a) -> int:
         st["pending"] = []
         st["resets"] += 1
 
-    # every input is buffered by its header stamp and consumed in stamp order: a frame is processed once its
-    # wheel speeds and IMU sample are in, or once any input is wait_ms newer (then with what is there). The
-    # relay publishes odometry, wheels and vehicle state per frame in no fixed order; a car's sensors come at
-    # their own rates with their own stamps. The IMU is always a measured body motion (the simulator's, here
-    # /ac/vehicle/state), never a pose difference.
+    # inputs are buffered by header stamp and consumed in stamp order: a frame runs once its wheel speeds and IMU
+    # sample are in, or once any input is wait_ms newer (the topics arrive in no fixed order)
     def on_wheels(m):
         keep(st["wheels"], round(t_of(m.header), 4),
              (np.array(m.angular_velocity_radps, float),
@@ -1033,8 +953,7 @@ def node_main(a) -> int:
         x, y, yaw = p.position.x, p.position.y, yaw_of(p.orientation)
         vx, vy_ra = tw.linear.x, tw.linear.y - tw.angular.z * geom.p_ref
         lg = st["last_gt"]
-        # a new run frame only at a teleport (the car moved further than it can drive) or a restarted clock;
-        # a gap in the input (frames lost under load) is bridged by the filter, never by the truth
+        # a new run frame only at a teleport or a restarted clock; an input gap is bridged by the filter
         jump = (lg is None or t <= lg[0]
                 or math.hypot(x - lg[1], y - lg[2]) > 1.0 + 1.5 * max(abs(vx), abs(lg[3])) * (t - lg[0]))
         st["last_gt"] = (t, x, y, vx)
@@ -1197,9 +1116,8 @@ def replay_main(a) -> int:
 
 
 def calibrate_radius(ds: list[dict], params: dict) -> dict:
-    """Effective rolling radius from a calibration drive with a reference speed (GNSS / a measured distance;
-    here the recorded ground truth): median of vx / (omega R_nominal) over steady straight driving (|ax| < 0.3,
-    |r| < 0.05, vx > 3), all wheels. Returns {'radius_scale', 'n', 'iqr'}."""
+    """Effective rolling radius from a drive with a reference speed: median of vx / (omega R_nominal) over steady
+    straight driving, all wheels. Returns {'radius_scale', 'n', 'iqr'}."""
     R = Geometry(params).R
     vals = []
     for d in ds:

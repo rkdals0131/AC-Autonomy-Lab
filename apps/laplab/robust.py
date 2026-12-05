@@ -1,20 +1,10 @@
 """Robustness check of a parameter set in the fitted lightweight simulator (DynEnv): the same run under perturbed
-grip, delays and start pose.
+grip, delays and start pose (SCENARIOS), one line per scenario and a summary; --out writes JSON.
 
   pixi run python apps/laplab/robust.py --params <best.json> --dyn-model <model.json> --track FSK-2026-Skidpad \
       --driver trim --scoring ksae --transitions clothoid
 
-The game is nearly deterministic, so a parameter set tuned there can sit right at an edge that a real car (or the
-same car on another day) does not share. Each scenario changes one thing:
-- grip: all tyre friction coefficients x0.95 / x1.05; front or rear only x0.95 / x1.05 (balance);
-- delay: steering and pedals one frame later;
-- start: base_link 0.10 m to either side, yaw +-1 deg.
-Prints one line per scenario and a summary (DNFs, cones, worst and mean cost); --out writes the results as JSON.
-tune.py --env dyn --robust uses the TUNE_SET scenarios and their mean cost as the cost of a candidate.
-
-Any bench.py candidate instead of the course's own driver (a 'module:attr' factory, an estimator, ...):
-  pixi run python apps/laplab/robust.py --cand "name=mpc,driver=mpc.driver:make,est=st,params=<best.json>" --dyn-model <model.json> --track acl_proving_ground-all --event circuit
-The candidate's driver is built by bench.driver_stack, so the nominal run equals bench.py's nominal run.
+--cand drives any bench.py candidate instead (built by bench.driver_stack).
 """
 from __future__ import annotations
 
@@ -87,9 +77,8 @@ def shifted(pose: tuple[float, float, float], off: tuple[float, float, float]) -
 
 
 def run_scenario(job: tuple) -> dict:
-    """One episode (top-level so worker processes can run it).
-    job = (name, params, model, course_kw, traj_hz[, cand]); cand: a bench Candidate (or its dict / spec string):
-    its driver stack (factory, estimator with the NOMINAL model) and course options replace course.make_driver."""
+    """One episode (top-level so worker processes can run it). job = (name, params, model, course_kw, traj_hz[,
+    cand]); cand: a bench Candidate whose driver stack and course options replace course.make_driver."""
     name, params, model, course_kw, traj_hz = job[:5]
     cand = job[5] if len(job) > 5 else None
     m, off = perturbed(model, name)

@@ -1,25 +1,11 @@
-"""Camera cone detector: a small single-stage (CenterNet-style) CNN trained on the auto labels, ONNX export with
-contract metadata, per-distance evaluation, and LiDAR + camera fusion (position from the LiDAR, colour from the
-camera).
+"""Camera cone detector: a small CenterNet-style CNN trained on the auto labels, ONNX export with contract metadata,
+per-distance evaluation, and LiDAR + camera fusion (position from the LiDAR, colour from the camera).
 
   pixi run python apps/laplab/perception_cam.py build --bags <bag> ... --out <ds dir>        # frames + boxes
   pixi run python apps/laplab/perception_cam.py train --train <ds>/<bag>.npz ... --out <model dir> [--epochs 60]
   pixi run python apps/laplab/perception_cam.py eval  --model <model dir>/cone_cam.onnx --data <ds>/<bag>.npz ...
   pixi run python apps/laplab/perception_cam.py fuse  --model <onnx> --bags <bag> ... --out <eval dir>
-
-Data (`build`): the C_FRONT RGB frames of a bag (perception_bench hoop sources: `<bag>_front`) halved to 640x360,
-with one box per GT cone from perception_data.label_frame (visible fraction >= 0.3, inside the image, >= 3 px
-high at the half resolution), its class (blue, yellow, orange, orange_large), range and visible fraction. The
-datasets and models are game-derived: they stay under data/ (never in the repo).
-
-Model: encoder (5 stride-2 stages) + decoder with skips to stride 4; heads: class heatmap (sigmoid, focal loss),
-box size and sub-pixel offset (L1 at the centres). Input float32 NCHW [1, 3, 384, 640] in 0..1: the 1280x720
-image averaged 2x2 to 640x360 and padded at the bottom to 384. Decoding (3x3 peak, score >= thr) is plain numpy
-(`decode`), the same in training eval and in `CamDetector`.
-
-Contract (ONNX metadata_props, all strings, checked by CamDetector): contract = "ac-cone-detector-cam",
-contract_version = "1", classes = "blue,yellow,orange,orange_large", input = "image", input_hw = "384,640",
-source_hw = "720,1280", resize = "area2_pad_bottom", stride = "4", outputs = "heat,wh,off", score_thr.
+Datasets and models are game-derived and stay under data/. CamDetector refuses a model whose metadata differs.
 """
 from __future__ import annotations
 

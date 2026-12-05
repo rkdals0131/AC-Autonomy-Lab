@@ -1,49 +1,11 @@
 """Drive any driver candidate for N episodes in DynEnv or the game, with shadow drivers and a per-frame log.
 
-  # DynEnv: trim drives, the path follower rides along in shadow (its commands are logged, not executed)
-  pixi run python apps/laplab/drive.py --env dyn:bridge/recordings/models/ucm_2016_dyn_v1.json \
-      --event circuit:acl_proving_ground-all --episodes 3 \
-      --cand "name=trim,driver=trim,params=<best.json>,fc=on" \
-      --shadow "name=path,driver=path,params=<best.json>" --record endu_trim_vs_path
-  # the game (relay running, Practice on the track); takes the game lock (gamelock.py)
-  pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --episodes 3 \
-      --cand "name=C,driver=trim,params=<C.json>,transitions=clothoid" \
-      --shadow "name=mpc,driver=mpc.driver:make,est=st,params=<mpc.json>" --est-model <model.json> --agent g1
+  pixi run python apps/laplab/drive.py --env dyn:<model.json> --event circuit:acl_proving_ground-all --episodes 3 \
+      --cand "name=trim,driver=trim,params=<best.json>" --shadow "name=path,driver=path,params=<best.json>" --record x
+  pixi run python apps/laplab/drive.py --env ros --event skidpad:acl_proving_ground-all:ksae --cand ... --shadow ...
 
-Candidates: bench.py specs (name=..,driver=path|trim|launch|course|module:attr,params=<json>,est=<estimator>,
-transitions=..,fc=auto|on|off,act_profile=<profile.json>). The primary's commands are executed; every shadow gets
-the same observation each frame (and the same stopping phase) but its command is only logged.
-act_profile (actuator.py, docs/14): the real car's actuator between the primary and the plant, the same in DynEnv
-and the game; the frame log's cmd is the post-actuator command, log__act_cmd_* the commanded one; meta.json
-act_profile and per episode "act" (lag / rate saturation). A DynEnv model's own actuator block is bypassed.
-
-Estimators: a shadow with the SAME estimator spec as the primary shares the primary's estimator (one state estimate,
-committed with the executed command). A shadow with another spec has its own estimator, which is also committed
-with the EXECUTED command (estimator.EstimatedDriver external_commit), not with the shadow's own, so its latency
-compensation predicts what the car will really do. A shadow that raises is logged as missing (NaN) for that frame
-and never stops the run.
-
-Environments: dyn:<model.json> (DynEnv; --cond: a bench.py condition without perception: model perturbation,
-localization noise, privileged on/off, ...), kinematic, ros (the game; conditions do not apply).
-The game path: the relay is waited for and, if it delivers nothing (the 02:47 subscriber stall: the relay stops
-sending to new subscribers), the ROS node is recreated and the wait retried (--retries). During an episode a sim
-clock that stops advancing while frames keep arriving (or no frame for --stale-s) aborts the episode
-(Interrupted 'stale...'), the env is recreated and the episode retried. A human takeover stops everything (exit 2).
-
-The real car (--platform realcar, docs/16 section 2, realcar_bringup.py): only the contract topics (contract.py).
-No game lock, no teleport (each episode waits until the car stands still where people put it, then arms), no
-automatic re-arm after an unexpected disarm (--retries 0), the vehicle from --vehicle (spec or sensor fragment)
-unless the platform publishes /ac/sensors/config, the course from the course node (--perception ...,remote=1
-required; the event's track is only the layout prior, e.g. skidpad:skidpad_std:ksae / accel:accel_std) and the
-timer / cone count on that estimated course. --odom: the pose input on either platform (default the game's GT); in
-the game an estimate (localization.py node, docs/07 section 8) is the driver's state while the timer and cone hits
-stay on the GT (--wheel-cal: the calibrated rolling radius for the slip ratios from the wheel speeds).
---slip game|measured (slipmeas.py): the slip ratios the driver's traction control sees: the platform's channel
-(game; NaN on the car) or wheel speeds + odometry vx + calibrated radius (measured; with --est-model the estimator
-model's wheel geometry and radius). Default: measured when --odom is not the GT or on the real car, else game.
-
-Recording (--record NAME, frames.py): bridge/recordings/frames/NAME/ (meta.json + ep*.npz, 60 Hz).
-Results: one line per episode on stdout and in meta.json (with the shadow agreement: steer/pedal RMSE).
+The primary's commands are executed; shadows get the same observation and only log. --env ros takes the game lock,
+--platform realcar uses only the contract topics. --record NAME: bridge/recordings/frames/NAME/ (frames.py).
 """
 from __future__ import annotations
 
@@ -71,17 +33,10 @@ EST_LOG_FIELDS = ("x", "y", "yaw", "vx", "vy", "yaw_rate")
 
 # ----------------------------------------------------------------------------------------------- shadows
 class ShadowedDriver:
-    """The primary drives; shadows see the same observation and their commands land in shadow_cmds.
-
-    primary: a driver (often estimator.EstimatedDriver); shadows: {name: driver}. shared: names of shadows that
-    take the primary's estimate (primary.last_seen) instead of the raw observation. A shadow that is an
-    EstimatedDriver with external_commit gets commit_executed(cmd) with the primary's command every frame.
-
-    act() returns the primary's command at once; the shadows of that frame run in flush_shadows(), which drive.py
-    hooks to the env's after_send (AcRosEnv: right after the command is published, while the next frame is in
-    flight), so a slow shadow (an MPC: ~5 ms) adds nothing to the executed command's latency. Without the hook
-    the shadows run when shadow_cmds / log are read (the recorder, after env.step) or at the next act().
-    log: shadow_ms (all shadows of the frame) and sh_<name>_wall_ms, wall time; shadow_ms_stats() per episode."""
+    """The primary drives; shadows ({name: driver}) see the same observation and their commands land in shadow_cmds.
+    shared: shadows that take the primary's estimate. act() returns the primary's command at once; the shadows run in
+    flush_shadows(), hooked to the env's after_send (right after the command is published), else when shadow_cmds /
+    log are read or at the next act(). log: shadow_ms and sh_<name>_wall_ms."""
 
     def __init__(self, primary, shadows: dict | None = None, shared: set | None = None):
         self.primary = primary
@@ -482,8 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     above_normal() if ros else below_normal()
     if ros:
         # the loop's threads at real-time thread priority (lowprio.ControlThreads, ticked every frame) and a short
-        # GIL switch interval: a worker holding the GIL (map refit, MPC spare) hands it back to the loop within
-        # 1 ms instead of 5 ms (docs/16 section 2.2, K1: the stop-phase lease expiry)
+        # GIL switch interval: a worker holding the GIL (map refit, MPC spare) hands it back to the loop within 1 ms
         sys.setswitchinterval(0.001)
     try:
         return _run(args, cands, ros)
@@ -648,11 +602,11 @@ def _run(args, cands, ros: bool) -> int:
                     threads.tick()          # the solver workers prepare just started
                 if getattr(e, "as_gate", False):
                     e.mark_ready()          # the drivers are built: the next reset waits for the go
-                if viz is not None:     # the controller's internals + plan on /ac/viz (drive_viz.py, docs/20)
+                if viz is not None:     # the controller's internals + plan on /ac/viz (drive_viz.py)
                     viz.episode(sd, timer, frame_id=odom.header.frame_id if odom is not None else None)
                 try:
-                    # the live loop (docs/16 section 2.2, K1): its threads at real-time priority and no full
-                    # garbage collection while it drives; both kept up right after each command is out
+                    # the live loop: its threads at real-time priority and no full garbage collection while it
+                    # drives; both kept up right after each command is out
                     gcl = LoopGC() if threads is not None else contextlib.nullcontext()
 
                     def sent(sd=sd, gcl=gcl):

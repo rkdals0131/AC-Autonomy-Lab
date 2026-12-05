@@ -1,22 +1,10 @@
-"""Closed-loop evaluation of an imitation student against its teacher with bench.py (docs/11_imitation.md).
+"""Closed-loop evaluation of an imitation student against its teacher with bench.py.
 
   pixi run python apps/laplab/policy/evaluate.py --onnx bridge/recordings/models/policy/skid_bc0_mlp.onnx
 
-Runs = {teacher, student} x event x env (v0, v1) x conditions, through bench.run_bench, so the numbers are the
-bench's (the timer and cone penalties on the GT course, the student behind its estimator est=<obs_source spec>,
-the teacher as bench runs it: on what the car sensed, NOT privileged).
-Condition sets: 'accept' = nominal + the model group (robust.CHECK_SET: grip, balance, delay, start pose; the
-acceptance set of B2), 'noise' = loc mid, loc high, latency 3f with `seeds` seeds (bench seeds start at 0; the
-training data uses seeds >= 10000).
-Gap = student cost - teacher cost, paired per run (same env, condition, seed); DNF runs count at their DNF cost
-(1000 + ...), so the mean gap is dominated by DNFs; gap_ok is the mean over pairs where both finished.
-The teacher's runs are cached (bridge/recordings/imitation/eval_cache/) by teacher spec, events, envs, conditions
-and seeds.
-
-Validation (model selection, never the acceptance set): validate() drives the student alone on VAL_SETS, randomized
-episodes like the training data (collect.sample_specs) from seed streams no training run uses: 16 on the ACL KSAE
-skidpad and 8 on the FSK 2026 skidpad (a track the students never trained on). The reference is the privileged
-teacher on the same episodes (cached). Score = mean student cost (DNF at its DNF cost).
+Runs {teacher, student} x event x env x condition set ('accept': nominal + robust.CHECK_SET, 'noise') through
+bench.run_bench. Gap = student cost - teacher cost per paired run (DNFs at their DNF cost; gap_ok: both finished).
+validate() drives the student alone on VAL_SETS (seed streams no training run uses) for model selection.
 """
 from __future__ import annotations
 

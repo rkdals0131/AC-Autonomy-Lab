@@ -1,27 +1,11 @@
-"""Compute budget of the autonomy stack: every node's per-cycle cost at its deployment rate, one process per node
-(docs/18_sensor_compute_requirements.md §4). Runs without the game and without ROS (the nodes' logic in-process),
-so the same command measures a candidate computer (x86 mini-PC, Jetson-class ARM) as this PC.
+"""Compute budget of the autonomy stack: each node's per-cycle cost at its deployment rate, one process per node,
+without the game or ROS, so the same command measures a candidate computer.
 
   pixi run python apps/laplab/compute_prof.py all --out <dir> [--cam-model <cone_cam.onnx>] [--policy <x.onnx>]
       [--mpc-params <skid_mpc.json>] [--model <dynenv.json>] [--only perc_lidar64,...]
   pixi run python apps/laplab/compute_prof.py one <name> --out <dir> ...        # one node (what `all` spawns)
 
-Nodes (rate = the deployment rate the budget is computed at):
-  perc_lidar64 / perc_lidar128   LiDAR cone detector (perception_lidar, odometry deskew) on 360-degree sweeps of a
-                                 64 / 128-beam class sensor cast by sensor_req (skidpad at 13 m/s), 10 Hz
-  perc_cam_cpu / perc_cam_gpu    camera cone detector (perception_cam ONNX, 1280x720 -> 640x384) on rendered frames,
-                                 CPU / CUDA execution provider, 10 Hz
-  course                         map + course fit (perception_course.CourseServer: ghost mapper, static fit,
-                                 refit 1 Hz) fed by the `lidar` table detector along the skidpad route, 10 Hz scans
-  estimator                      StateEstimator (`st`) update + commit, 60 Hz, inside a DynEnv skidpad run
-  mpc                            MpcDriver.act (acados RTI, internal estimator), 60 Hz, DynEnv skidpad
-  policy_gate                    gated policy (policy.gate: ONNX student + trim reference + 0.5 s prediction), 60 Hz
-Per node: wall time per cycle p50 / p99 / max (one cycle back to back, the cost a dedicated core sees), the
-process CPU time over the run per cycle (all threads: BLAS / ONNX runtime threads count), resident memory (after the
-run and the peak) and the thread count. The relay and recording are not included.
-
-Data: the camera model, the policy and the MPC parameters are local files (data/, not in git); a node whose file
-is missing is skipped. Timings are machine-dependent; report them with the machine (`machine` in the output).
+Per node: wall time per cycle p50 / p99 / max, CPU per cycle, memory, threads; a node missing its input is skipped.
 """
 from __future__ import annotations
 

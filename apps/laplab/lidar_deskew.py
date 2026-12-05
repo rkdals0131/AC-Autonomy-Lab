@@ -1,37 +1,18 @@
-"""LiDAR deskew from a pose history (real-car transferable): every point of a rotating sweep, measured from the
-sensor pose of its own time, into the sensor frame of one reference time.
+"""LiDAR deskew from a pose history: every point of a rotating sweep, measured from the sensor pose of its own time,
+into the LiDAR frame at the sweep's newest point time (the stamp of the deskewed cloud).
 
-    buf = PoseBuffer()                                   # stamp-ordered base_link poses (odometry)
-    buf.add(t, pos_xyz, quat_xyzw)                       # every odom message (estimated or GT)
-    gyro = GyroBuffer()                                  # optional: IMU angular rate (base axes) for the rotation
+    buf = PoseBuffer(); buf.add(t, pos_xyz, quat_xyzw)       # every odom message (estimated or GT)
+    gyro = GyroBuffer()                                      # optional: the IMU rate gives the rotation
     out, t_ref, info = deskew_scan(pts, stamp, buf, mount, gyro=gyro)
-
-Points: (N, 7) as perception_data.cloud_to_array (x, y, z, range, ring, intensity, time s after `stamp`), in the
-LiDAR frame at their own time. The reference time is the newest point time (the sweep's last column, so a consumer
-gets the freshest geometry; the stamp of the deskewed cloud). Per distinct point time (one per column) the base pose
-is interpolated from the buffer: position linearly, rotation by slerp (SE(3) when the odometry carries roll /
-pitch). With a GyroBuffer the rotation between a column time and the reference time is the integrated gyro instead
-(roll / pitch rates on a planar odometry; LIO style); the translation stays the odometry's. Beyond the newest odom
-sample the pose is extrapolated with the last velocity and yaw rate (flagged in info); the node waits a bounded
-time for odometry that covers the scan before doing that.
-
-The ROS node:
-
   pixi run python apps/laplab/lidar_deskew.py [--lidar L20] [--odom /ac/estimation/odom] [--imu /ac/imu/data_raw]
       [--out /ac/lidar/L20/deskewed] [--max-wait-ms 60] [--seconds 0]
-
-subscribes /ac/lidar/<name>/points (best effort), the odometry (nav_msgs/Odometry, pose of base_link), /tf_static
-(the LiDAR mount) and with --imu the IMU, and publishes the deskewed cloud (same fields; `time` 0, stamp = reference
-time, frame = the LiDAR frame) on --out. A scan waits until an odom sample at or after its last point time arrives,
-at most --max-wait-ms after it came in (then extrapolated). Stats (/ac/viz/lidar/deskew_stats, std_msgs/String JSON;
---stats-out at exit): wait, deskew time, extrapolated scans, the pose span a scan covers.
 """
 from __future__ import annotations
 
 import os
 
-# One BLAS thread: the per-scan arrays are small, and several numpy nodes with a thread pool each (16 threads that
-# spin between calls) starve each other: detection 7 ms alone, seconds with three nodes (docs/17 section 11).
+# One BLAS thread: several numpy nodes with a spinning BLAS thread pool each starve each other on one machine
+# (detection 7 ms alone, seconds with three nodes).
 for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_k, "1")
 

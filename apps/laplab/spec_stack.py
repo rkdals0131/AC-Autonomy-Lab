@@ -1,29 +1,10 @@
-"""One command from a vehicle spec to the stack's files and its acceptance in DynEnv (docs/15 section 9).
+"""One command from a vehicle spec to the stack's files and its acceptance in DynEnv.
 
     pixi run spec-stack <spec.json> [-o data/spec_stack/<name>] [--dr 8] [--runs 2] [--workers 4]
 
-1. Files (vehicle_spec.build_all): <name>_dyn.json (DynEnv model, laplab-dynenv/2), <name>_profile.json (actuator
-   profile), <name>_mpc.json (what the MPC needs: the model it distils = make(model=<name>_dyn.json), footprint,
-   actuator rate limits), <name>_sensors.json (sensor preset fragment = /ac/sensors/config for car_bridge),
-   <name>_build.json (defaults used, DR ranges, dynfit priors), dr/<name>_dr<k>.json (the spec DR set:
-   vehicle_spec.dr_models, whole specs drawn and rebuilt).
-2. MPC: mpc.driver.make(model=<name>_dyn.json) (the single-track model is distilled from the nominal spec model,
-   once per model, cached), with the uncertainty-aware grip estimate and its store (mpc_grip_bayes 1, k =
-   mpc_grip_k 1.5, a store file per plant: the plant's first run starts from the prior, the next from the stored
-   posterior, as the car on a new day / the next run), the spec's actuator rate limits (mpc_ddelta_max /
-   mpc_dfx_max), the spec's actuator profile in front of the plant (act_profile) and the st estimator on the nominal
-   model (the car only knows its spec).
-3. Acceptance over the spec DR: Accel (accel_std) and Skidpad (skidpad_std, KSAE) in DynEnv on the nominal model
-   and every DR plant, --runs runs each. Pass: 0 DNF, 0 cones. Reported: the event's scored time per run (the
-   timer's cost: accel 75 m; KSAE skidpad the four laps, cone penalties included), spread (max - min, std),
-   the grip estimate the store ends at.
-4. Policy: the learned students (docs/11) are trained on the game car's identified models; their observation and
-   action scales and the dynamics they learned are that car's. They are not reused for a new car. The report has
-   the retraining recipe (the same lay3 pipeline on the spec DR models) and the expected time.
-5. report.md (Korean) + acceptance.json in the output folder.
-
-Data policy: a team spec's numbers and everything built from it are team data: the output goes under data/
-(git-ignored); the default output folder is data/spec_stack/<name>.
+Builds the model, actuator profile, MPC and sensor files (vehicle_spec.build_all) and the spec DR plants, then runs
+Accel and Skidpad (KSAE) on the nominal and every DR plant with the MPC (grip store per plant). Pass: 0 DNF, 0 cones.
+Writes report.md (Korean) and acceptance.json; team spec data goes under data/ (gitignored).
 """
 from __future__ import annotations
 
@@ -51,13 +32,9 @@ SKID_TRANSITIONS = "clothoid"     # the skidpad route of a new car: curvature co
 
 
 def mpc_params(mpc_cfg: dict | None) -> dict:
-    """The MPC candidate's params for a new car (the same as realcar_bringup's). mpc_a_lat 0: the speed target's
-    lateral limit is the model's steady-state limit at the planned grip (refs.PathRef.build), not the path
-    follower's default a_lat (8 m/s^2: 52 % of the model's on a skidpad, so the grip posterior never got near
-    the limit it learns from; docs/10 section 13.12). mpc_tc_slip 0.3: traction control on the slip ratio (on the
-    car measured, slipmeas.py; docs/10 sections 13.3, 14): at low grip the full-throttle launch spins the wheels.
-    mpc_recover 1 and mpc_abs 1: the slide recovery and the front-lock limit on the brake (docs/10 sections 15,
-    15.10; the recovery benchmark on the fitted and the synthetic car)."""
+    """The MPC candidate's params for a new car (as realcar_bringup's): the speed target from the model's
+    steady-state limit (mpc_a_lat 0), traction control (mpc_tc_slip 0.3), slide recovery and the front-lock
+    limit (mpc_recover 1, mpc_abs 1)."""
     p = {"mpc_grip_bayes": 1.0, "mpc_grip_store": 1.0, "mpc_grip_k": 1.5, "mpc_grip_vref_max": 1.6,
          "mpc_a_lat": 0.0, "mpc_tc_slip": 0.3, "mpc_recover": 1.0, "mpc_abs": 1.0}
     p.update((mpc_cfg or {}).get("candidate_params", {}))

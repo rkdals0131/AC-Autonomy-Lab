@@ -2,12 +2,7 @@
 
     path(params) -> reference path for the driver     start_pose(path) -> (x, y, yaw)
     make_timer(path) -> timer (update/done/result)    meta() -> dict, warnings, length, track_id
-    make_driver(path, vehicle, params) -> driver      corridor(path) -> Corridor(s, left, right)
-
-Corridor: the drivable band around a reference path, sampled at the path's own points (s = path.s), as signed
-lateral offsets in metres from the path (+ = left of the driving direction): left > 0 > right normally. The
-edges are the cone lines (cone centres; on circuits, slalom cones narrow the side the path passes them on), so
-a consumer subtracts the car's half width, the cone radius and its own margin. Corridor.at(s) interpolates.
+    make_driver(path, vehicle, params) -> driver      corridor(path) -> corridor.Corridor(s, left, right)
 """
 from __future__ import annotations
 
@@ -31,10 +26,8 @@ LINE_CLEARANCE_M, CONE_RADIUS_M = 0.25, 0.12     # line.plan_lines defaults (the
 class CircuitCourse:
     """Closed track (endurance/trackdrive style): timed lap(s) from a standing start behind the line.
 
-    driver: 'path' (PathDriver) or 'trim' (trim.TrimDriver: curvature-level steering, front-slip speed governor,
-    pedal friction circle, rear guard). friction_circle: speed profile that brakes / accelerates only within what
-    the friction circle leaves while cornering (driver.speed_profile); 'auto' = on for trim, off for path (the
-    path driver's tuned sessions predate it)."""
+    driver: 'path' (PathDriver) or 'trim' (trim.TrimDriver). friction_circle: speed profile within what the
+    friction circle leaves while cornering (driver.speed_profile); 'auto' = on for trim, off for path."""
     kind = "circuit"
     param_names = CIRCUIT_PARAMS
 

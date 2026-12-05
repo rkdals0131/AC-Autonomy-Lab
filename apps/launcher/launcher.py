@@ -3,16 +3,9 @@
     pixi run launcher                        # the window (pythonw, no console)
     pixi run python apps/launcher/launcher.py [--domain 43]
 
-One window, four parts:
-- top status bar (always visible): the game (producer frames, track, car, rate), the relay (process, preset,
-  sensor variant), the recorder (ros2 bag record / bag_loop.sh, bag file, size, free disk), the game lock, the
-  Foxglove bridge (start it, open ws://127.0.0.1:8765 in Foxglove).
-- progress and timing (the judge's /ac/event/state; the AS node's /ac/as/state).
-- run panel: event, stack, position source, cone input, vehicle spec, model, episodes; Start / Stop; the emergency
-  stop (like a RES, rosworker.py); the commands it will run.
-- live log tail of the run (collapsible).
-Services already running (relay, recorder, Foxglove bridge) are only shown, never stopped; what the launcher
-started itself it stops on close. ROS runs in its own thread (rosworker.py); nothing blocks the UI thread.
+One window: the status bar (game, relay, recorder, game lock, Foxglove bridge), progress and timing (the judge's
+/ac/event/state, /ac/as/state), the run panel with Start / Stop and the emergency stop, and the run's log tail.
+ROS runs in its own thread (rosworker.py); nothing blocks the UI thread.
 """
 from __future__ import annotations
 

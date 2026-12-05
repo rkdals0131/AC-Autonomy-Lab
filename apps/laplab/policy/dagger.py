@@ -1,17 +1,10 @@
-"""BC -> DAgger loop in DynEnv (docs/11_imitation.md).
+"""BC -> DAgger loop in DynEnv.
 
   pixi run python apps/laplab/policy/dagger.py --run skid_dg --bc-data skid_bc0 --iters 4 --episodes 100
 
-Iteration 0: train on the BC data (the teacher drove) and evaluate (bench, evaluate.py).
-Iteration i >= 1: collect --episodes randomized episodes where policy i-1 drives a beta_i mixture (segments of
---hold frames driven by the teacher with probability beta_i) and the teacher labels every frame in shadow
-(collect.py; --sync: the teacher's actuator memory follows the executed command; --twin: also measure the label
-difference to a teacher that keeps its own memory), aggregate with all earlier data, retrain from scratch, evaluate.
-The teacher is any bench.py candidate spec (--teacher): the NMPC teacher is
-  --teacher "name=mpc,driver=mpc.driver:make,est=st,params=<mpc.json>".
-Output: bridge/recordings/imitation/<run>/dagger.json (per iteration: data, training, gaps) and table.md; models
-bridge/recordings/models/policy/<run>_it<i>.onnx; datasets bridge/recordings/datasets/<run>_d<i>/.
-Resources are re-checked before every phase (collect.budget: the game lock -> 2 workers, CPU training).
+Iteration 0 trains on the BC data and evaluates; iteration i >= 1 collects episodes where policy i-1 drives a beta_i
+mixture with the teacher labelling in shadow (collect.py), aggregates all data, retrains from scratch, evaluates.
+Output: bridge/recordings/imitation/<run>/ (dagger.json, table.md), models and datasets under bridge/recordings/.
 """
 from __future__ import annotations
 
@@ -192,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         old = json.loads(log_path.read_text(encoding="utf-8"))
         log["iters"] = old["iters"][:args.start_iter]
         if log["iters"]:
-            args.frames0 = log["iters"][0]["frames"]      # epoch scaling relative to the BC data, as before
+            args.frames0 = log["iters"][0]["frames"]      # epoch scaling relative to the BC data
     data = list(args.bc_data)
     for it in log["iters"]:
         if it.get("dataset"):

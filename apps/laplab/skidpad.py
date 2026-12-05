@@ -1,46 +1,19 @@
-"""Skidpad: geometry from the cones, figure-8 route, timing and penalties.
+"""Skidpad: geometry from the cones, figure-8 route, timing, penalties and the stop area.
 
-Run: start -> through the crossing -> right circle 2 laps (clockwise) -> crossover -> left circle 2 laps
-(counter-clockwise) -> exit. The timing line goes through both circle centres at the crossing. The whole car
-outside the lanes is a DNF; a cone inside the car footprint counts as down/out.
-
-Scoring (`scoring`); the record is `result()["record_s"]` (= the cost of a finished run):
-- "fs" (FS rules): standing start at the route marker M1; the 2nd (right) and 4th (left) laps are timed and the
-  result is their mean; +0.2 s per cone.
-- "ksae" (2026 KSAE autonomous formula rules, art. 40, with the layout the organisers use): the front of the car
-  stands 15 m before the start line (the timing line at the crossing); the 1st lap on each ring is not timed and
-  the record is the SUM of the 2nd lap on the right ring and the 2nd lap on the left ring (crossings 2-3 and 4-5),
-  +0.125 s per cone (art. 40 (5) 1, entry / exit gate cones included). Top domestic teams: 9.x s.
-- "laps4": the old KSAE reading (until 2026-12-04 the "ksae" scoring): KSAE staging, all four laps timed (first
-  crossing to fifth), +0.125 s per cone. Kept for comparing old results; the old "ksae_gates" reading (entry gate
-  M1 to exit gate M5) is dropped.
-Lines are crossed by base_link (rear axle), not the car's front; with similar speeds at both lines the offset
-cancels.
-
-After the last timed crossing the score is decided, but the run is not over (art. 40 (4): stop completely inside
-the designated area behind the finish line, then AS Finished): the car follows the route out through the exit lane
-and brakes to a standstill in the stop area. The user's rule: the car's nose must not pass the last cone of the
-exit straight's cone lane. Stop area (`SkidpadGeometry.stop_area`): along the exit axis from the finish marker M5 to
-that stop line, the last exit-lane cone pair (each side's row walked from the rings with gaps <= EXIT_GAP_M; the
-farther of the two sides' ends: a pair's cones stand at the same distance, and the map may lack some of one side); from the course's cones, i.e. on the car the cones the course node mapped. When no
-exit-lane cone lies more than STOP_MIN_M past M5 (FSK: the lane cones stop at M5; skidpad_std: none) the area is
-STOP_FALLBACK_M past M5 (a documented assumption: the KSAE layout figure is not in our documents; measure the real
-area on site). route.stop_s is where the nose (vehicle.front_m, from the spec) reaches the stop line. The timer's
-drive-out hands over to the episode's stop phase once braking at STOP_HANDOVER_DECEL_MPS2 would have to start; the
-stop phase brakes along a curve to the line minus a margin from the braking-distance uncertainty at the grip in use
-(PathDriver.stop_speed), and `final(obs)` checks the standstill pose: nose behind the stop line, rear past M5, the
-whole footprint inside the lane.
-
-Driving line: concentric circles of radius r_p in both lanes (needs r_p < half the centre distance). Transitions
-(`transitions`):
-- "tangent": the internal common tangent through the crossing, tangent entry and exit lines. The curvature jumps
-  (0 -> -1/r at the entry, -1/r -> +1/r at the crossover), which a car cannot follow: its yaw rate needs time to
-  reverse, so it runs wide after each transition.
-- "clothoid": the curvature changes linearly with distance. Entry: straight along the axis, then a clothoid
-  0 -> -1/r into the right circle; crossover: one S-shaped clothoid -1/r -> +1/r with its inflection on the
-  crossing; exit: clothoid +1/r -> 0 onto the axis. The lengths follow from the gap between the circles (or the
-  axis and a circle): about 6 m per half for r = 8.7 m.
+Run: start -> crossing -> right circle 2 laps (clockwise) -> crossover -> left circle 2 laps -> exit. The timing line
+goes through both circle centres at the crossing; lines are crossed by base_link. The whole car outside the lanes is
+a DNF; a cone inside the car footprint counts as down/out. After the score the car drives out through the exit lane
+and stops in the stop area (SkidpadGeometry.stop_area, final(obs)).
+Driving line: concentric circles of radius r_p; transitions "tangent" (curvature jumps) or "clothoid" (linear).
 """
+# EXT(Rules): scoring. "fs" (FS rules): standing start at marker M1, the 2nd (right) and 4th (left) laps timed, the
+# result their mean, +0.2 s per cone. "ksae" (2026 KSAE autonomous formula rules, art. 40): the car's front 15 m before
+# the start line (the timing line at the crossing), the record is the SUM of the 2nd right and 2nd left laps
+# (crossings 2-3 and 4-5), +0.125 s per cone (art. 40 (5) 1, entry / exit gate cones included). "laps4": KSAE staging,
+# all four laps timed (crossings 1-5), +0.125 s per cone.
+# Art. 40 (4): stop completely inside the designated area behind the finish line, then AS Finished; project rule: the
+# nose stays behind the exit straight's last cone pair. Without exit-lane cones past marker M5 the area is
+# STOP_FALLBACK_M long (the KSAE layout figure is not available: measure the real area on site).
 from __future__ import annotations
 
 import json
@@ -56,21 +29,18 @@ from route import Route, RouteBuilder, clothoid_end
 from track import TRACKS_DIR, wrap_pi
 
 EXIT_GAP_M = 10.0          # exit-lane cones further apart than this along the axis end the lane (KSAE / FSK lanes
-                           # space them 3 m; DynEnv mock 2026-12-04: the map lacked up to two cones of a side)
+                           # space them 3 m; the map may lack up to two cones of a side)
 STOP_MIN_M = 0.5           # exit-lane cones ending less than this past the finish marker: no stop area from them
                            # (any row past it counts, also a partly seen one: a short area stops the car early,
                            # the fallback could run it past a real lane end)
-STOP_FALLBACK_M = 6.0      # stop area length past the finish marker without one from the cones (assumption):
-                           # the shortest that holds the car (about 3 m) past the marker with a braking margin; a
-                           # longer one overran the real lane end when the exit cones were not in the map (game
-                           # 2026-12-04: lane end 6.5 m past the marker, 10 m fallback -> nose 2.3-3.3 m past)
+STOP_FALLBACK_M = 6.0      # stop area length past the finish marker without one from the cones: the shortest that
+                           # holds the car (about 3 m) past the marker with a braking margin
 STOP_HANDOVER_MPS = 3.0    # drive-out ends below this speed: the episode's stop phase holds the car
 STOP_DECEL_MPS2 = 5.0      # braking to the standstill target (route.stop_decel), at most; the stop phase uses
                            # STOP_GRIP_FRAC of the grip in use when it is lower
 STOP_GRIP_FRAC = 0.5       # stop braking: this share of the planned grip (mu_eff g), the rest stays for steering
 STOP_HANDOVER_DECEL_MPS2 = 2.5   # drive-out hands over when braking at this (below any stop curve) must start
-STOP_POS_TOL_M = 0.3       # stop margin floor: position error of the mapped stop line + localisation (the course
-                           # node's static fit is within 0.1-0.35 m of the layout, docs/16 2.2)
+STOP_POS_TOL_M = 0.3       # stop margin floor: position error of the mapped stop line + localisation
 DRIVE_OUT_MAX_S = 15.0     # drive-out ends at the latest this long after the last timed crossing
 
 
@@ -640,11 +610,9 @@ class SkidpadTimer:
         self.laps_ok = True
 
     def _drive_out(self, o: Obs, s: float) -> None:
-        """After the score: on through the exit lane until braking at STOP_HANDOVER_DECEL_MPS2 would have to start
-        to stand at the stop line ("brake": the stop phase then brakes along its own curve to the line minus its
-        margin; game 2026-12-04: the MPC's speed tracking lagged its braking profile and overran the short ACL lane
-        by 1-3 m), the car is slow enough for the stop phase, has reached the line, leaves the lanes, or
-        DRIVE_OUT_MAX_S has passed."""
+        """After the score: on through the exit lane until braking at STOP_HANDOVER_DECEL_MPS2 would have to start to
+        stand at the stop line ("brake": the stop phase then brakes along its own curve), the car is slow enough for
+        the stop phase, has reached the line, leaves the lanes, or DRIVE_OUT_MAX_S has passed."""
         if self.out_done:
             return
         if not self.c.inside_lanes(o.x, o.y, slack=self.veh.half_width_m):

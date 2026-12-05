@@ -2,44 +2,10 @@
 
   pixi run python apps/laplab/gapeval.py --model bridge/recordings/models/<car>_v1.json
       [--residual r.npz] [--sessions default | a,b,c] [--maneuver-session sysid_map1] [--workers 3]
-      [-o bridge/recordings/models/gap/<model>.json]
 
-Every logged trial of the given laptune sessions (bridge/recordings/laptune/<session>/trials.jsonl, written by the
-game tuner) is driven again in DynEnv with the same course, driver and parameters, and the two results are
-compared. The course is rebuilt from the session's meta.json (every meta key that is a make_course argument is
-passed on, e.g. driver, scoring, transitions); the driver is course.make_driver when the course has one, else
-PathDriver. The circle maneuvers of an identification session (maneuvers.py, bridge/recordings/sysid/) are driven
-in DynEnv too, for the limit lateral acceleration per radius. Workers run at below-normal priority (lowprio.py).
-
-Every later model change (structured grip refit, NN residual) is judged with this one tool and this schema.
-
-gap.json (format "laplab-gap/1"):
-  format, created, tool, seconds
-  model     {file, name, format, sha256}          residual  {file, sha256, applied} | null
-  config    {sessions, maneuver_session, radii, max_trials, workers, transfer}
-  sessions  {<session>: {event, track_id, driver (class actually used), driver_requested, n, metrics, note, trials[]}}
-  events    {<event>: metrics over all trials of that event (+ note)}   (events: skidpad, launch, accel, circuit)
-  maneuver_limit_ay  {session, rows[{radius_m, game_ay_max_median, game_ay_max_min, game_ay_max_max,
-                      game_v_limit_median, game_sa_f_max_median, model_ay_max, model_v_limit, model_sa_f_max,
-                      model_status, ay_error}], max_abs_ay_error} | null
-  transfer  {<name>: {sessions, groups[{label, n, game_cost_mean, model_cost_mean, game_cones_mean,
-             model_cones_mean, game_rank, model_rank}], ranking_match, kendall_tau}}
-  endurance {game_dnf, reproduced (model DNF too), reproduced_located (and within location_tol_m of the game's DNF
-             progress), rate (= located / game_dnf; valid needs >= 2/3), rate_any, false_dnf, game_finishers,
-             dnf_locations[], valid, verdict}
-  summary   flat dict of headline numbers (see summarize())
-metrics (per session and per event):
-  n, game_dnf, model_dnf, dnf_tp, dnf_tp_located (same place, +-25 m progress), dnf_precision, dnf_recall, false_dnf_rate,
-  spearman_cost (all trials, DNF costs included), spearman_cost_finishers (both finished),
-  n_lap, lap_err_median_s, lap_err_abs_median_s, lap_err_abs_p90_s (model - game, mean timed lap, both finished),
-  cost_err_median_s (both finished, cone penalties included),
-  n_traj, d_corr_median, d_rmse_median_m (lateral offset d(s) from the course reference, resampled on the
-  distance travelled, game vs model), peak_sa_f_game_median, peak_sa_f_model_median, peak_sa_f_err_median_deg,
-  peak_sa_f_corr (largest |front slip angle| per trial, degrees), circle_ay_err_median (skidpad).
-trial rows: trial, kind, game_status, model_status, game_reason, model_reason, game_cost, model_cost, game_laps,
-  model_laps, lap_err_s, game_cones, model_cones, game_progress_m, model_progress_m, game_ay, model_ay, d_corr,
-  d_rmse_m, peak_sa_f_game, peak_sa_f_model, driver.
-Null means "not defined" (no DNF to recall, no trajectory, fewer than 3 points for a rank correlation).
+Every logged laptune trial is driven again in DynEnv with the same course, driver and parameters and compared
+(DNF, lap time, cost, offset trace, peak front slip), plus the circle-ramp limit table of an identification session.
+Writes gap.json (format "laplab-gap/1"; schema: evaluate() and summarize()); null means "not defined".
 """
 from __future__ import annotations
 

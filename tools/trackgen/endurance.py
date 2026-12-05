@@ -1,18 +1,13 @@
 """Procedural cone course in the style of FS autocross/trackdrive layouts (seeded, deterministic).
 
-The lap is a chain of primitives (straights, constant-radius arcs, a slalom straight) started on a
-north-heading start straight. A required set of features (hairpin, slalom, chicane, decreasing-radius turn,
-constant turns) is shuffled and joined by short straights; the loop is closed with a Dubins
-arc-straight-arc path back to the start pose. Candidates are rejected until every rule holds.
-
-Rules applied (FS rules for autocross/trackdrive and the KSAE driverless rules in docs/formula, art. 41):
-- straights <= 80 m (consecutive straights and slalom straights are counted as one run)
-- constant turns <= 50 m diameter (radius <= 25 m)
-- hairpins >= 9 m outer diameter (FS) and minimum turning radius 9 m (KSAE): every centreline radius >= 9 m
-- slalom cones in a straight line, 7.5-12 m apart
-- minimum track width 3 m (default 4 m, 6 m through the slalom so a car can pass beside a cone)
-- lap length about 200-500 m (generator keeps it in [min_length, max_length])
+The lap is a chain of primitives (straights, constant-radius arcs, a slalom straight) from a north-heading start
+straight: a shuffled set of required features joined by short straights, closed with a Dubins arc-straight-arc path
+back to the start pose. Candidates are rejected until every rule holds.
 """
+# EXT(Rules): FS autocross/trackdrive and KSAE driverless (art. 41): straights <= 80 m (consecutive straights and
+# slalom straights count as one run), constant turns <= 50 m diameter, hairpins >= 9 m outer diameter (FS) and minimum
+# turning radius 9 m (KSAE: every centreline radius >= 9 m), slalom cones in a line 7.5-12 m apart, track width >= 3 m
+# (default 4 m, 6 m through the slalom), lap about 200-500 m.
 from __future__ import annotations
 
 import math

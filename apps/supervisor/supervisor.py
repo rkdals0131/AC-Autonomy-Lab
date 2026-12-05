@@ -1,15 +1,11 @@
 """Overnight supervisor for unattended AC-Autonomy-Lab experiments (Windows, run through pixi).
 
-Starts and watches ac_relay, experiment_runner, an MCAP recorder (ros2 bag record -s mcap with the
-zstd_fast preset, split by duration), optionally foxglove_bridge and (mock mode) mock_ac. Restarts crashed processes, watches
-Assetto Corsa (acs.exe alive + the bridge's state frame_index advancing, read-only), keeps Windows
-awake, and writes REPORT.md (runs per maneuver, aborts, resets, disarm reasons, restarts, data files).
+Starts and watches ac_relay, experiment_runner, an MCAP recorder (zstd_fast), optionally foxglove_bridge and mock_ac;
+restarts crashed processes, watches the game, keeps Windows awake and writes REPORT.md.
 
-    pixi run night                      # real game, default plan (must be validated in-game first)
+    pixi run night                      # real game, default plan
     pixi run night -- --plan experiments/plans/fsk_endurance_longitudinal.json --max-hours 6
     pixi run night-mock                 # mock_ac instead of the game (isolated ROS domain + shared memory)
-
-See docs/02_unattended_experiments.md.
 """
 from __future__ import annotations
 

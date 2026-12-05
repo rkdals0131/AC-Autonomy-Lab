@@ -1,11 +1,9 @@
 """Lap timing and penalties from ground truth.
 
-- Timing starts when the car first crosses the start/finish line (s = 0) and each later crossing ends a lap.
-  Crossing times are interpolated between frames on the sim clock.
-- Cone hits (DOO): a GT cone inside the car footprint (rectangle around base_link, inflated by the cone
-  radius). Each cone is counted once per episode. This is a geometric estimate: the game may not move the cone.
-- Off course (OC): the whole car beyond a corridor edge (centre offset > edge + half width), counted once
-  per excursion.
+- Timing starts at the first start/finish crossing (s = 0); later crossings end laps, interpolated on the sim clock.
+- Cone hits (DOO): a GT cone inside the car footprint (inflated by the cone radius), once per cone per episode; a
+  geometric estimate (the game may not move the cone).
+- Off course (OC): the whole car beyond a corridor edge, once per excursion.
 - DNF: far off the corridor, spun round, stuck, or out of time.
 """
 from __future__ import annotations

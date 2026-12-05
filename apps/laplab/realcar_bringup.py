@@ -1,38 +1,11 @@
-"""Real-car bringup: the FS autonomy stack on the contract topics only (docs/16 section 2, contract.py).
+"""Real-car bringup: the FS autonomy stack on the contract topics only (contract.py).
 
-    # the car (car_bridge running, ROS_DOMAIN_ID of the car): the AS node waits for the mission the car_bridge
-    # selects (dashboard switch -> /ac/as/select_mission), then runs its course + driver (as_state.MISSIONS)
-    pixi run realcar --vehicle <spec.json> --odom /ac/ground_truth/ego/odom
-    # the mission preselected from here (the pit laptop), an estimated odom, the car's own cone detector
-    pixi run realcar --vehicle <spec.json> --mission acceleration --odom <estimated odom> --cones /ac/sensing/cones
-    # a contract-v1 car_bridge (no /ac/as/car): no AS node, the driver arms at standstill as before
-    pixi run realcar --vehicle <spec.json> --no-as --event skidpad:skidpad_std:ksae
-    # AC-free run on ROS_DOMAIN_ID 54 (set in-process, checked from inside a node; never 43): the platform is
-    # dyn_platform.py, the contract's platform topics from DynEnv physics (the spec's model, or --plant), with the
-    # relay's virtual cone detector on the track's cones (--mock-plant kinematic: mock_ac + ac_relay on an isolated
-    # shared-memory namespace instead); the car is put at the start (as people
-    # would) with one sim command from here, never from the stack; a sim car_bridge (SimCarBridge) plays the car's
-    # AS signals and the operators: DSMS on, an early start-button press, the mission, the go in READY, and per
-    # --scenario a RES press or a stopped course node while driving; the stack's ROS graph is checked against the
-    # contract and the AS timeline against the rules
-    pixi run realcar --mock FSK-2026-Skidpad --vehicle docs/profiles/fs_spec_example.json --mission skidpad \
-        --scenario mission --report data/realcar/mock_run.json
-    # the same on the running game (its relay, domain 43; holds the game lock): --game <the game's track>
-
-Processes (each with its own hidden console, stopped with Ctrl+C, all in a kill-on-close job):
-  as_state.py                        the AS node (contract v2): state machine, /ac/as/state (not with --no-as)
-  perception_node.py --source lidar  (unless --cones names a platform detector topic, e.g. /ac/sensing/cones)
-  perception_course.py               the map + course fit (CourseEstimate), --odom, --vehicle
-  drive.py --platform realcar        MPC (+ the st estimator) on the course node's course; no teleport, no game lock;
-                                     --as-gate: arms only in AS DRIVING, brakes + disarms when the AS leaves it
-  localization.py node               --localization <package>: the state estimate the course node and driver run on
-  judge.py (--mock only)             official time, cone hits and stop from the platform's GT
-Remaps (what the car may name differently): --odom, --cones, --lidar, --camera. The course topics are the stack's.
---vehicle: a vehicle spec (laplab-vehicle-spec/1: built here into the DynEnv model the MPC distils, the estimator
-model and the MPC's actuator rate limits) or a sensor fragment (then --model is needed). Drive-by-wire, RES, DSB and
-the watchdog are the car_bridge's (DriveState.DISARM_RES / DISARM_FAULT stop the stack; it never re-arms on its own);
-the AS state is the stack's (as_state.py, docs/16 section 2.3).
-Data policy: the built files of a team spec go under data/ (git-ignored); --out defaults there.
+    pixi run realcar --vehicle <spec.json> --odom /ac/ground_truth/ego/odom          # the car: AS picks the mission
+    pixi run realcar --vehicle <spec.json> --no-as --event skidpad:skidpad_std:ksae  # a car_bridge without /ac/as/car
+    pixi run realcar --mock FSK-2026-Skidpad --vehicle <spec.json> --mission skidpad --scenario mission --report <json>
+    (--mock: AC-free on ROS_DOMAIN_ID 54 with dyn_platform.py and a sim car_bridge; --game <track>: the running game)
+Starts as_state.py, perception_node.py / perception_course.py (or localization.py, judge.py) and drive.py
+--platform realcar, each in its own hidden console in a kill-on-close job. RES, DSB and the watchdog: car_bridge.
 """
 from __future__ import annotations
 
@@ -64,9 +37,8 @@ AS_BRAKE_S = 0.3            # EMERGENCY -> the first full-brake, zero-throttle c
 AS_STOP_S = 6.0             # EMERGENCY -> standstill
 AS_HOLD_S = 2.0             # FINISHED / EMERGENCY must hold this long after the drive is done (latched)
 TRIGGER_MPS = 6.0           # --scenario res / heartbeat: the press comes once the car drives faster than this
-# The MPC's defaults are the car's: the solve deadline is half the drive lease (contract.SOLVE_DEADLINE_MAX_S), a
-# hung call that comes back is revived and one that does not gives way to the spare loaded before the arm; either
-# drives again after mpc_rearm_s of healthy shadow solves (mpc/driver.py). Nothing loads inside the lease.
+# MPC defaults are the car's: solve deadline half the drive lease, a hung call revived or replaced by the spare
+# loaded before the arm, back after mpc_rearm_s of healthy shadow solves (mpc/driver.py)
 REALCAR_PARAMS: dict = {}
 MPC_SHARE_MIN = 0.5     # the MPC, not its trim fallback, drove at least this share of the frames past the launch
 COURSE_TOL_M = 0.4      # mock: static course fit vs the track layout (centres, radii)
@@ -579,13 +551,9 @@ def judge_result(d: Path) -> dict | None:
 
 
 def verdict(summary: dict, record: str, n_episodes: int) -> dict:
-    """Did the stack really drive? Every process stayed up until the drive was done and it exited 0; from the
-    drive's frame log (bridge/recordings/frames/<record>) every episode finished (status ok, no cones), its feed
-    received the course node's course, and the car moved through the course (closed loop); seen on the topics
-    (Monitor): the typed CourseEstimate has the contract version and the event's kind and, when the layout is
-    known, matches it within COURSE_TOL_M, and /ac/drive/command stayed inside its ranges; the MPC (not its trim
-    fallback) drove at least MPC_SHARE_MIN of the frames past the launch. The stack used
-    contract topics only: an extra check on a working run, never a pass on its own."""
+    """Did the stack really drive? Every process stayed up and exited 0, every episode in the drive's frame log
+    finished with no cones on the course node's course, the typed CourseEstimate matches the contract (and the
+    layout within COURSE_TOL_M when known), the commands stayed in range and the MPC drove at least MPC_SHARE_MIN."""
     import numpy as np
     from frames import FRAMES_DIR
     v = {"checks": {}}
@@ -629,10 +597,9 @@ def verdict(summary: dict, record: str, n_episodes: int) -> dict:
     c["commands_in_range"] = cm.get("n", 0) > 0 and -1.0 <= cm["steer_min"] and cm["steer_max"] <= 1.0 \
         and 0.0 <= cm["pedal_min"] and cm["pedal_max"] <= 1.0
     if summary.get("event") and bench_kind(summary["event"]) == "skidpad":
-        # art. 40 (4) and the user's rule: at standstill the nose is behind the exit straight's last cone pair, the
-        # rear past the finish line, the car inside the lane (against the course the driver ended with, from the
-        # course node's cones); with the layout known (mock / game) and its exit lane marked by cones, the
-        # standstill pose of the GT frames against it too
+        # KSAE art. 40 (4): at standstill the nose is behind the exit straight's last cone pair, the rear past the
+        # finish line, the car inside the lane (the course the driver ended with); with the layout known (mock / game)
+        # and its exit lane marked by cones, the GT standstill pose against it too
         gt = _gt_stop_course(summary)
         for e, r in zip(v["episodes"], res):
             e.update({k: r.get(k) for k in ("record_s", "record_rule", "lap_times", "timed_sum", "stopped",

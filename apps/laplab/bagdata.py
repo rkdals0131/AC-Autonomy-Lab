@@ -2,15 +2,9 @@
 
   pixi run python apps/laplab/bagdata.py bridge/recordings/bags/<bag> [-o out.npz] [--runs <runs.jsonl> ...]
 
-One row per ground-truth frame (/ac/ground_truth/ego/odom), joined by header stamp with /ac/vehicle/state and
-/ac/wheels/state. The last /ac/drive/command and /ac/drive/state received before the frame are attached (the
-command that was being applied). The bag is opened read-only, so a bag that is still being recorded can be read.
-Storage: MCAP (any chunk compression, e.g. the zstd_fast preset the recorders use) through rosbag2_py, or the older
-sqlite3 .db3 directly; picked from metadata.yaml or, without it (bag still recording / recorder killed), from the
-files present. A bag directory is read file by file in split order (_0, _1, ..., _10), so no metadata.yaml is needed.
-Needs the ROS environment (message deserialization); the output .npz does not.
---runs (maneuvers.py runs.jsonl files) adds `man_kind`: the maneuver kind of each frame inside a run's sim-time
-window ('' elsewhere); dynfit.py uses it to tell maneuvers from tuning laps.
+One row per ground-truth frame, joined by header stamp with /ac/vehicle/state and /ac/wheels/state, plus the last
+/ac/drive/command and /ac/drive/state before it. Reads a bag still being recorded (no metadata.yaml needed).
+--runs (maneuvers.py runs.jsonl) adds `man_kind`, the maneuver kind of each frame in a run's window ('' elsewhere).
 """
 from __future__ import annotations
 

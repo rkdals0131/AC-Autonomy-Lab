@@ -1,13 +1,10 @@
 """One driving agent in the game at a time: a lock file with the owner's PID.
 
-    with GameLock("drive.py g1"):          # raises GameLockHeld if a live process holds it
-        ... drive the game ...
-    # removed on exit (also on exceptions and, via atexit, on a normal interpreter exit)
+    with GameLock("drive.py"):          # raises GameLockHeld if a live process holds it
+        ... drive the game ...          # released on exit, on exceptions and at interpreter exit
 
-File: bridge/recordings/.game.lock (git-ignored), JSON {pid, agent, started, host, cmd, proc_start}. A lock whose
-PID is no longer running (or now belongs to another process: the process start time differs) is stale and is
-taken over. drive.py and tune.py --env ros take it; anything else that arms DriveControl should too.
-A hard kill leaves the file behind; the next start sees the dead PID and takes it over.
+File: bridge/recordings/.game.lock, JSON {pid, agent, started, host, cmd, proc_start}. A lock whose PID is gone or
+reused (the process start time differs) is stale and taken over. Anything that arms DriveControl takes it.
 """
 from __future__ import annotations
 

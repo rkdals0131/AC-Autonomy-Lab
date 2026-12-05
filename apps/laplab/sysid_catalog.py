@@ -1,25 +1,10 @@
 """Maneuver catalog of the system-identification campaign (campaign.py, docs/13_sysid_campaign.md).
 
-Builds on maneuvers.py (Area, Control, the circle / pedal / steer primitives) and adds what a complete identification
-needs: path geometry (PathRef: lanes, lane changes), large and constant-speed circles, steering chirps / PRBS /
-sine-with-dwell, ISO 3888-like double lane changes, trail braking, power-on exits, staged launches (deterministic
-auto-clutch start, docs/03 section 5), throttle steps, coast-down bands and a curved coast-down.
-
-Everything is car-agnostic: build_catalog(probe, area, vehicle) scales speeds, radii and amplitudes from three probe
-results (probe_scale(): top speed reachable in the area, limit lateral acceleration on a 20 m circle, braking limit)
-and from the area. Every entry is tagged with what it excites (EXCITES: dynfit parameter groups and effects).
-
-Actuator-aware options (build_catalog(act=...), campaign.py --act-probe / --act-profile; off by default, the
-default catalog and its run ids are unchanged): an actuator probe (ACT_KINDS: rate-limited steering ramps
-"act_ramp" and small fast chirps "act_chirp" at standstill, at speed and under lateral load, commanded vs measured
-wheel angle in the bag -> actuator.py ident) first in the plan, and rate-limited shaping of the step / PRBS steering
-inputs (param slew: at most that many normalized units per second) from the identified steering rate.
-docs/14_actuators.md.
-
-Kinds keep maneuvers.py's names where the meaning is the same ("circle", "circle_pedal", "step_steer",
-"ramp_steer", "launch", "throttle_off", "brake", "coast"), so bagdata.py --runs labels, dynfit's episode kinds
-("launch" stays a launch) and gapeval's circle-limit table read campaign sessions unchanged. Kind names stay
-<= 16 characters (bagdata's label dtype).
+Builds on maneuvers.py with path geometry (PathRef), large and constant-speed circles, steering chirps / PRBS /
+sine-with-dwell, double lane changes, trail braking, power-on exits, staged launches, throttle steps and coast-downs.
+build_catalog(probe, area, vehicle) scales everything from three probe results and the area; every entry is tagged
+with what it excites (EXCITES). build_catalog(act=...) adds an actuator probe and rate-limited steering shaping.
+Kind names match maneuvers.py where the meaning is the same and stay <= 16 characters (bagdata's label dtype).
 """
 from __future__ import annotations
 
@@ -392,9 +377,8 @@ class SteerChirp(SteerExcite):
 
 
 def slew_cmd(m: mv.Maneuver, cmd: Command, o: Obs) -> Command:
-    """Rate-limited shaping (actuator-aware catalogs): with params['slew'] (normalized steer per second) the
-    steering command moves at most slew * dt per frame from the previous command; without it the command is
-    returned unchanged (the default catalog)."""
+    """Rate-limited shaping: with params['slew'] (normalized steer per second) the steering command moves at most
+    slew * dt per frame from the previous command; without it the command is returned as is."""
     r = m.params.get("slew")
     if not r:
         return cmd
@@ -576,11 +560,10 @@ class ExitThrottle(CampaignManeuver):
 
 
 class LaunchStaged(LaneManeuver):
-    """Standing start with the launch staging of docs/03 section 5 (kind "launch"): brake held in gear 1 for hold_s,
-    the last pre_s of it with pre_thr against the brake (the game's auto clutch then starts from a known state),
-    then a fixed throttle (no traction control) along the lane to v_end, until the speed plateaus (plateau_s with
-    less than 0.15 m/s^2: the car's top speed) or the runner stops it at the end of the room (truncated: the probe
-    of the top speed reachable in the area). params: thr, v_end, hold_s, pre_s, pre_thr, plateau_s."""
+    """Standing start with launch staging (kind "launch"): brake held in gear 1 for hold_s, the last pre_s with
+    pre_thr against the brake, then a fixed throttle along the lane to v_end or a speed plateau (plateau_s).
+    params: thr, v_end, hold_s, pre_s, pre_thr, plateau_s."""
+    # EXT(AC): the game's auto clutch starts from a known state only after throttle against the held brake
 
     def act(self, o):
         self.ctl.tick(o)
@@ -761,8 +744,7 @@ EXCITES = {
     "coast_circle": "drag + rolling resistance over the whole speed range (curved), loads.k_v2 vs speed",
 }
 
-# actuator probe kinds (actuator-aware catalogs only; not in KINDS so that the default catalog, its tests and the
-# sysid_ident group ablations stay as they are)
+# actuator probe kinds (actuator-aware catalogs only; not in KINDS)
 ACT_KINDS = {"act_ramp": ActRamp, "act_chirp": ActChirp}
 ACT_EXCITES = {
     "act_ramp": ("steering actuator: rate limit vs load (standstill / speed / lateral load), transport delay, "
@@ -1025,12 +1007,9 @@ THERMAL_ROLES = ("cold_ref", "warmup", "warm", "cool", "cool_ref")
 def build_thermal(pr: Probe, area: mv.Area, veh: VehicleInfo, lanes: Lanes | None = None,
                   radii=(8.0, 12.0, 20.0, 35.0, 50.0), launches=((1.0, 3), (0.7, 3)), warmup_runs: int = 3,
                   cool_runs: int = 3) -> list[dict]:
-    """A ~20 min tyre-temperature session (campaign.py --catalog thermal, docs/12 section 10), in this order:
-    cold_ref (reference set: circle ramps at 12 and 20 m, a full launch, a full stop), warmup (constant-speed
-    circle holds near the limit), warm (circle ramps over `radii`, standstill launches, straight braking), cool
-    (gentle constant-speed laps on the big circle) and cool_ref (the reference set again). The same maneuvers at
-    different tyre temperatures inside one session separate a temperature grip term from session effects. Roles
-    are kept in runs.jsonl; car-agnostic (probe-scaled like build_catalog)."""
+    """A ~20 min tyre-temperature session (campaign.py --catalog thermal): cold_ref, warmup, warm, cool and
+    cool_ref, the same maneuvers at different tyre temperatures inside one session. Probe-scaled like
+    build_catalog."""
     lanes = lanes or Lanes.of(area)
     L_long = lanes.long[3]
     vt, ay = pr.v_top, pr.ay_lim

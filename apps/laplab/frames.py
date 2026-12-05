@@ -4,20 +4,8 @@
     res = run_episode(env, drv, timer, start, cfg, recorder=rec)     # one npz per episode
     rec.close()
 
-Layout: bridge/recordings/frames/<name>/ (git-ignored) with
-- meta.json: format, name, created, the caller's meta (candidate spec, shadows, env, model, condition, seed,
-  contract version, ...) and one entry per episode (file, frames, result summary, shadow agreement);
-- ep0000.npz, ep0001.npz, ...: arrays with one row per frame where a command was computed (60 Hz):
-    t (N,)                       sim time (s)
-    phase (N,) int8              0 scored part, 1 stopping after it
-    true (N, 6), seen (N, 6)     x, y, yaw, vx, vy, yaw_rate (STATE_FIELDS); true = ground truth, seen = what the
-                                 env delivered to the driver (noise.NoisyEnv estimate / the game's frame)
-    seen_stamp (N,)              Obs.stamp of the seen frame (NaN: none)
-    true_slip_angle, true_slip_ratio, true_wheel_load, seen_slip_angle (N, 4)   per wheel FL FR RL RR (NaN: none)
-    cmd (N, 3), cmd_gear (N,)    executed command: steer, throttle, brake (CMD_FIELDS); gear request
-    shadow__<name> (N, 3)        each shadow driver's command (NaN where it failed or gave none)
-    log__<key> (N,)              numeric driver_log entries (NaN where missing)
-Aborted episodes (Interrupted) are kept with result {"status": "aborted", "reason": ...}.
+bridge/recordings/frames/<name>/: meta.json (the caller's meta, one entry per episode) and epNNNN.npz, one row per
+commanded frame: t, phase, true / seen state (STATE_FIELDS), wheels, cmd (CMD_FIELDS), shadow__<name>, log__<key>.
 """
 from __future__ import annotations
 

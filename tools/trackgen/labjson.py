@@ -1,24 +1,12 @@
-"""Lab track JSONs (tracks/<id>.json) for the generated layouts, in the cone2track format the relay and
-apps/laplab read (see tracks/FSK-2026-*.json):
+"""Lab track JSONs (tracks/<id>.json) for the generated layouts, in the cone2track format the relay and apps/laplab read.
 
-- every file: name, projection {lat0, lng0, mlat, mlng}, cones [{id, lat, lng, alt, side, x, y, z, event}]
-  (x/y are the ENU metres the relay uses directly; lat/lng are the same points through the projection,
-  which is what laplab reads), elevation, export, meta.
-- skidpad: route_markers M1..M5 (start, crossing, right far point, left far point, finish), an open
-  centreline along the nominal figure-8 run.
-- endurance (circuit): closed centreline in the driving direction, index 0 on the start line, widths
-  widthL/widthR equal to the cone lines, edges, meta.start.
-- accel: an "accel" block (start/finish line, direction, length, lane width, run-off) and an open centreline.
-- all: union of the above (endurance centreline, skidpad markers, accel block) plus an "events" index.
-- open: projection, pad and open-area rectangles, no cones.
-
-Side labels: circuit cones use left/right/center (laplab corridor + slalom logic); start-line cones and all
-skidpad/accel cones use colour names (blue/yellow/orange/orange_large), which the relay colours the same way
-but laplab's circuit planner ignores, so the 'all' file still plans the endurance lap cleanly.
-
-Track ids: AC reports the track folder via ac.getTrackID() and the layout via ac.getTrackLayout(); the ids
-here follow ac.getTrackFullID() with its default '-' separator: <folder>-<layout>.
+Every file: name, projection, cones [{id, lat, lng, alt, side, x, y, z, event}] (x/y ENU metres for the relay, lat/lng
+the same points for laplab), elevation, export, meta. skidpad: route_markers M1..M5 and an open centreline; endurance:
+closed centreline from the start line with widths and edges; accel: an "accel" block and an open centreline; all: the
+union plus an "events" index; open: pad and open-area rectangles, no cones. Circuit cones use left/right/center, the
+others colour names, which laplab's circuit planner ignores.
 """
+# EXT(AC): track ids follow ac.getTrackFullID() with its default '-' separator: <folder>-<layout>.
 from __future__ import annotations
 
 import math
@@ -188,9 +176,7 @@ def build(layout: str, events: dict[str, L.Event], seed: int | None) -> dict:
 
 # ------------------------------------------------------------------ laplab hook prototype
 def accel_course_from_json(j: dict, vehicle, track_id: str = "", run_out_m: float | None = None):
-    """Prototype of the AccelCourse.from_json hook (to be moved into apps/laplab/accel.py by its owner):
-    builds an AccelCourse from the "accel" block and the accel cones of a lab JSON. Needs apps/laplab on
-    sys.path."""
+    """An AccelCourse from the "accel" block and the accel cones of a lab JSON (needs apps/laplab on sys.path)."""
     from accel import AccelCourse
 
     P = j["projection"]

@@ -1,35 +1,11 @@
 """Sensor requirements for the FS events (Acceleration, Skidpad): sweeps of LiDAR and camera parameters through the
-existing perception pipeline, and the parametric sight-distance needs (docs/18_sensor_compute_requirements.md).
+existing perception pipeline, and the parametric sight-distance needs.
 
   pixi run python apps/laplab/sensor_req.py lidar  --out <dir> [--workers 4] [--frames 8] [--only base,vres,...]
   pixi run python apps/laplab/sensor_req.py camera --model <cone_cam.onnx> --ds <ds/*.npz> --out <dir>
-  pixi run python apps/laplab/sensor_req.py range  [--spec docs/profiles/fs_spec_example.json]
+  pixi run python apps/laplab/sensor_req.py range  [--spec <spec.json>]
   pixi run python apps/laplab/sensor_req.py conditions --out <conditions.json>       # for bench.py --conditions
-
-LiDAR (`lidar`): no game and no depth image. `cast_lidar` casts every beam of a LiDAR (any beam table, column
-  resolution, h-fov, mount, rate) against flat ground and FS cones (perception_sim cone meshes) by exact ray / cone
-  intersection, with the realism of perception_sim.emulate_lidar (range noise, range-dependent dropouts, beam
-  footprint -> mixed returns at edges) and a true rotating sweep: each column is measured from where the sensor is at
-  that column's time (constant twist), reported in the sensor frame of that moment with a per-point time, as a real
-  spinning LiDAR does. The points go through the unchanged perception_lidar.LidarConeDetector (odometry deskew with
-  a 2 % speed scale error and 0.01 rad/s yaw-rate noise, as perception_bench). Metrics per config: recall / precision
-  per range bin, position error, points per cone, and the detection ranges R90 / R50 (recall >= 0.9 / 0.5 in every
-  bin from 4 m out to there).
-  Scenes: `field` (cones scattered over 3-60 m, +-55 deg, no mutual occlusion: the sensor's own range law), `accel`
-  (the rule-book lane seen from the start line and along the run), `skid` (the skidpad seen from the staging point
-  and from the circle).
-Camera (`camera`): the camera cone detector (perception_cam, ONNX) on held-out recorded frames, degraded the way a
-  cheaper camera would see them: lower angular resolution (down- then up-sampling) and motion blur (horizontal box
-  blur). Result: recall vs the cone's pixel height in the degraded camera, which turns into the needed pixels per
-  degree for a range (`camera_need`).
-Range (`range`): the sight distance each event needs as a function of speed, latency and deceleration (closed-form,
-  parametric in the spec), see `sight_need`.
-Conditions (`conditions`): bench.py conditions that limit the perception range / h-fov / rate of the shipped
-  `lidar` table model, for the closed-loop check of the above (static / online protocol, ghost-aware mapper).
-
-Synthetic scenes have no clutter, no rain / dust and a perfect flat ground: the recall numbers are the sensor's
-geometry limit with our detector, precision is optimistic. The camera numbers come from game frames (one track,
-one light); real lenses add distortion and noise.
+Synthetic scenes have no clutter and a flat ground: recall is the sensor's geometry limit with our detector.
 """
 from __future__ import annotations
 
@@ -173,7 +149,7 @@ def veiling(r: np.ndarray, gap: float = 0.15) -> np.ndarray:
     """Mixed-return ('veiling') points of an organised scan r (rings, cols), NaN = no return: a range strictly
     between its two neighbours along the ring, more than `gap` from both. A cone hit (both
     neighbours farther) and the ground (smooth) stay. Dense sensors need this: the mixed returns behind a cone's
-    edge join its cluster and fail the footprint check (docs/18 §2.1)."""
+    edge join its cluster and fail the footprint check."""
     out = np.zeros(r.shape, bool)
     for ax in (1,):                         # along the ring only: up a column, ground ranges grow anyway
         if r.shape[ax] < 3:
@@ -401,10 +377,8 @@ def det_range(bins: list[dict], thr: float, start: float = 8.0, min_n: int = 5) 
 def staging_course(cfg: LidarCfg, event: str = "skidpad", scans: int = 10, seed: int = 0,
                    pose_err: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> dict:
     """What the car does at the start line with this LiDAR: `scans` sweeps from the staging pose of the synthetic
-    rule-book course (skidpad_std / accel_std), our detector, the ghost-aware map, the course fit (static protocol,
-    perception.CourseEstimator, the rule layout as the prior). pose_err: the car's own pose estimate is off by
-    (dx, dy, dyaw rad) (the map and the fit use it). Returns ok, the course errors (perception.CourseEstimator.errors)
-    and the map size."""
+    rule-book course, our detector, the ghost-aware map and the static course fit (the rule layout as prior), with
+    the car's pose estimate off by pose_err (dx, dy, dyaw rad). Returns ok, the course errors and the map size."""
     import perception as P
     from courses import make_course
     from driver import VehicleInfo, default_params
@@ -600,11 +574,9 @@ class SightCase:
 
 
 def sight_need(c: SightCase) -> dict:
-    """Distances (m) a sensor must see a cone at, for a car at c.speed:
-    - reactive: preview + latency travel (path from what is in view now, no map): v (t_lat + t_pre) + margin
-    - stop: the stopping distance after a cue (e.g. the end of the stop zone or an obstacle): v t_lat + v^2 / 2a
-    The map-based stack (a course fitted at the start, refitted while driving) needs neither at speed: the static
-    fit at the start line decides (closed loop, docs/18 §3)."""
+    """Distances (m) a sensor must see a cone at, for a car at c.speed: reactive = v (t_lat + t_pre) + margin (path
+    from what is in view now), stop = v t_lat + v^2 / 2a (after a cue). The map-based stack needs neither at speed:
+    the static fit at the start line decides."""
     v = c.speed
     return {"speed": v, "reactive_m": round(v * (c.latency_s + c.preview_s) + c.map_margin_m, 1),
             "stop_m": round(v * c.latency_s + v * v / (2.0 * c.decel), 1),
@@ -624,7 +596,7 @@ def range_table(speeds=(5.0, 10.0, 13.0, 15.0, 20.0, 25.0, 30.0, 35.0), latencie
 # ----------------------------------------------------------------------------------------------- bench conditions
 def bench_conditions(ranges=(6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0), fovs=(60.0, 90.0, 120.0, 180.0, 360.0),
                      rates=(2.0, 5.0, 10.0, 20.0)) -> dict:
-    """bench.py conditions on the shipped `lidar` table (64-beam hoop LiDAR + our detector, docs/17 §9.3): its range
+    """bench.py conditions on the shipped `lidar` table (64-beam hoop LiDAR + our detector): its range
     limit, h-fov and scan rate changed one at a time (base: 40 m, 120 deg, 10 Hz), online protocol, ghost mapper."""
     base = {"perc": {"base": "lidar", "range_m": 40.0, "fov_deg": 120.0, "hz": 10.0}, "protocol": "online",
             "mapper": "ghost", "look_s": 2.0}

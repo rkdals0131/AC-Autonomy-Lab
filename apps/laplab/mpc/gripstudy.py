@@ -1,19 +1,11 @@
-"""Unknown-grip start study (A4, docs/10 section 13): how should the MPC start when its grip prior is wrong?
+"""Unknown-grip start study: how should the MPC start when its grip prior is wrong?
 
-A driver starts conservative, probes, feels the limit and then pushes. This runs that question offline on DynEnv:
-the plant is a DynEnv model scaled in friction (the truth), the MPC's single-track model is fitted to a base model
-(its prior), and each (truth, layout, candidate) is a sequence of attempts as the rules give them (KSAE autonomous
-formula: skidpad 4 attempts timed start to finish, best corrected time; autocross 2; acceleration 4). The driver
-object lives across the attempts, so a candidate that carries its grip posterior learns run to run.
+The plant is a DynEnv model scaled in friction (the truth), the MPC is fitted to a base model (its prior), and each
+(truth, layout, candidate) is a sequence of attempts with one driver object, so a carried grip posterior learns
+run to run. An 'oracle' candidate plans with the true grip. Results: bridge/recordings/bench/<out>/results.json.
 
-Candidates are bench candidate specs plus parameter overrides; an 'oracle' candidate plans with the true grip.
-Results: bridge/recordings/bench/<out>/results.json (gitignored), one row per attempt; `report` prints the
-distributions (gap of the best corrected time to the oracle, first-attempt gap, cones, DNF, attempts to converge)
-over truths and layouts, split into optimistic / exact / pessimistic priors.
-
-    pixi run python apps/laplab/mpc/gripstudy.py run --out a4_grip_skid --event skid --layouts 201-203 \
+    pixi run python apps/laplab/mpc/gripstudy.py run --out grip_skid --event skid --layouts 201-203 \
         --plants v3:0.71,0.83,1,1.2,1.4 --attempts 4
-    pixi run python apps/laplab/mpc/gripstudy.py report bridge/recordings/bench/a4_grip_skid/results.json
 """
 from __future__ import annotations
 
@@ -39,10 +31,7 @@ R = "bridge/recordings"
 SKID_C = f"{R}/mpc/a2/skid_mpc.json"
 ENDU = f"{R}/mpc/a2/endu_mpc.json"
 
-# name -> (parameter overrides, probe on the first attempt); every candidate may raise its speed target up to
-# sqrt(1.6) when it believes in more grip than the model (mpc_grip_vref_max), except 'a2' (the A2 default: never)
-# every candidate and the oracle: traction control (without it a full-throttle launch below ~0.85 grip spins
-# the driven wheels, the front loses its lateral force and even the oracle leaves the course)
+# name -> (parameter overrides, probe on the first attempt); every candidate runs traction control (COMMON)
 COMMON = {"mpc_tc_slip": 0.3}
 CANDIDATES = {
     "fixed": ({"mpc_grip_tau": 0.0, "mpc_grip_vref_max": 1.6}, 0.0),
@@ -194,11 +183,9 @@ def cmd_run(a) -> int:
 
 
 def report(rows: list[dict], rel: dict | None = None) -> str:
-    """Per candidate and prior class (optimistic: the prior grip above the truth by > 5 %, pessimistic: below):
-    best corrected time over the attempts and the first attempt against the oracle on the same truth and layout,
-    cones per attempt, DNF attempts, the attempt from which the time stays within 1 % of the oracle's
-    (converged), the end-of-run grip error of the posterior mean, and the time into the run until it was sure.
-    Then the gap per prior error (one row per truth)."""
+    """Per candidate and prior class (optimistic / exact / pessimistic, 5 %): best corrected time and first attempt
+    against the oracle, cones, DNF attempts, attempts to converge (within 1 %), end grip error, time until sure.
+    Then the gap per prior error."""
     rel = rel or {}
     seqs = defaultdict(list)
     for r in rows:

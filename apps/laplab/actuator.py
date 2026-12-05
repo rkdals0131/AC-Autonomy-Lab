@@ -1,40 +1,11 @@
-"""Actuator layer: the steering motor / EPS and the pedal actuators of a real car, modelled OUTSIDE the game.
+"""Actuator layer: the steering motor / EPS and the pedal actuators of a real car, modelled outside the game.
 
-Assetto Corsa's own steering is nearly ideal (1 frame transport delay, a ~1 frame compliance lag while moving, no
-rate limit; docs/12), and so are its pedals. A real driverless car is not: the steering actuator has a transport
-delay, a 1st/2nd-order position loop, a rate limit that drops with load (aligning torque grows with speed and
-lateral force; dry-park torque at standstill), backlash and a deadband; the pedals have motor / hydraulic lag and
-rate limits. This module models that chain on the NORMALIZED commands (steer [-1, 1], throttle / brake [0, 1], the
-game's units), so the same model sits in front of the game, in front of DynEnv, inside DynEnv (an optional
-`actuator` block of the model JSON) and in the MPC's input bounds. docs/14_actuators.md.
-
-    cmd (steer, throttle, brake)  ->  Actuator.step()  ->  applied (steer, throttle, brake)  ->  plant (game / DynEnv)
-
-Steering channel (per frame, sub-stepped):
-    u_d = u_cmd delayed by round(delay_s / frame_dt) frames
-    e   = u_d - x,  deadband: e <- sign(e) max(|e| - deadzone, 0)
-    model 'none':          x <- x + e                        (only the rate limit acts)
-          'first_order':   x <- x + (1 - exp(-h / tau_s)) e
-          'second_order':  xd <- xd + h (wn^2 e - 2 zeta wn xd),  x <- x + h xd   (semi-implicit)
-    rate limit |dx/dt| <= rate_max * frac(v, ay),
-        frac = max(min_frac, table(|v|) * (1 - k_v |v| - k_ay |ay|))     (rate_derate block; no block: frac = 1)
-    |x| <= limit;  backlash (total play b): y <- clip(y, x - b/2, x + b/2);  output y.
-Pedal channels (throttle, brake): delay, first order (tau_s), rate limits rate_up / rate_down (1/s), clip [0, 1].
-Every channel starts at its first command (no start transient). Zero / absent parameters switch a stage off; an
-empty block is the identity, and Actuator.apply() then returns the command object itself (bit for bit).
-
-All banks are batched (n cars, like dynenv.State(n)); parameters may be scalars or (n,) arrays (the identification
-grid search runs one parameter set per column).
-
-Vehicle profile (`laplab-vehicle-profile/1`, JSON): {"format", "name", "notes", "frame_dt", "actuator": {"steer",
-"throttle", "brake"}, "dr": {"<channel>.<param>[.<sub>]": {"scale"|"add"|"range": [lo, hi], "log": bool}}}.
-Consumers: ActuatedDriver (bench / drive / robust candidates with act_profile=<json>), DynEnv (attach() puts the
-block into a model), mpc_limits() (ddelta_max / dfx_max for the NMPC), trim_steer_rate() (TrimDriver
-tr_steer_rate), sample_profile() (domain randomization), identify_* (real-car identification from logs).
-
-CLI:
+    cmd (steer, throttle, brake) -> Actuator.step() -> applied command -> plant (game / DynEnv)
     pixi run python apps/laplab/actuator.py show docs/profiles/fs_eps_example.json [--model <dyn model.json>]
     pixi run python apps/laplab/actuator.py ident --npz <bag npz ...> --model <dyn model.json> --out prof.json
+
+Steering: delay, deadband, none / first / second-order position loop, load-dependent rate limit, limit, backlash;
+pedals: delay, first order, rate limits. All on normalized commands, batched; an empty block is the identity.
 """
 from __future__ import annotations
 
@@ -381,15 +352,9 @@ class Actuator:
 
 # ============================================================================ the virtual actuator in a driver stack
 class ActuatedDriver:
-    """Driver wrapper: the inner driver's command goes through the profile's actuator before it reaches the plant
-    (the game or DynEnv), identically everywhere bench.driver_stack builds the candidate (bench, robust, drive.py:
-    DynEnv and the game). This is "the real car's actuator"; the plant's own (game / DynEnv model) stays as is.
-
-    The load-dependent rate uses the observation the stack receives (v = vx, ay = vx * yaw_rate): the true state in
-    the game and in noise-free conditions. The executed (post-actuator) command is what the harness records as the
-    command; the commanded one is in the log (act_cmd_steer / act_cmd_throttle / act_cmd_brake, act_rate).
-    Inner drivers (through the usual wrappers) that define set_actuator(profile) are told the profile once (the MPC
-    can take its input bounds from it). Other attributes pass through to the inner driver (est, last_seen, ...)."""
+    """Driver wrapper: the inner driver's command goes through the profile's actuator before the plant, wherever
+    bench.driver_stack builds the candidate. The rate load uses the observation (v = vx, ay = vx * yaw_rate); the
+    commanded values are logged as act_cmd_*. Inner drivers with set_actuator(profile) are told the profile once."""
 
     def __init__(self, inner, profile: dict, source: str = ""):
         self.inner = inner
@@ -583,13 +548,9 @@ def steer_slope(model_params: dict, u_range: float = 1.0) -> tuple[float, float]
 
 def mpc_limits(profile, model_params: dict, v: float = 0.0, ay: float = 0.0, u_range: float = 1.0,
                margin: float = 1.0) -> dict:
-    """Input-rate bounds for the NMPC (apps/laplab/mpc/ocp.py OcpConfig.ddelta_max / dfx_max) from a profile:
-    - ddelta_max (rad/s of the mean front wheel angle) = margin x steer rate(v, ay) x the smallest slope of the
-      model's steering map over |u| <= u_range (conservative: never more than the actuator can deliver);
-    - dfx_max (N/s of the total longitudinal tyre force) = margin x min(throttle rate x full-throttle drive force
-      at v, brake rate x full brake force), each rate the slower of up / down;
-    - the actuator's dead times in frames (to add to the MPC's own input delay) and its bandwidth.
-    None for a bound the profile does not limit (keep the solver's own value)."""
+    """Input-rate bounds for the NMPC from a profile: ddelta_max = margin x steer rate x the smallest slope of the
+    steering map; dfx_max = margin x the slower pedal rate x the full force; plus the dead times (frames) and the
+    bandwidth. None for a bound the profile does not limit."""
     from dynenv import DynModel
     b = as_block(profile)
     dt = frame_dt_of(profile if isinstance(profile, dict) else None)
@@ -660,11 +621,9 @@ def identify_channel(u_cmd, u_meas, dt: float = FRAME_DT, v=None, ay=None, mask=
                      order: int = 1, delays=range(0, 7), taus=(0.0, 0.005, 0.01, 0.02, 0.04, 0.08, 0.15),
                      wns=(8.0, 12.0, 18.0, 25.0, 35.0, 50.0, 70.0), zetas=(0.5, 0.7, 0.9, 1.1),
                      backlash=(0.0, 0.002, 0.005, 0.01), min_seg: int = 30) -> dict:
-    """Grid fit of one channel from logs: commanded vs measured (both normalized; frames at dt). Every parameter
-    set of the grid runs as one column of a bank (batched), the best RMS wins. The rate limit candidates come from
-    the data (high percentiles of the measured rate; inf = none), so a log without a saturated ramp identifies no
-    rate limit. Steering also gets a load model of the rate from the saturated segments (see identify_rate_load).
-    Returns the channel block (profile schema) and the fit diagnostics (keys starting with '_')."""
+    """Grid fit of one channel from logs (commanded vs measured, normalized), every grid set one batched column; the
+    best RMS wins. Rate limit candidates come from the data; steering also gets identify_rate_load. Returns the
+    channel block and the fit diagnostics (keys starting with '_')."""
     u_cmd, u_meas = np.asarray(u_cmd, float), np.asarray(u_meas, float)
     n = len(u_cmd)
     v = np.zeros(n) if v is None else np.asarray(v, float)

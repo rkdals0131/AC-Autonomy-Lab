@@ -1,40 +1,11 @@
 """Limit-cornering driver: curvature-level path following with yaw-rate feedback, and the front slip angle as the
 limit signal (the car is front-limited: understeer).
 
-Steering (per frame):
     kappa_des = kappa_path(s + v * tr_preview) - e_y / lam^2 - 2 zeta e_psi / lam - tr_ki * integral(e_y)
     delta     = atan(L kappa_des) + k_us * v^2 kappa_des + tr_kr * (v kappa_des - yaw_rate)
-  With the car following kappa_des, the lateral error obeys e'' + 2 zeta (v/lam) e' + (v/lam)^2 e = 0: it decays
-  over a distance of about lam metres whatever the speed. The integral removes the steady offset of running wide;
-  the error is clipped to +-`IE_BAND` before it is integrated and the integral is held for `IE_HOLD_S` after each
-  change of corner direction (no wind-up from the transients after the entry and the crossover, which in game ran
-  0.6-0.7 m wide and then overshot into the inner cones).
-  Untimed transition laps: the reference is shifted outward by tr_off0 (m) at the start of each ramp window of the
-  route (entry, crossover), fading to zero at its end, so the overshoot after a transition stays off the inner
-  cones.
-  While the front axle is past its slip cap the yaw-rate term may not add steering (more steer past the tyre peak
-  only scrubs).
 
-Speed: the path profile (a_lat, ramp/dip windows) and a speed PI, as in PathDriver, plus a cut of k_alpha m/s per
-degree of filtered front slip angle above alpha_cap. At the front limit the radius is held by the speed.
-
-Pedals at the limit (in game, bang-bang pedals at the grip limit locked the fronts under braking and then spun the
-car on full throttle):
-- friction circle: with lateral acceleration a_y the pedals get what is left, |pedal| <= sqrt(1 - (a_y/a_ref)^2)
-  (at least `PEDAL_FLOOR`), a_ref = a_lat;
-- slew limit on throttle and brake (`PEDAL_RATE` per second);
-- rear guard: rear slip angle above `rear_cap` cuts the throttle (power oversteer).
-
-Steering slew (optional): params["tr_steer_rate"] > 0 limits the steering command to that many normalized units
-per second (actuator.trim_steer_rate(profile) gives it from a vehicle profile, docs/14); 0 / absent = off, the
-command is unchanged. steer_prev is the last command it slews from: a caller that executed something else (the
-MPC falling back to trim) sets it to the executed steer before act().
-
-Learned feedforward (ilc.py): `ilc = {"s": [...], "dk": [...], "dv": [...]}` adds dk(s) to the path curvature the
-steering reads and dv(s) to the speed target. `trace` keeps (s, e_y, v, alpha_f) of every frame for the next ILC
-update.
-
-Needs Obs.slip_angle_deg (game, DynEnv); without wheel data the slip cap is inactive.
+Speed: the path profile and a PI, cut by k_alpha per degree of front slip above alpha_cap. Pedals: friction circle,
+slew limit, rear guard; optional steering slew (tr_steer_rate) and ILC feedforward (ilc.py). Needs Obs.slip_angle_deg.
 """
 from __future__ import annotations
 

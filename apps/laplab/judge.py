@@ -1,25 +1,11 @@
 """Event judge: the officials' timing system of a sim event, independent of the driving stack.
 
-    # the game (relay running, domain 43): arm it from the launcher UI or here
-    pixi run python apps/laplab/judge.py --event skidpad --track acl_proving_ground-all \
-        --vehicle data/notes/s2/game_sensors.json
-    ros2 topic pub --once /ac/event/select std_msgs/msg/String \
-        "{data: '{\"event\": \"skidpad\", \"track\": \"acl_proving_ground-all\", \"driver\": \"manual\"}'}"
+    pixi run python apps/laplab/judge.py --event skidpad --track acl_proving_ground-all --vehicle <sensors.json>
 
-It sees only the game's ground truth (/ac/ground_truth/ego/odom, /ac/ground_truth/cones) and the track layout
-(tracks/<id>.json), never the stack's topics, so it times any driver: the real-car stack, drive.py or a person.
-Timing, cone hits and the stop check are the courses' own (skidpad.SkidpadTimer / SkidpadCourse.stop_check,
-accel.AccelTimer), by import: the judge adds the run's life cycle around them (staging, start, phases, reset,
-standstill, log). docs/19_event_judge.md has the rules it applies and the topic schema (laplab-event/1).
-
-Selection: std_msgs/String JSON on /ac/event/select (reliable; volatile or transient local), e.g.
-    {"event": "skidpad" | "acceleration" | "none", "track": "acl_proving_ground-all", "driver": "stack" | "manual",
-     "scoring": "ksae"}                       (scoring: skidpad only, SkidpadCourse.SCORINGS, default ksae)
-The same selection again while a run is in progress changes nothing; any other selection (or the same one after a
-finished / DNF run) re-arms: phase staging, a new run_id.
-
-Output: /ac/event/state, std_msgs/String JSON (reliable + transient local, depth 1: the last state is latched), at
-10 Hz and at once on every phase change. Log: one JSON line per finished or DNF run in data/events/<date>.jsonl.
+Reads only the game's ground truth and the track layout, so it times any driver. Timing, cone hits and the stop
+check are the courses' own (skidpad, accel); the judge adds the run's life cycle. Selection: JSON on /ac/event/select
+{"event", "track", "driver", "scoring"}; output: /ac/event/state (latched, 10 Hz and on change); log: one JSON line
+per finished or DNF run in data/events/<date>.jsonl.
 """
 from __future__ import annotations
 

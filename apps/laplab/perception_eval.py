@@ -1,19 +1,9 @@
-"""Detector evaluation against GT cones and the fitted error model (range / bearing table).
+"""Detector evaluation against GT cones and the fitted error model (range / bearing table, laplab-perc-table/1).
 
-Per frame: `match(det_xy, gt_xy, gate)` (greedy nearest pairs within the gate), then `FrameEval.add(...)` collects
-one row per GT cone (range, bearing, visible fraction, detected?, range / bearing error, colour) and one row per
-detection (range, true / false positive). `summary(...)` bins them by range; `fit_table(...)` turns them into the
-error model:
-
-    laplab-perc-table/1 = {range_edges, bearing_edges, p_det[r][b] (of ALL GT cones in the field of view: occlusion
-    included, as perception.py has no occlusion model), p_det_vis[r][b] (of the cones at least half visible),
-    range_bias[r], range_sigma[r], bearing_bias_deg[r], bearing_sigma_deg[r], p_colour_err[r], fp_per_frame[r],
-    sensor_x_m, fov_deg, range_m, hz, n_frames, source}
-
-`TableNoise` draws detections from such a table (perception.py's ConeDetector delegates to it when its PercNoise
-carries a table: `perc_noise("table:<file>")`). `preset_from_table` fits the relay's parametric cone_detector
-block (bridge/presets sensors.cone_detector) to the same table.
-Values fitted from game data stay out of git (bridge/recordings/perception/ or D:).
+Per frame `match` pairs detections with GT cones and `FrameEval.add` collects one row per GT cone and per detection;
+`summary` bins them by range, `fit_table` turns them into the error table (p_det of all GT cones in view, occlusion
+included; biases, sigmas, colour error, false positives per range bin). `TableNoise` draws detections from a table,
+`preset_from_table` fits the relay's cone_detector block to it. Tables fitted from game data stay out of git.
 """
 from __future__ import annotations
 
@@ -253,13 +243,9 @@ def fit_ghosts(G: np.ndarray, D: np.ndarray, r_edges=RANGE_EDGES) -> dict:
 
 
 def fit_temporal(ev: FrameEval, t: dict, lags=(1, 2, 5, 10, 20)) -> dict:
-    """Time correlation of the errors of each GT cone over the frames it is in view (rows need gt_id and t).
-
-    Model (one step = 1/hz): normalised range / bearing residuals z = (e - bias(r)) / sigma(r) follow AR(1),
-    z_k = rho z_{k-1} + sqrt(1 - rho^2) xi; detection and colour error are two-state chains with the table's
-    marginal p and persistence kappa, P(x_k = 1 | x_{k-1}) = p + kappa (x_{k-1} - p). rho, kappa are fitted from
-    consecutive steps (kappa by regression of (x_k - p) on (x_{k-1} - p)); the correlation at longer lags is kept
-    to check the AR(1) decay (rho^lag)."""
+    """Time correlation of each GT cone's errors over the frames it is in view (rows need gt_id and t): AR(1)
+    normalised range / bearing residuals (rho) and two-state detection / colour chains with persistence kappa,
+    P(x_k = 1 | x_{k-1}) = p + kappa (x_{k-1} - p), fitted from consecutive steps of 1/hz."""
     G, _ = ev.arrays()
     out = {"step_s": 1.0 / float(t.get("hz", 10.0)), "n_pairs": 0}
     if len(G) == 0 or G.shape[1] < 12 or not (G[:, 10] >= 0).any():
@@ -344,12 +330,9 @@ def load_table(path) -> dict:
 
 
 class TableNoise:
-    """Draws noisy detections from GT cones with a fitted table (perception.py ConeDetector delegates here).
-
-    With the table's "temporal" block (fit_temporal) and cone ids passed to draw(), each cone keeps its state from
-    call to call (one call = one step of 1/hz): AR(1) range / bearing residuals, a persistent detection state and
-    a persistent colour error (the same wrong colour while it lasts). Without ids or the block every draw is
-    independent (the optimistic case: averaging over frames removes the noise)."""
+    """Draws noisy detections from GT cones with a fitted table (perception.py ConeDetector delegates here). With the
+    table's "temporal" block and cone ids passed to draw(), each cone keeps its AR(1) residuals, detection state and
+    colour error from call to call (one call = one step of 1/hz); otherwise every draw is independent."""
 
     def __init__(self, table: dict, scale: float = 1.0, temporal: bool = True):
         self.t, self.k = table, scale

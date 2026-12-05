@@ -1,20 +1,12 @@
 """The launcher's ROS side: one rclpy node in its own thread (own context), its data to the UI through Qt signals.
 
-Reads: /ac/event/state (the judge, JSON), /ac/as/state (the stack's AS node), /ac/vehicle/state (game liveness,
-rate, track, car, speed), /ac/sensors/config (relay preset, sensor variant, L20), /ac/drive/state and
-/ac/drive/command (who drives, the stack's last steering). Writes: /ac/event/select (latched JSON for the judge).
-
-Emergency stop (emergency_stop(), like a RES; everything below runs in the ROS thread, woken by a guard condition):
-  1. the AS node, when it is in CHECK / READY / DRIVING: AsCarSignals with emergency_stop on /ac/as/car (50 Hz for
-     3 s), as the car's RES would; it goes to EMERGENCY (latched) and the stack's driver brakes and disarms.
-  2. the drive: DriveControl arm for the owner 'launcher_estop' -> a new epoch, so the relay drops every command of
-     the stack's epoch, then zero throttle + full brake (the stack's last steering held) at 50 Hz from the arm
-     answer on, until the car stands for 0.3 s (or 8 s), then DriveControl disarm. In the game a plain disarm would
-     hand the car back to the idle player inputs (it rolls on): the takeover is what gets a brake command to the car
-     within 0.1 s of the click.
-  3. the report (click -> first brake command, -> AS EMERGENCY, -> standstill, disarmed) on the estop signal; the
-     window then stops its launched processes (Ctrl+C first).
+Reads /ac/event/state, /ac/as/state, /ac/vehicle/state, /ac/sensors/config, /ac/drive/state and /ac/drive/command;
+writes /ac/event/select. emergency_stop(), like a RES: AsCarSignals with emergency_stop to the AS node, then a
+DriveControl arm for 'launcher_estop' (a new epoch: the relay drops the stack's commands) with full brake until the
+car stands, then disarm; the report goes out on the estop signal.
 """
+# EXT(AC): a plain disarm hands the car back to the idle player inputs and it rolls on; the takeover is what gets a
+# brake command to the car within 0.1 s of the click.
 from __future__ import annotations
 
 import collections

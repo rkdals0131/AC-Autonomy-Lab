@@ -2,22 +2,11 @@
 
   pixi run python apps/laplab/lidar_shadow.py live \
       --sources deskew=/ac/perception/lidar_cones,raw=/ac/perception/lidar_cones_raw,virtual=/ac/sensing/cones \
-      [--lidar L20] [--viz deskew] [--out data/notes/l2/shadow.jsonl] [--seconds 0]
-  pixi run python apps/laplab/lidar_shadow.py summarize data/notes/l2/shadow.jsonl
+      [--lidar L20] [--viz deskew] [--out <shadow.jsonl>] [--seconds 0]
+  pixi run python apps/laplab/lidar_shadow.py summarize <shadow.jsonl>
 
-live: every ConeArray of every source (base_link, its stamp) is matched to the GT cones (/ac/ground_truth/cones)
-seen from the GT pose at that stamp (/ac/ground_truth/ego/odom, interpolated): a GT cone is "in view" when it is
-within --max-range of the LiDAR and within its sector (--az, deg either side of its x axis; default the common
-sector of the LiDAR and the virtual detector), a detection matches the nearest unmatched GT cone within --gate
-(0.5 m); its position error is kept up to 1.5 m (an undeskewed sweep can be off by more than the gate). One JSON
-row per GT cone in view and per detection (source, stamp, speed, yaw rate, range, azimuth, matched, error) goes to
---out; the summary (recall and false positives by range, position error, latency, split into Accel = straight
-and fast, Skidpad ring = |yaw rate| > 0.6 rad/s) is printed and written next to it at exit.
-Latency: from the LiDAR's last column (the deskewed stamp; the raw stamp + the sector's last column time from
-/ac/sensors/config) to the cones' arrival, on the sim clock (newest GT odom stamp at arrival). For the virtual
-detector it is its stamp (capture) to arrival.
-Visualisation: /ac/viz/lidar/gt_cones (MarkerArray, base_link, at the stamp of each --viz source message): the GT
-cones in view as translucent green cylinders.
+live: each source's cones matched to the GT cones in view (--max-range, --az, --gate) at the message stamp; one JSON
+row per GT cone and detection to --out; recall, false positives, position error and latency printed at exit.
 """
 from __future__ import annotations
 

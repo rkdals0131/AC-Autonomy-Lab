@@ -2,12 +2,9 @@
 
   pixi run python tools/trackgen/validate.py tools/trackgen/build/acl_proving_ground [--tracks-dir tracks]
 
-Checks per layout: models_<layout>.ini references, kn5 structure (node tree, mesh buffers, materials,
-textures), the AC_ dummies practice needs (AC_PIT_n, AC_START_n, AC_HOTLAP_START_0, AC_TIME_0_L/R) and that
-each one stands over the physics mesh, physics mesh names against the surfaces.ini keys, triangle winding
-against the vertex normals, data/map.ini, map.png and ui files, and that the visible cones in the kn5 match
-the cones of the lab JSON (tracks/<folder>-<layout>.json) to the centimetre.
-Exit code 0 when there are no errors (warnings are printed but allowed).
+Checks per layout: models_<layout>.ini, kn5 structure, the AC_ dummies over the physics mesh, physics mesh names
+against surfaces.ini, triangle winding, map and ui files, and the visible cones against the lab JSON to the
+centimetre. Exit code 0 when there are no errors (warnings are allowed).
 """
 from __future__ import annotations
 

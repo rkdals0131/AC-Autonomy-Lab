@@ -3,20 +3,8 @@
   pixi run python apps/laplab/dynres.py --model bridge/recordings/models/<car>_v2.json <a.npz> ... \
       --holdout <c.npz> -o bridge/recordings/models/<car>_v2_res.npz [--device cpu|cuda] [--threads 2]
 
-The residual (dynenv.ResidualMLP, numpy inference in the simulation) adds d(vx_dot, vy_dot, r_dot) in every
-sub-step on top of the structured model. Inputs: vx, vy, r, applied front wheel angle, throttle, brake, axle slip
-angles and slip ratios, filtered ax / ay (dynenv.RES_FEATURES). Bounds: cap * tanh (cap = 15 % of the channel's
-max acceleration in the data), fade to zero outside the training-support box and at standstill, exact left/right
-mirror symmetry (the network is symmetrized, which is mirror augmentation built in).
-
-Training (torch port of DynModel.frame / substep, TorchDyn, same equations; tests check parity):
-  1. one-frame targets: from logged states (every training frame), one frame with the logged commands; loss on
-     the velocity change of that frame (frame-level targets, physics in the loop so the features are the model's);
-  2. unrolled fine-tune: 1-1.5 s open-loop rollouts with the recorded commands from many starts, loss on yaw rate,
-     vy, vx and lateral position (dynfit.rollout_loss weights), plus a small penalty on the correction itself.
-Writes the residual .npz (format laplab-dynres/1) and a model JSON next to it that points to it
-(<output stem>.json, format /2; dynenv.load_params resolves the relative file). Both stay under
-bridge/recordings/models/ (git-ignored: fitted to game data).
+Trains dynenv.ResidualMLP through a torch port of the dynamics (TorchDyn): one-frame targets, then an unrolled
+fine-tune on open-loop rollouts. Writes the residual .npz and a model JSON pointing to it (gitignored folder).
 """
 from __future__ import annotations
 

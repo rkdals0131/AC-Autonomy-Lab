@@ -1,34 +1,11 @@
-"""Imitation data in DynEnv with domain randomization (docs/11_imitation.md): a teacher drives (BC) or the student /
-a beta-mixture drives with the teacher labelling in shadow (DAgger). Observations always come from the estimator
-(contract ac-drive-policy, docs/09): DatasetRecorder runs its own estimator on what the car sensed and commits the
-EXECUTED command, exactly as at deployment.
+"""Imitation data in DynEnv with domain randomization: a teacher drives (BC) or the student / a beta-mixture drives
+with the teacher labelling in shadow (DAgger). Observations come from the estimator, which commits the EXECUTED command.
 
-  # BC data: the trim teacher (set C) on the KSAE skidpad, 200 randomized episodes
-  pixi run python apps/laplab/policy/collect.py --name skid_bc0 --episodes 200 \
-      --teacher "name=C,driver=trim,params=bridge/recordings/imitation/teacher_C_dynrob.json,transitions=clothoid"
-  # DAgger data: the student drives (beta 0: never the teacher), the teacher labels in shadow
+  pixi run python apps/laplab/policy/collect.py --name skid_bc0 --episodes 200 --teacher "name=C,driver=trim,..."
   pixi run python apps/laplab/policy/collect.py --name skid_dg1 --episodes 120 --student <x.onnx> --beta 0 ...
 
-Teacher: any bench.py candidate spec (bench.driver_stack), so the NMPC teacher is a config change:
-  --teacher "name=mpc,driver=mpc.driver:make,est=st,params=<mpc.json>"
-By default the teacher sees the TRUE state (privileged; --teacher-obs seen: what the car sensed, through its own
-est= if any). Its estimator (if any) is committed with the executed command.
-
-Teacher state in shadow (DAgger): a stateful teacher (trim: pedal slew state, integrators, slip filters) that only
-labels sees the student's trajectory with its own memory. Trajectory-driven state (integrals of the path error,
-slip filters, speed PI) follows the executed trajectory anyway. --sync own (default) leaves the teacher's actuator
-memory as its own commands made it; --sync exec sets it to the executed command every frame (trim: the slewed
-throttle / brake; a driver may define sync_executed(cmd) instead). With trim, exec anchors the long label to the
-student's own pedal (one slew step away) and the student drifts slower over the iterations; own gave the better
-closed loop (docs/11 section 7). --twin runs a second teacher with the other sync mode and reports how far the two
-label sets differ (label_rmse_twin).
-
-Domain randomization per episode (sample_specs): model (v0 / v1 / ...), front and rear tyre friction, actuator
-delay +0/+1 frame, start pose, a sensing condition from bench.CONDITIONS (localization noise / latency; the
-teacher keeps the wheel signals). Seeds of the training data start at 10000 (bench evaluation seeds are small).
-
-Output: bridge/recordings/datasets/<name>/ (one shard per episode, dataset.json, episodes.jsonl). Never in git.
-Resources: while the game lock is held by a live process, at most 2 workers (below-normal priority).
+Teacher: any bench.py candidate spec, privileged (TRUE state) unless --teacher-obs seen. --sync own|exec: the shadow
+teacher's actuator memory follows its own or the executed commands. Output: bridge/recordings/datasets/<name>/.
 """
 from __future__ import annotations
 
@@ -56,8 +33,8 @@ from policy.dataset import DatasetRecorder, DatasetWriter, index_dataset  # noqa
 
 DATASETS = REPO / "bridge" / "recordings" / "datasets"
 MODELS = {k: f"bridge/recordings/models/ucm_2016_dyn_{k}.json" for k in ("v0", "v1", "v2", "v3", "v3c")}
-# v3 / v3c: the game's tyres cold / warm (+10-18 % peak mu between sessions, docs/12 section 7-9): randomize grip across
-# that range with --models v3,v3c (and --grip) rather than the bench's x0.95 / x1.05.
+# v3 / v3c: the game's tyres cold / warm (peak mu differs between sessions): randomize grip across that range with
+# --models v3,v3c (and --grip) rather than the bench's x0.95 / x1.05.
 DEFAULT_TEACHER = ("name=C,driver=trim,params=bridge/recordings/imitation/teacher_C_dynrob.json,"
                    "transitions=clothoid")
 DEFAULT_EVENT = "skidpad:acl_proving_ground-all:ksae"
@@ -211,11 +188,9 @@ def _unwrap(d):
 
 
 def sync_state(driver, cmd) -> bool:
-    """Make a teacher's actuator memory follow the executed command: driver.sync_executed(cmd) if it has one,
-    else the innermost driver's commit_executed(cmd) (MpcDriver: x0's steering and Fx start from the command
-    the car really got), else the trim driver's slewed pedal state (thr, brk). Returns whether anything was
-    synced. (An EstimatedDriver's commit_executed only commits its estimator: that is done for every
-    external_commit teacher in either mode.)"""
+    """Make a teacher's actuator memory follow the executed command: driver.sync_executed(cmd) if it has one, else
+    the innermost driver's commit_executed(cmd) (MpcDriver: x0's steering and Fx), else the trim driver's slewed
+    pedal state. Returns whether anything was synced."""
     d = _unwrap(driver)
     for name in ("sync_executed", "commit_executed"):
         f = getattr(d, name, None)
@@ -229,13 +204,10 @@ def sync_state(driver, cmd) -> bool:
 
 
 class ImitationDriver:
-    """The teacher and (optionally) the student see the same frame; one of them drives.
-
-    beta: probability that the teacher drives a segment of `hold` frames (1: BC, 0: the student only). The
-    command that was sent is committed to every external-commit estimator (student, teacher's own est=).
-    shadow_cmds = {"teacher": ..., "student": ..., "teacher_twin": ...} for the DatasetRecorder (teacher=
-    "teacher"). dart: (steer std, long std) of AR(1) noise added to the TEACHER's executed command (labels stay
-    clean). After the scored part the teacher brings the car to a stop."""
+    """The teacher and optionally the student see the same frame; one of them drives. beta: probability that the
+    teacher drives a segment of `hold` frames (1: BC, 0: the student only); the sent command is committed to every
+    external-commit estimator. dart: (steer std, long std) AR(1) noise on the TEACHER's executed command (labels
+    stay clean). After the scored part the teacher stops the car."""
 
     def __init__(self, teacher, student=None, tap: TrueTap | None = None, beta: float = 1.0, hold: int = 30,
                  rng=None, sync: str = "own", teacher_obs: str = "true", twin=None, dart=(0.0, 0.0),
@@ -385,7 +357,7 @@ def student_spec(onnx: str, teacher_spec, est: str = "st", name: str = "student"
     try:
         from policy.features import X_CONTRACT
         if C.read_onnx_metadata(resolve(onnx)).get("contract") == X_CONTRACT:
-            drv = "policy.features:make"           # experimental extra-input student (docs/11 section 8)
+            drv = "policy.features:make"           # experimental extra-input student
     except (OSError, ValueError, ImportError):
         pass
     s = f"name={name},driver={drv},est={est},model={resolve(onnx)}"
@@ -404,10 +376,7 @@ def act_pick(seed: int, frac: float) -> bool:
 
 
 def dart_for(job: dict, actuated: bool) -> tuple:
-    """The DART noise of an episode; job['dart_act'] False: none in actuator-DR episodes. On by default since A4's
-    mpc_exec_band (0bae7bc): before it the MPC teacher planned from the noisy executed steering, integrated the
-    noise into a random walk at the example EPS's rate limit and lost the car (4 of 4 off course at 0.02); with it
-    0 of 8 (docs/11 section 11.8)."""
+    """The DART noise of an episode; job['dart_act'] False: none in actuator-DR episodes."""
     d = tuple(float(x) for x in job.get("dart", (0.0, 0.0)))
     return d if (not actuated or job.get("dart_act", True)) else (0.0, 0.0)
 
@@ -433,7 +402,7 @@ def run_job(job: dict) -> dict:
     r_env, r_mix, r_act = (np.random.default_rng(s) for s in ss.spawn(3))
     act_draw = None
     if job.get("act_profile"):
-        # actuator-dynamics DR (docs/14): one draw of the vehicle profile's dr ranges, in the plant (DynEnv)
+        # actuator-dynamics DR: one draw of the vehicle profile's dr ranges, in the plant (DynEnv)
         import actuator
         prof = actuator.sample_profile(actuator.load_profile(job["act_profile"]), r_act)
         act_draw = prof.get("sampled_from", {}).get("draw")
@@ -452,8 +421,7 @@ def run_job(job: dict) -> dict:
 
     tc = bench.as_candidate(teacher_for(job["teacher"], sp.event))
     if act_draw is not None and tc.estimator and tc.est_delay is None:
-        # privileged teacher: its estimator predicts over the drawn actuator's dead time too (A4: est_delay 2 for
-        # the example EPS = 1 frame of the plant + the actuator's)
+        # privileged teacher: its estimator predicts over the drawn actuator's dead time too
         from dataclasses import replace as _replace
         tc = _replace(tc, est_delay=1 + int(act_info["steer_delay_frames"]))
     tpar = {**default_params(), **tc.params}
@@ -461,7 +429,7 @@ def run_job(job: dict) -> dict:
     tpath = course.path(tpar)
     teacher, _ = bench.driver_stack(tc, tpath, veh, tpar, course, base, external_commit=True)
     if act_draw is not None:
-        # the teacher knows the drawn actuator (MPC: input-rate bounds, lag state, trim fallback slew; docs/14)
+        # the teacher knows the drawn actuator (MPC: input-rate bounds, lag state, trim fallback slew)
         import actuator
         actuator.notify_actuator(teacher, prof)
     twin = None

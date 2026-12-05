@@ -2,52 +2,10 @@
 
     est = StateEstimator(vehicle, model_params, estimator_config("st+filt"))
     drv = EstimatedDriver(inner_driver, est)        # any driver with reset() / act(obs) -> Command
-    # or, inside an MPC / a learned policy:
-    seen = est.update(obs)          # compensated Obs for this frame
-    cmd = policy(seen); est.commit(cmd)
-    traj = est.rollout_from_now(future_cmds)        # model rollout for an MPC horizon
+    seen = est.update(obs); est.commit(cmd)         # or inside an MPC / a learned policy
 
-What a real stack gets is old and noisy: the pose estimate is `latency` old when the controller reads it, and the
-command it sends now is applied `delay_frames` later (DynEnv: steering.delay_frames, powertrain.delay_frames; the
-game: whatever the pipeline adds). The controller should therefore act on the state at the time its command takes
-effect. With the measurement from frame m = n - a (a = age in frames) and the commands already sent, the state at
-frame n + d_steer is predicted by rolling a vehicle model forward, step k applying the commands sent at k - d:
-
-    obs_m --(cmd_{m-d}, ..., cmd_{n-1})--> state at n + d   (the frame where the command sent now is applied)
-
-None of those commands is unknown: everything up to cmd_{n-1} has been sent. With d = 0 and a = 0 this is the
-identity.
-
-Measurement age: from Obs.stamp (the time the state was measured; noise.NoisyEnv sets it, a ROS stack has the
-header stamp) or, without it, a configured latency; then a measurement that repeats the previous one exactly
-while moving (held through a dropout) counts as one frame older.
-
-Prediction models (`model`):
-- none: no prediction (pass-through; slip angles can still be filled in);
-- kin: constant body velocities and yaw rate (CTRV), ignores the commands - the baseline;
-- st: single-track kinematics (one slip angle per axle) with the fitted tyres of the DynEnv model JSON: per-wheel
-  loads (regressed load transfer) and Magic Formula lateral forces with load sensitivity, the track-width yaw
-  moment of unequal wheel forces, longitudinal force from the powertrain / brake maps (quasi-static, no wheel-spin
-  state), friction ellipse; steering through the fitted steering polynomial;
-- dt: the full double-track DynModel (the plant itself in DynEnv: an upper bound that a real car never has; slow).
-
-Unmeasured signals: front/rear slip angles (single-track kinematics from the predicted state and the steering
-that is applied then; generalizes noise.py's slip_est) and, with vy='model', the lateral velocity from a lateral
-force observer (vy integrated with the single-track forces, vx and the yaw rate pinned to their measurements).
-
-Filter (optional, `filt`): a complementary filter on the pose. Between measurements the pose is dead-reckoned
-with the measured body velocities and yaw rate, then pulled toward the measured pose with gain 1 - exp(-dt/tau).
-That removes most of the WHITE pose noise; a slowly drifting or constant BIAS of the pose is not observable from
-these signals (velocities say nothing about absolute position) and passes through unchanged - it needs another
-sensor (cone map matching, GNSS).
-
-The estimator is frame based (fixed dt, the model's sim dt; 60 Hz) like DynEnv. A game or ROS stack with jittery
-frames would need time-stamped command histories instead.
-
-CLI: prediction error vs horizon (no game; a recorded DynEnv run):
-  pixi run python apps/laplab/estimator.py --dyn-model bridge/recordings/models/ucm_2016_dyn_v0.json \
-      --track FSK-2026-Skidpad --driver trim --scoring ksae --transitions clothoid \
-      --params bridge/recordings/laptune/ksae_cl1/best.json
+The measurement of frame n - age is rolled forward with the commands already sent to frame n + d_steer, where the
+command sent now takes effect. Models: none | kin (CTRV) | st (single-track, fitted tyres) | dt (the DynEnv plant).
 """
 from __future__ import annotations
 
@@ -125,14 +83,8 @@ class EstimatorConfig:
 
 
 def estimator_config(spec) -> EstimatorConfig | None:
-    """None / '' / 'none' -> None (no estimator). A dict of EstimatorConfig fields, an EstimatorConfig, or tokens
-    joined by '+': a model (none, kin, st, dt) and options
-      filt | filt=<tau s>   complementary pose filter (default tau 0.15 s)
-      vymodel               lateral velocity from the force observer instead of the measurement
-      slipmodel | noslip    always replace / never fill in slip angles
-      nolat | noact         do not compensate the measurement age / the actuator dead time
-      lat=<s>               assume this latency instead of the stamps
-      act=<frames>          assume this actuator dead time (steering and pedals)
+    """None / '' / 'none' -> None. A dict of EstimatorConfig fields, an EstimatorConfig, or '+'-joined tokens: a
+    model (none, kin, st, dt) and filt[=tau], vymodel, slipmodel | noslip, nolat | noact, lat=<s>, act=<frames>,
     e.g. 'st', 'st+filt', 'kin+noact', 'none+slipmodel'."""
     if spec is None or isinstance(spec, EstimatorConfig):
         return spec
@@ -313,10 +265,8 @@ class SingleTrackModel:
         s.psi = wrap(s.psi)
 
     def body_forces(self, s: VState, delta: float, fx_f: float, fx_r: float) -> tuple[float, float, float]:
-        """Body-frame force and yaw moment. One slip angle per axle (single-track kinematics) but per-wheel loads
-        and forces: the steered front wheels carry very different loads at the limit, and the body-x component of
-        their lateral force (F_y sin delta) times the half track is a yaw moment of ~200 Nm that a pure bicycle
-        model misses (it biases the predicted yaw rate by ~1 deg/s per frame)."""
+        """Body-frame force and yaw moment: one slip angle per axle but per-wheel loads and forces, so the yaw
+        moment of unequal front wheel forces (F_y sin delta x half track) is kept."""
         fz = self.loads(s)
         vx = max(s.vx, 0.5)
         cd, sd = math.cos(delta), math.sin(delta)
@@ -431,9 +381,8 @@ HOLD = (0.0, 0.0, 1.0)    # what DynEnv applies before the first command arrives
 
 
 class StateEstimator:
-    """Driver-agnostic estimator. Per frame: update(obs) -> compensated Obs, then commit(cmd) with the command
-    that was sent. vehicle: VehicleInfo; params: DynEnv model JSON dict (nominal; None = synthetic defaults for
-    st/dt, geometry from the VehicleInfo)."""
+    """Driver-agnostic estimator. Per frame: update(obs) -> compensated Obs, then commit(cmd) with the sent
+    command. params: DynEnv model JSON dict (nominal; None = synthetic defaults)."""
 
     def __init__(self, vehicle: VehicleInfo, params: dict | None = None, cfg: EstimatorConfig | None = None):
         self.cfg = cfg = cfg or EstimatorConfig()
@@ -609,14 +558,9 @@ class StateEstimator:
 
 
 class EstimatedDriver:
-    """Driver wrapper: the inner driver sees the estimator's output instead of the raw observation.
-
-    By default act() commits the inner driver's own command to the estimator (it is the command that gets
-    executed). A shadow driver's command is NOT executed: with external_commit=True act() leaves the commit to
-    the caller, which calls commit_executed(cmd) with the command that was actually sent (drive.py does this),
-    so the estimator's command history matches what the car did. commit_executed is also forwarded to an inner
-    driver that has its own (e.g. mpc.driver.MpcDriver with an internal estimator): it then plans from the command
-    that was really executed, not its own. last_seen: the estimate of the last act()."""
+    """Driver wrapper: the inner driver sees the estimator's output instead of the raw observation. act() commits
+    the inner driver's command; with external_commit=True the caller commits the executed one (commit_executed,
+    also forwarded to an inner driver that has it). last_seen: the estimate of the last act()."""
 
     def __init__(self, inner, estimator: StateEstimator, external_commit: bool = False):
         self.inner, self.est = inner, estimator
@@ -686,9 +630,8 @@ def record_run(env, driver, timer, start, max_frames: int = 6000) -> tuple[list[
 def prediction_errors(true_obs: list[Obs], cmds: list[Command], vehicle: VehicleInfo, params: dict | None,
                       models=("none", "kin", "st", "dt"), horizons=(1, 2, 3, 4, 6, 8, 10), inputs: list[Obs] | None =
                       None, min_vx: float = 5.0, stride: int = 3) -> dict:
-    """Open-loop prediction error vs horizon: from (inputs or the true) obs at frame m, predict frame m + h with the
-    commands that were sent, compare with the true obs. Returns {model: {h: {pos_m, yaw_deg, vy, r_dps,
-    alpha_f_deg}}} (RMS over the frames with vx > min_vx)."""
+    """Open-loop prediction error vs horizon: from obs at frame m, predict frame m + h with the sent commands.
+    Returns {model: {h: {pos_m, yaw_deg, vy, r_dps, alpha_f_deg}}} (RMS over the frames with vx > min_vx)."""
     inputs = inputs or true_obs
     out: dict = {}
     hmax = max(horizons)

@@ -3,28 +3,9 @@
     st = fit_st(dyn_params)          # StParams (+ st.fit: fit quality report)
     xdot = st_rhs(x, u, st.as_dict(), kappa, NP)     # numpy; the OCP builds the same expressions with casadi
 
-State x = [s, n, mu, vx, vy, r, delta, Fx] (Frenet: arc length, lateral offset + left, heading error; body
-velocities and yaw rate at the centre of gravity; mean front wheel angle; total longitudinal tyre force demand),
-input u = [delta_dot, Fx_dot].
-
-Model (one expression set, `st_terms`, evaluated with numpy or casadi):
-- axle loads: Fz = fz0 + k_ax * ax + k_v2 * vx^2 with ax = (Fx - drag) / m (the axle sums of the DynEnv load
-  regression; no lateral transfer at axle level);
-- axle lateral force: Magic Formula shape of the normalized slip alpha / alpha_pk with peak
-  D = mu_y Fz (Fz / fz_ref)^(ls_y - 1) (1 - k_lt (ay / g)^2) (1 + k_vy vx^2) - k_lt stands for what lateral load
-  transfer costs an axle (ay = vx r), k_vy for the speed-dependent lateral grip of DynEnv format /2 (0 without it);
-- longitudinal: Fx is split front/rear with a drive share (Fx > 0) or a brake share (Fx < 0), blended smoothly;
-  the lateral force shrinks with the longitudinal use of the axle, Fy = Fy0 sqrt(1 - (Fx_axle / Dx)^2) (friction
-  ellipse, Dx = mu_x Fz (Fz / fz_ref)^(ls_x - 1));
-- drag c_drag vx^2 + rolling resistance.
-
-Distillation (`fit_st`): synthetic manoeuvres (steering ramps at constant speed, steps, sines, braking and full
-throttle in a turn, straight-line acceleration and braking) are driven open/closed loop in the DynEnv double-track
-model itself (no game data). Per frame the body lateral force and yaw moment are split into the two axle forces
-the single-track equations need (so the track-width yaw moments of unequal wheel forces end up in the effective
-axle curves), and the axle tyre parameters are least-squares fitted to them. Validation: the same manoeuvres
-re-simulated with the fitted single-track model (steady state: lateral acceleration vs steering and the limit
-per speed; transients: 1 s open-loop replays from double-track states with the same inputs).
+x = [s, n, mu, vx, vy, r, delta, Fx] (Frenet, body velocities at the CG, mean front wheel angle, total Fx demand),
+u = [delta_dot, Fx_dot]. Axle Magic Formula tyres with friction ellipses; fit_st fits them to the DynEnv model's
+axle forces on synthetic manoeuvres (no game data).
 """
 from __future__ import annotations
 
@@ -91,9 +72,8 @@ def mf(M, s, B, C, E):
 def st_terms(x, u, P, kappa, M=NP) -> dict:
     """All model terms. x, u: indexable (8,) / (2,) (numpy arrays of any trailing batch shape, or casadi);
     P: name -> value (floats or casadi symbols); kappa: path curvature at s (+ left).
-    Steering lag (A4, the OCP): with "w_lag" in P, x has a 9th state delta_a, the actual wheel angle, which follows
-    the commanded delta at rate k_lag (1 / time constant); the tyres see delta + w_lag (delta_a - delta), so
-    w_lag = 0 is the model without the lag (delta_a then only integrates, unused)."""
+    P: name -> value (floats or casadi symbols); kappa: path curvature at s (+ left). With "w_lag" in P, x has a
+    9th state delta_a (actual wheel angle, rate k_lag); the tyres see delta + w_lag (delta_a - delta)."""
     s, n, mu, vx, vy, r, delta_cmd, Fx = (x[i] for i in range(8))
     lag = "w_lag" in P
     delta = delta_cmd + P["w_lag"] * (x[8] - delta_cmd) if lag else delta_cmd
@@ -103,9 +83,8 @@ def st_terms(x, u, P, kappa, M=NP) -> dict:
     ax = (Fx - drag) / m
     sat = "w_fxsat" in P
     if sat:
-        # friction-limited longitudinal force (recovery, docs/10 section 15): the demand Fx is not what the tyres
-        # can give. The acceleration that moves the load is capped at the static friction of the car and each
-        # axle's force at its friction (below); weight w_fxsat (0 = the demand as before, the same expressions)
+        # friction-limited longitudinal force (weight w_fxsat; 0 = the demand Fx): the load-moving acceleration is
+        # capped at the car's static friction and each axle's force at its friction
         ax_lim = (P["mu_x_f"] * P["fz0_f"] + P["mu_x_r"] * P["fz0_r"]) / m
         ax = ax + P["w_fxsat"] * (ax_lim * softclip(M, ax / ax_lim) - ax)
     fzf = smax(M, P["fz0_f"] + P["kax_f"] * ax + P["kv2_f"] * vx * vx, 0.1 * P["fz0_f"], 20.0)
@@ -134,8 +113,7 @@ def st_terms(x, u, P, kappa, M=NP) -> dict:
         red = M.sqrt(smax(M, 1.0 - rho * rho, 0.02, 0.02))
         fy = fy0 * red
         out[f"dy_{ax_}"], out[f"dx_{ax_}"], out[f"fy_{ax_}"], out[f"rho_{ax_}"] = dy, dx, fy, rho
-        # friction ellipse use of the axle (1 = at the peak), of the demand: a demand past the friction (which the
-        # saturated force no longer shows) stays visible to the constraint
+        # friction ellipse use of the axle (1 = at the peak), of the demand, so a demand past the friction counts
         out[f"ell_{ax_}"] = rho_d * rho_d + (fy / dy) * (fy / dy)
     fyf, fyr = out["fy_f"], out["fy_r"]
     fxf, fxr = out["fx_f"], out["fx_r"]
@@ -199,7 +177,7 @@ class StParams:
     share_brake_f: float
     c_drag: float
     f_res: float
-    kvy_f: float = 0.0               # lateral grip factor 1 + kvy vx^2 (speed grip; 0 = none, older fits)
+    kvy_f: float = 0.0               # lateral grip factor 1 + kvy vx^2 (speed grip; 0 = none)
     kvy_r: float = 0.0
     # around the model (not OCP dynamics parameters)
     fx_drive_max: float = 3000.0     # N, drive force limit at low speed (thr = 1)
@@ -477,8 +455,7 @@ def _features(rec: dict, st: StParams) -> dict:
             "fz_f": fzf, "fz_r": fzr, "ay": vx * r, "fx_f": rec["fxf"], "fx_r": rec["fxr"], "vx": vx}
 
 
-# kvy (speed grip) is NOT fitted: it is taken from the DynEnv model (format /2 mu_y_v2). Fitted, it trades off
-# against the load sensitivity under the aero load (both grow with v^2) and the rear peak slip dropped by 1 deg
+# kvy (speed grip) is taken from the DynEnv model, not fitted: it trades off against the load sensitivity
 TYRE_FIT = ("mu_y", "ls_y", "apk", "C", "E", "klt", "mu_x")
 _BOUNDS = {"mu_y": (0.3, 4.0), "ls_y": (0.3, 1.2), "apk": (math.radians(2.0), math.radians(25.0)),
            "C": (1.05, 1.95), "E": (-3.0, 0.95), "klt": (-0.2, 0.3), "mu_x": (0.3, 4.0)}
@@ -636,8 +613,8 @@ def validate_st(st: StParams, dyn: dict, pr: Programs, rec: dict) -> dict:
 
 
 def limits_min(sts: list[StParams]) -> dict:
-    """Constraint limits as the minimum over models (plan: min(v0, v1)): front/rear peak slip angle and friction
-    scale relative to the first model."""
+    """Constraint limits as the minimum over models: front/rear peak slip angle and friction scale relative to the
+    first model."""
     return {"apk_f": min(s.apk_f for s in sts), "apk_r": min(s.apk_r for s in sts),
             "mu_scale_f": min(s.mu_y_f for s in sts) / sts[0].mu_y_f,
             "mu_scale_r": min(s.mu_y_r for s in sts) / sts[0].mu_y_r}

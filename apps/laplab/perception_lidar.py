@@ -1,21 +1,11 @@
 """LiDAR cone detector (numpy only, no learned parts): ground removal -> clustering -> cone-shape check -> position;
-optional colour from a camera (projection of the cluster + a small classifier, perception_color.py).
+optional colour from a camera (perception_color.py).
 
     det = LidarConeDetector(DetectorCfg(), mount)        # mount: perception_sim.Mount of the LiDAR on base_link
     out = det.detect(points_xyz)                         # (N, 3+) in the lidar frame
     out.xy (M, 2) base_link, out.height, out.n_pts, out.size ("small"/"large"), out.score, out.timing_ms
 
-Steps (each a function, so a real-car pipeline can swap one):
-1. ROI in base_link (ahead, |y| limit, z below 1.2 m).
-2. Ground: RANSAC plane z = a + b x + c y on the low points (the plane absorbs body pitch / roll and the mount
-   height error), refined by least squares on the inliers; height above ground for every point.
-3. Obstacle points: height in [h_min, h_max]; clustered in the ground plane by a grid of `cell_m` cells and
-   8-connected components (union-find over occupied cells): O(N), no k-d tree.
-4. Cone check: footprint radius (max distance to the cluster centre) <= `max_radius_m`, top height in
-   [min_top_m, max_top_m], at least n_min(range) points (fewer far away, where one ring may hit a cone).
-5. Position: the centroid of the points sees only the near half of the cone; it is pushed away from the sensor by
-   pi/4 times the cone body radius at each point's height (the mean depth of the visible half of a circle).
-   Large / small by the top height (FS: 0.505 m vs 0.325 m).
+Cone sizes by top height follow the FS cones (large 0.505 m, small 0.325 m).
 """
 from __future__ import annotations
 

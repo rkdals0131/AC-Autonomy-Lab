@@ -1,26 +1,11 @@
-"""Distributions of Formula Student layouts for imitation learning (docs/11_imitation.md section 9).
-
-Layouts are generated in memory with tools/trackgen (the same generator as the game's ACL Proving Ground layouts) and
-never written to tracks/: an event spec names them by family and seed,
+"""Distributions of Formula Student layouts for imitation learning, generated in memory with tools/trackgen and
+never written to tracks/. An event spec names them by family and seed:
 
     skidpad:gen-skid-<seed>:ksae      FS skidpad, rulebook geometry with randomized dimensions and cone noise
     circuit:gen-endu-<seed>           trackgen endurance / autocross-like closed lap (one lap), cone noise
     accel:gen-accel-<seed>            FS acceleration lane (75 m), randomized width and cone noise
 
-Randomization per layout seed (LAYOUT_SEED stream, independent of the episode seeds):
-  skidpad: centre distance 18.25 + U(-0.25, 0.25) m, inner diameter 15.25 + U(-0.2, 0.2) m, outer = inner + 6.0 +
-           U(-0.2, 0.2) m, cone position noise N(0, s) per cone with s ~ U(0, 0.08) m (the course geometry is fitted
-           to the noisy cones, as from a real map);
-  circuit: trackgen endurance.generate(seed) (lap 330-480 m, radii 9-25 m, slalom, hairpin), cone position noise as
-           above (the centreline and widths are the generator's).
-  accel:   rulebook lane (75 m long, cones every 5 m) with width 3.0 + U(-0.15, 0.15) m and the cone noise above; the
-           course is the lane axis (AccelCourse: standing start, timed 75 m, braking run-out).
-Split: TRAIN seeds are 0 <= seed < HELDOUT_SEED0; HELD-OUT seeds are >= HELDOUT_SEED0 (evaluation only). The targets
-are Acceleration and Skidpad; circuits only check that the policy generalizes (weight the families accordingly,
-e.g. skid=40,accel=24,endu=16).
-
-Teachers differ per event kind (path parameters are event specific): a teacher argument may be a spec string (all
-events) or a dict {kind: spec}; TEACHERS has the trim and MPC sets.
+TRAIN seeds are < HELDOUT_SEED0, HELD-OUT seeds >= HELDOUT_SEED0. A teacher is a spec string or {event kind: spec}.
 """
 from __future__ import annotations
 
@@ -156,11 +141,9 @@ def teacher_for(teacher, event: str) -> str:
     return teacher
 
 
-# MPC teachers are smooth: BC from them copies its own action history (docs/11 section 10.1), so their data is
-# collected with DART noise on the executed command and trained with action-history noise unless told otherwise.
-# Steering only and small: the MPC's skidpad line has ~0.23 m of room, so the teacher itself fails under noise
-# (8 episodes skid/accel layouts + ACL, half with the EPS actuator: DART 0/0 -> 0 DNF, 0.02/0.02 -> 0-1 DNF and
-# 6 cones, steer 0.05 -> 1-2 DNF, long 0.05 -> 4 DNF and 27 cones)
+# MPC teachers are smooth, so BC from them copies its own action history: their data gets DART noise on the
+# executed command and training gets action-history noise unless told otherwise (steering only and small: the
+# MPC's skidpad line leaves ~0.23 m of room).
 MPC_DART = (0.02, 0.0)
 MPC_HIST_NOISE = 0.05
 

@@ -1,40 +1,11 @@
 """Unattended system-identification campaign in an open area: probe, scaled catalog, checkpointed runs, bag post-step.
 
-  # the game (relay running, Practice on a map with an open area, e.g. ACL Proving Ground `open` or `all`; the MCAP
-  # recorder runs separately). Takes the game lock for the whole run; rerun the same command to resume.
-  pixi run python apps/laplab/campaign.py --session sysid_campaign1 --agent sysid-campaign
-  # plan only (probe values from an earlier session or defaults), offline design check in DynEnv
-  pixi run python apps/laplab/campaign.py --session c1 --list --probe v_top=38,ay_lim=16.4,ax_brake=13,a_launch=5.5
+  pixi run python apps/laplab/campaign.py --session sysid_campaign1 --agent sysid-campaign   # the game; rerun resumes
   pixi run python apps/laplab/campaign.py --env dyn --dyn-model bridge/recordings/models/<model>.json --session d1
-  pixi run python apps/laplab/campaign.py --check d1                   # margins / durations of a finished session
   pixi run python apps/laplab/campaign.py --post-only sysid_campaign1  # bag pieces -> npz with maneuver labels
 
-Phases (docs/13_sysid_campaign.md):
-1. probe (car-agnostic scaling): a staged full-throttle launch on the long lane (top speed reachable in the area,
-   launch acceleration), a circle ramp at 20 m (limit lateral acceleration), a full-brake stop (braking limit).
-   -> probe.json. --probe k=v,... or --probe-json skip it.
-2. catalog (sysid_catalog.build_catalog, scaled from the probe and the area) -> plan.json, frozen at creation so a
-   resume runs exactly the same runs. Each run: teleport to its start pose, the maneuver, stop, release; one line in
-   runs.jsonl (maneuvers.py's format + group/role/wall-clock window) and a 10 Hz trajectory in traj/<id>.json.
-3. post-step (game, all runs done): the MCAP bag pieces that overlap the campaign's wall-clock windows are converted
-   with bagdata.py --runs runs.jsonl into npz/ (maneuver labels per frame) -> post.json.
-
-Actuator-aware options (docs/14; off by default: the default plan and run ids do not change; they only act when a
-NEW plan is created): --act-probe puts the actuator probe (steering ramps at rising commanded rates, small fast
-chirps; standstill / speed / lateral load) first in the plan; --act-profile <profile.json> (actuator.py ident of a
-probe session, or the real car's) or --act-steer-rate <1/s> rate-limits the step / PRBS steering inputs (slew).
-
-Tyre temperature (docs/12 section 10): --catalog thermal makes a NEW plan of the ~20 min tyre-temperature session
-(sysid_catalog.build_thermal: cold reference set, warm-up, warm circles / launches / braking, cool-down, reference set
-again); --tyre-temp samples the game's own physics shared memory (tyretemp.py: core / tread temperatures, pressures)
-into <session>/tyretemp/ for the whole run, and the post-step merges those channels into the npz by wall clock.
-
-Robustness: checkpoint after every run (a rerun skips done runs; failed runs are retried on the next start);
-non-human interruptions are retried (--retries; stale data / relay stall: the ROS node is recreated, drive.py's
-RosSession); a paused game is waited for (--pause-wait-s); the game process gone (acs.exe) stops cleanly; a human
-takeover stops (exit 2); --max-fail consecutive failed runs stop; state.json carries progress, ETA and the resume
-command. Exit codes: 0 done (or --hours / --max-runs budget reached), 1 failures / error, 2 human takeover,
-3 not ready (relay, lock held, game not running), 4 game process gone, 5 paused too long, 130 Ctrl+C.
+Phases (docs/13_sysid_campaign.md): probe -> plan.json (frozen) -> runs (runs.jsonl, traj/) -> post-step. Options:
+actuator probe / shaping, the thermal catalog, tyre temperatures. Exit codes: see main().
 """
 from __future__ import annotations
 
@@ -63,10 +34,10 @@ from track import REPO, TRACKS_DIR  # noqa: E402
 EXIT_FAIL, EXIT_HUMAN, EXIT_NOT_READY, EXIT_GAME_GONE, EXIT_PAUSED = 1, 2, 3, 4, 5
 SYSID_ROOT = REPO / "bridge" / "recordings" / "sysid"
 BAGS_ROOT = REPO / "bridge" / "recordings" / "bags"
-# AC_TIME_0 of the ACL Proving Ground `all` / `open` layouts, parked on the grass beyond the pad's SE corner
-# (tools/trackgen/generate.py PARKED_GATE): no maneuver may come near it (crossing it starts AC lap timing).
+# EXT(AC): AC_TIME_0 of the ACL Proving Ground `all` / `open` layouts is parked beyond the pad's SE corner; crossing it
+# starts AC lap timing, so no maneuver may come near it
 ACL_KEEPOUT = [((250.0, -170.0), (256.0, -170.0))]
-RESET_OVERHEAD_S = 0.5      # wall time per run beyond its sim time (teleport, settle, arm): sysid_map1 median 0.49 s
+RESET_OVERHEAD_S = 0.5      # wall time per run beyond its sim time (teleport, settle, arm)
 
 
 def now_iso() -> str:
@@ -799,8 +770,7 @@ def campaign_windows(root: Path) -> list[tuple[float, float]]:
 def post_convert(root: Path, bags_root: Path = BAGS_ROOT, log=print, slack_s: float = 120.0,
                  timeout_s: float = 3600.0) -> dict:
     """Convert the bag pieces overlapping the campaign's windows to npz with maneuver labels (bagdata.py --runs).
-    A piece converted before and unchanged (size, mtime) is skipped; a piece still being written is converted and
-    marked partial (rerun --post-only later)."""
+    A piece converted before with the same size and mtime is skipped; one still being written is marked partial."""
     root = Path(root)
     wins = campaign_windows(root)
     pieces = [p for p in bag_pieces(bags_root)
@@ -817,8 +787,8 @@ def post_convert(root: Path, bags_root: Path = BAGS_ROOT, log=print, slack_s: fl
         if (old and old.get("size") == p["size"] and old.get("mtime") == p["end"] and out.exists() and old.get("ok")
                 and not (old.get("partial") and not p.get("last"))):
             continue
-        # still being written: the newest piece of its bag, modified within a piece length (on Windows the mtime of
-        # an open file can lag far behind its writes); a newer piece in the bag means the recorder has closed it
+        # still being written: the newest piece of its bag modified within a piece length
+        # EXT(Windows): the mtime of an open file can lag far behind its writes
         partial = bool(p.get("last")) and time.time() - p["end"] < PIECE_S
         log(f"post: {key} -> {out.name}{' (still being written)' if partial else ''}")
         cmd = [sys.executable, str(HERE / "bagdata.py"), p["path"], "-o", str(out), "--runs", str(root / "runs.jsonl")]

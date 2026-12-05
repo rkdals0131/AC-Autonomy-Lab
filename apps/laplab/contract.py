@@ -1,18 +1,11 @@
-"""The ROS contract between the platform (the game's ac_relay, mock_ac + relay, or the real car's car_bridge) and the
-autonomy stack (perception node, course node, drive.py with its estimator and MPC). docs/16 section 2 is the same
-table in words; tests/python/test_contract.py keeps the two in step.
+"""The ROS contract between the platform (game relay, mock_ac + relay, or the real car's car_bridge) and the stack.
 
     import contract as C
-    C.CONTRACT_VERSION                      # bump on any change of a topic name, type or meaning below
-    C.check_graph(graph, platform="realcar")   # graph: {node: {"sub": [(topic, type)], "pub": [...],
-                                               #                "cli": [...], "srv": [...]}}
-                                               # -> list of violations (topics the stack uses that the platform
-                                               #    does not provide)
+    C.CONTRACT_VERSION                          # bump on any change of a topic name, type or meaning below
+    C.check_graph(graph, platform="realcar")    # -> violations: topics the stack uses that the platform lacks
 
-Direction: "platform" = the platform publishes / serves it, the stack consumes it; "stack" = the stack publishes it
-(to the platform or between its own nodes). Platforms: "ac" (game relay), "realcar" (car_bridge). A topic marked
-ac_only must not be needed by any stack node on the real car (check_graph flags it).
-Patterns: <name> matches one path segment (camera / lidar names, the same as the spec's sensors).
+Direction "platform": the platform provides it; "stack": the stack publishes it. ac_only entries must not be needed
+on the real car. <name> matches one path segment (camera / lidar names).
 """
 from __future__ import annotations
 
@@ -20,14 +13,14 @@ import re
 from dataclasses import dataclass
 
 CONTRACT_VERSION = 2
-SUPPORTED_VERSIONS = (1, 2)    # course messages of these versions are read (v2 added topics, changed none of v1)
+SUPPORTED_VERSIONS = (1, 2)    # course messages of these versions are read
 # The drive lease: the platform disarms (DISARM_TIMEOUT) when no command of the armed epoch arrived for this long.
 COMMAND_LEASE_S = 0.2
-# The longest a controller frame may wait for one MPC solve (mpc_deadline_s): half the lease, so a missed deadline
-# still leaves the frame's other work, the trim fallback's command and the transport inside the lease.
+# The longest a controller frame waits for one MPC solve (mpc_deadline_s): half the lease, so the fallback command
+# and the transport still fit in the lease.
 SOLVE_DEADLINE_MAX_S = 0.5 * COMMAND_LEASE_S
 
-# version history (docs/16 section 2.1 has the same rows)
+# version history
 HISTORY = {
     1: "2026-12-04: first frozen contract. Typed course (CourseEstimate / CourseCommand, was std_msgs/String JSON); "
        "DriveState DISARM_* constants with RES (9) and FAULT (10); /diagnostics; odom input topic is a parameter.",
@@ -118,8 +111,7 @@ TOPICS: tuple[Topic, ...] = (
 # ROS-internal topics / services every node has (not part of the contract)
 _INTERNAL = re.compile(r"^/(rosout|parameter_events)$|/(describe|get|list|set)_parameters(_atomically)?$|"
                        r"/get_parameter_types$|/get_type_description$")
-# Visualization for people (Foxglove, docs/20): /ac/viz/... publications are outside the contract (no node may consume
-# them: a subscription to one is still a violation), so adding one does not change the contract version
+# /ac/viz/... (Foxglove) publications are outside the contract; a subscription to one is a violation
 _VIZ = re.compile(r"^/ac/viz/")
 
 
@@ -146,13 +138,10 @@ def _norm_type(ty: str) -> str:
 
 
 def check_graph(graph: dict, platform: str = "realcar") -> list[dict]:
-    """Violations of the contract by the stack nodes of a ROS graph.
+    """Contract violations of the stack nodes of a graph {node: {"sub", "pub", "cli", "srv": [(topic, type)]}}.
 
-    graph: {node: {"sub": [(topic, type), ...], "pub": [...], "cli": [...], "srv": [...]}} (the node's own
-    subscriptions, publications, service clients and servers, as rclpy's get_*_names_and_types_by_node give them).
-    A subscription / client must be provided by the platform or the stack (a contract entry of that topic and type);
-    on the real car it must not be ac_only. A publication / server must be a stack entry. Returns
-    [{"node", "what", "topic", "type", "why"}] (empty: the stack fits the contract)."""
+    Subscriptions / clients need a platform or stack entry (not ac_only on the real car), publications / servers a
+    stack entry. Returns [{"node", "what", "topic", "type", "why"}], empty when the stack fits."""
     bad = []
     for node, io in graph.items():
         for what, kind in (("sub", "topic"), ("cli", "service"), ("pub", "topic"), ("srv", "service")):
@@ -189,7 +178,7 @@ def node_graph(node, names: list[tuple[str, str]]) -> dict:
 
 
 def markdown_table() -> str:
-    """The contract table (docs/16 section 2): topic | type | direction | real car | note."""
+    """The contract table: topic | type | direction | real car | note."""
     rows = ["| topic | type | from | real car | note |", "|---|---|---|---|---|"]
     for t in TOPICS:
         rc = "AC only" if t.ac_only else t.realcar

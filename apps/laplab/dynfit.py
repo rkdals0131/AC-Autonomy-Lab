@@ -4,29 +4,8 @@
       [--holdout <c.npz>] [--holdout-tail 0.25] [--closed-loop skid_night1,skid_night2,launch_night1]
   pixi run python apps/laplab/dynfit.py --validate-only <model.json> <a.npz> ... --closed-loop ...
 
-Inputs are bagdata.py outputs (one row per game frame). Episodes are the armed stretches; the last
---holdout-tail of each kind of episode (skidpad laps, launch sprints) in every file is held out, as are whole
---holdout files. Fit order:
-  1. chassis statics (mass, axle loads), quasi-static per-wheel load model, steering map and delay;
-  2. tyres per axle, directly from per-wheel slip angle / slip ratio / load -> forces;
-  3. drag, powertrain maps (front wheels, rear axle), wheel inertias, brakes, rear limited-slip coupling;
-  4. CG position (lf), yaw inertia and the input delays by minimizing open-loop multi-step rollout error.
-Validation (held-out data): per-wheel force R^2, load R^2, open-loop rollouts from many start points, the
-steady-state cornering map, and optionally closed-loop replays of logged tuning trials (PathDriver in DynEnv on
-the same course) compared with the game's results.
-Outputs: the model JSON (parameters + meta + validation) and a markdown report next to it.
-
---structured (format laplab-dynenv/2, the "v2" fit): the input delays are fixed at the measured transport delay
-(1 frame, docs/07 section 7) and what the fitted 2-frame delay absorbed is modelled physically instead: a
-steering compliance lag (from the logged wheel angles), a lateral tyre relaxation length (rollout fit), and a
-lateral speed grip term mu_y (1 + k vx^2) fitted with the tyres from the per-wheel forces (rear shares the
-front's k: the rear never reaches its peak at speed). --limit-session then calibrates k (both axles) on the
-circle-ramp limit table of an identification session (bridge/recordings/sysid/<session>), the same maneuvers
-gapeval uses.
-
---sensors realcar (with --sensor-ref <privileged model>): fit only from signals a real car has (realcar.py emulates
-IMU, GNSS/INS, wheel speeds, steering encoder, inverter torque and brake from the log, with noise, and hides wheel
-loads, slip angles, slip ratios and tyre forces); validation still runs on the game's own channels.
+Inputs: bagdata.py outputs. Fit: statics and loads, steering, per-axle tyres, drag and powertrain, then lf, Iz and
+delays by rollout error; --structured fits format /2, --sensors realcar only from signals a real car has.
 """
 from __future__ import annotations
 
@@ -259,10 +238,8 @@ def _lag(x: np.ndarray, seg: np.ndarray, a: np.ndarray | float) -> np.ndarray:
 
 def fit_steering_compliance(datas: list[dict], delay: int = 1, v_full: float = 2.0,
                             taus=(0.0, 0.004, 0.008, 0.010, 0.012, 0.014, 0.016, 0.020)) -> dict:
-    """Steering map with the transport delay fixed and a first-order lag of the wheel angle while moving
-    (time constant tau * min(1, |vx| / v_full)): logged FL/FR wheel angle vs lag(poly(cmd delayed)). The lag is
-    linear, so lag(poly(u)) = a1 lag(u) + a2 lag(u^2) + a3 lag(u^3): least squares per tau on a grid.
-    The model applies the lag per sub-step; the frame-level filter here uses the same per-frame decay."""
+    """Steering map with the transport delay fixed and a first-order wheel-angle lag while moving (time constant
+    tau * min(1, |vx| / v_full)): least squares per tau on a grid (the lag is linear in the polynomial terms)."""
     best = None
     rows = {}
     for tau in taus:
@@ -369,9 +346,8 @@ SHAPE_Y = ("alpha_pk_deg", "c_y", "e_y")
 
 
 def fit_slip_obs(datas, v_eps: float = 1.0) -> dict:
-    """The game's reported slip ratio lags the wheel-speed slip (w R - v) / max(|v|, v_eps) like a relaxation length:
-    k_obs += min(1, dt (|v| + v0) / sigma) (k_geo - k_obs). Grid fit on the starts of training launches (straight,
-    so the wheel's longitudinal speed is vx). Drivers with traction control see this value."""
+    """The game's reported slip ratio lags the wheel-speed slip like a relaxation length: k_obs += min(1, dt (|v|
+    + v0) / sigma) (k_geo - k_obs). Grid fit on the starts of straight training launches."""
     segs = []
     for d in datas:
         for sgi in range(len(d["seg_kind"])):
@@ -410,9 +386,8 @@ def fit_slip_obs(datas, v_eps: float = 1.0) -> dict:
 
 def fit_tyre_axle(datas, axle: int, fz_ref: float, x0: dict | None = None,
                   shared_lat_shape: dict | None = None, speed_grip: bool | float = False) -> tuple[dict, dict]:
-    """shared_lat_shape: take alpha_pk, C_y, E_y from this axle (same tyre construction; the rear never runs past
-    its peak in the data, so its own peak would be an extrapolation).
-    speed_grip: True fits the lateral speed grip mu_y_v2 too (format /2); a number fixes it (shared value)."""
+    """shared_lat_shape: take alpha_pk, C_y, E_y from this axle (the rear never runs past its peak in the data).
+    speed_grip: True fits the lateral speed grip mu_y_v2 too (format /2); a number fixes it."""
     from scipy.optimize import least_squares
     smp = tyre_samples(datas, "train", axle, max_n=60000)
     keys = list(TYRE_KEYS) + (["mu_y_v2"] if speed_grip is not False else [])
@@ -770,11 +745,8 @@ def transient_starts(datas, part: str, horizon_f: int, every_f: int = 6, max_n: 
 
 # ----------------------------------------------------------------------------------------------- spec priors
 def load_spec_prior(path: str, weight: float = 1.0) -> dict:
-    """Vehicle spec (vehicle_spec.py, docs/15) -> the priors dynfit uses (--prior-spec): values and 1-sigma for the
-    rollout stage (Iz, relaxation length), the axle tyre stage (friction at 700 N, load-sensitivity exponents, peak
-    slip angle, downforce per wheel) and the realcar load model (CG height, roll stiffness split), plus the design
-    values (wheel inertias, limited slip, brake ratio). Sigma: a quarter of the spec's uncertainty range (as
-    vehicle_spec.prior_sigmas)."""
+    """Vehicle spec (vehicle_spec.py) -> dynfit's priors (--prior-spec): values and 1-sigma (a quarter of the
+    spec's uncertainty range) for the rollout, axle tyre and realcar load stages, plus the design values."""
     import vehicle_spec as V
     spec = V.resolve_tyres(json.loads(Path(path).read_text(encoding="utf-8")))
     pri = V.dynfit_priors(spec)
@@ -809,9 +781,8 @@ def load_spec_prior(path: str, weight: float = 1.0) -> dict:
 
 
 def prior_conflicts(fitted: dict, prior: dict, ident_rel: dict, k: float = 3.0) -> dict:
-    """V1's rule (vehicle_spec.fuse): a prior more than k sigma (prior and identification combined) from the value
-    the data identified on its own is wrong for this car: dropped and flagged. Quantities without an
-    identification sigma (not identifiable from these sensors) keep their prior."""
+    """A prior more than k sigma (prior and identification combined) from the data's own value is dropped and
+    flagged (vehicle_spec.fuse). Quantities without an identification sigma keep their prior."""
     out = {}
     for q, (xp, sp) in prior.items():
         if q not in fitted or ident_rel.get(q) is None:
@@ -827,15 +798,10 @@ def fit_rollout_structured(params: dict, datas, horizon_s: float = 1.0, n_starts
                            relax_grid=(0.0, 0.1, 0.2, 0.3, 0.45, 0.6), min_transient: int = 50,
                            fit_lf: bool = True, prior: dict | None = None,
                            prior_weight: float = 1.0) -> tuple[dict, dict]:
-    """Format /2: the delays stay at the transport delay (1 frame).
-    Relaxation length (both axles): when the data has at least `min_transient` start points in steering-transient
-    maneuvers (step / ramp / chirp / PRBS / sine-dwell / lane change), it is chosen on those alone (0.5 s rollouts:
-    the relaxation length shows in the transient response; long rollouts from fast steady corners otherwise
-    dominate the loss), then lf and Iz by the general 1 s rollout loss. Without such data: grid, then lf, Iz and
-    the relaxation length together (Nelder-Mead). fit_lf=False keeps lf (measured on scales).
-    prior: {param name: (value, sigma)} (load_spec_prior()['rollout']): adds prior_weight * sum(((x - xp) / sp)^2)
-    to the rollout loss (the loss is a sum of normalized squared errors, so one prior sigma costs as much as one
-    normaliser of error)."""
+    """Format /2: the delays stay at the transport delay (1 frame). The relaxation length is chosen on the
+    steering-transient starts (0.5 s rollouts) when there are min_transient of them, then lf and Iz on the 1 s
+    loss; else all three together. fit_lf=False keeps lf. prior: {name: (value, sigma)} adds
+    prior_weight * sum(((x - xp) / sp)^2) to the loss."""
     from scipy.optimize import minimize
     H = int(round(horizon_s / FRAME))
     starts = rollout_starts(datas, "train", H, every_f=15, max_n=n_starts, seed=1, min_speed=3.0)
@@ -909,8 +875,7 @@ def fit_rollout_structured(params: dict, datas, horizon_s: float = 1.0, n_starts
 
 
 def limit_table_game(session: str) -> dict:
-    """Game circle-ramp limit table of an identification session (gapeval's definition), at every circle radius
-    the session has (campaign sessions add large circles to gapeval's 8 / 12 / 20 / 35 m)."""
+    """Game circle-ramp limit table of an identification session at every circle radius it has."""
     import gapeval as ge
     sdir = Path(session) if Path(session).is_dir() else ge.SYSID / session
     runs = [json.loads(l) for l in (sdir / "runs.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -962,9 +927,7 @@ def model_limit_table(params: dict, lt: dict, workers: int = 4) -> dict[float, f
 def calibrate_speed_grip(params: dict, session: str, workers: int = 4, log=print,
                          peak_range: float = 0.05) -> tuple[dict, dict]:
     """Calibrates the lateral limit on the game's limit table: a common scale c of the peak (mu_y and alpha_pk
-    together, both axles: same cornering stiffness) and the speed coefficient k (both axles), by least squares on
-    the limit lateral acceleration at every radius (two unknowns, four or more radii). Small changes only (c within
-    +-peak_range: 5 % by default; the realcar fit, whose peak comes from reconstructed axle forces, allows more)."""
+    together, both axles) and the speed coefficient k, least squares over the radii; c within +-peak_range."""
     lt = limit_table_game(session)
     radii = sorted(lt["game"])
     g = np.array([lt["game"][R]["ay_med"] for R in radii])
@@ -975,8 +938,7 @@ def calibrate_speed_grip(params: dict, session: str, workers: int = 4, log=print
 
     def p_of(z):
         c, k = 1.0 + 0.05 * float(z[0]), k0 + 1e-4 * float(z[1])
-        # c scales the peak friction and the peak slip angle together: the cornering stiffness (initial slope,
-        # well identified by the per-wheel forces and the rollouts) stays, only the limit moves
+        # c scales the peak friction and the peak slip angle together: the cornering stiffness stays
         return with_values(params, {"tyre_front.mu_y": round(base_f * c, 5), "tyre_rear.mu_y": round(base_r * c, 5),
                                     "tyre_front.alpha_pk_deg": round(apk_f * c, 5),
                                     "tyre_rear.alpha_pk_deg": round(apk_r * c, 5),
@@ -989,8 +951,7 @@ def calibrate_speed_grip(params: dict, session: str, workers: int = 4, log=print
         log(f"  limit calibration z {np.round(z, 3)} ay err {e.round(3)}")
         return e
 
-    # Gauss-Newton with explicit finite steps (the limit of a maneuver is a step function of the parameters at
-    # small changes: scipy's relative steps would see a zero Jacobian); 2-3 iterations, damped
+    # Gauss-Newton with explicit finite steps: the limit is a step function of small parameter changes
     z = np.zeros(2)
     e = res(z)
     steps = np.array([0.4, 0.5])            # 2 % of mu_y, 5e-5 of the speed coefficient
@@ -1020,9 +981,8 @@ def calibrate_speed_grip(params: dict, session: str, workers: int = 4, log=print
 
 def fit_rollout(params: dict, datas, horizon_s: float = 1.0, n_starts: int = 400,
                 fit_mu: bool = False) -> tuple[dict, dict]:
-    """lf, Iz (and the delays) by multi-step rollout error. fit_mu also scales the axles' lateral friction: it
-    lowers the rollout loss, but the scales it finds change direction between sessions (they absorb unmodelled
-    balance effects) and contradict the per-wheel force fit, so it is off by default."""
+    """lf, Iz (and the delays) by multi-step rollout error. fit_mu also scales the axles' lateral friction (off by
+    default: its scales are not consistent between sessions)."""
     from scipy.optimize import minimize
     H = int(round(horizon_s / FRAME))
     starts = rollout_starts(datas, "train", H, every_f=15, max_n=n_starts, seed=1, min_speed=3.0)
@@ -1210,9 +1170,8 @@ def _equilibrium(model: DynModel, v: float, radius: float, z: np.ndarray):
 
 
 def model_steady_state(params, radius: float = 8.7, speeds=None) -> dict:
-    """Algebraic steady state of the model on a constant radius over a speed sweep (continuation from the
-    previous speed). a_max is the largest lateral acceleration with an equilibrium (residual < 1 N, steer within
-    the rack, slip ratios solved)."""
+    """Algebraic steady state of the model on a constant radius over a speed sweep (continuation). a_max is the
+    largest lateral acceleration with an equilibrium (residual < 1 N, steer within the rack)."""
     from scipy.optimize import least_squares
     model = DynModel(params)
     speeds = np.arange(5.0, 14.01, 0.1) if speeds is None else np.asarray(speeds)
@@ -1265,8 +1224,7 @@ _CL_CACHE: dict = {}
 
 
 def _cl_trial(job) -> dict:
-    """One logged trial replayed in DynEnv (runs in a worker process; course and env cached per process).
-    The replay itself (course, driver, episode) is gapeval.replay_trial, shared with the sim-gap tool."""
+    """One logged trial replayed in DynEnv with gapeval.replay_trial (worker process; course and env cached)."""
     from courses import make_course
     from driver import VehicleInfo
     from gapeval import course_kwargs, replay_trial

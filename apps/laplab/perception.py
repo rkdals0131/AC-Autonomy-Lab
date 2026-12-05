@@ -1,31 +1,11 @@
 """Cone perception from ground truth: a noisy detector, a mapper, and courses built from the ESTIMATED cone map.
 
-Pipeline (numpy only):
-    ConeDetector.detect(true pose)      -> detections in the car frame (range limit, field of view, range-dependent
-                                           noise, misses, false positives, ghost objects, colour confusion)
-    ConeMapper.add(detections, est pose) -> world-frame map with the ESTIMATED pose (so localization error enters
-                                           the map the same way it does in a real car)
-    CourseEstimator.build(map)          -> a SkidpadCourse / AccelCourse fitted to the estimated cones
+    ConeDetector.detect(true pose)       -> detections in the car frame (range, field of view, noise, misses, ghosts)
+    ConeMapper.add(detections, est pose) -> world-frame map built with the ESTIMATED pose
+    CourseEstimator.build(map)           -> a SkidpadCourse / AccelCourse fitted to the estimated cones
 
-The timer and the cone-hit penalties stay on the GT course; only the driver's path comes from the estimate.
-
-Protocols (`PROTOCOLS`) - when the map is built:
-- "static": the car stands at the start pose and looks for `look_s` seconds, then the course is fitted once.
-  What a car sees from the staging point is all it gets (default for the benchmark: the strictest honest case).
-- "survey": a mapping run along the nominal route before the timed run (as a slow first lap, or a track walk with
-  the car's sensors), poses from the GT route through the localization noise.
-- "online": "static" first, then the mapper keeps adding detections during the run and the course is refitted
-  every `refit_s` seconds; the driver's path is swapped in place (OnlineRefit).
-
-Fits (layout knowledge used: the FS/KSAE rule dimensions as a template and where the start/finish gates are
-relative to the crossing; never the GT cone positions):
-- skidpad: grid search of the two-circle template (crossing distance along the car's heading, lateral offset,
-  rotation) on the estimated cones, then per circle the same Gauss-Newton ring fit as SkidpadGeometry.from_json,
-  but with each cone assigned to its nearest ring and outlier trimming (cones more than `ring_tol_m` off their
-  ring); r_inner = largest inner-ring cone radius,
-  r_outer = smallest outer-ring one (as from_json, so noise moves the line outward: conservative).
-- accel: the cones in the car's start frame, split left/right, a trimmed least-squares line per row; the lane
-  centre is their mean (or one row shifted by the nominal half width); start line at the staging distance.
+The timer and cone penalties stay on the GT course. Protocols (PROTOCOLS): "static" (look from the start pose, fit
+once), "survey" (a mapping run first), "online" (static, then a refit every refit_s; OnlineRefit).
 """
 from __future__ import annotations
 
@@ -69,8 +49,7 @@ class PercNoise:
         return asdict(self)
 
 
-# low ~ a 360-degree-ish LiDAR + camera fusion that works well; mid ~ a front LiDAR (120 deg) with a decent
-# detector; high ~ a camera-only or degraded detector (90 deg, 20 m). Judgement, not measurements.
+# low ~ 360-degree LiDAR + camera fusion; mid ~ a front LiDAR (120 deg); high ~ camera-only or degraded (90 deg, 20 m)
 PERC_LEVELS: dict[str, PercNoise] = {
     "perfect": PercNoise(range_m=60.0, fov_deg=360.0),
     "low": PercNoise(range_m=30.0, fov_deg=180.0, sigma_r0_m=0.02, sigma_r_per_m=0.002, sigma_bearing_deg=0.2,
@@ -82,7 +61,7 @@ PERC_LEVELS: dict[str, PercNoise] = {
 }
 
 
-# Fitted error tables shipped with the code (perception_eval.fit_table + fit_temporal of our own detectors; docs/17)
+# Fitted error tables shipped with the code (perception_eval.fit_table + fit_temporal of our own detectors)
 TABLE_LEVELS = {
     # LiDAR cone detector (perception_lidar) on a 64-beam rotating LiDAR at the main hoop, odometry deskew,
     # camera colour classifier; time-correlated errors per cone
@@ -316,8 +295,7 @@ def _ring_fit(cones: np.ndarray, cR: np.ndarray, cL: np.ndarray, tol: float, tpl
               iters: int = 20, k_sigma: float | None = None, cov: np.ndarray | None = None
               ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Both circles: each cone on the nearest of the four rings, cones `tol` (or k_sigma robust sigmas) off dropped;
-    per circle Gauss-Newton on the centre minimizes each ring's radius spread. cov (N, 2, 2, ConeMapper.cone_cov):
-    cones weighted by their radial sigma, radii through ring_radii; None: equal weights, raw radii.
+    Gauss-Newton on each centre minimizes its rings' radius spread. cov (N, 2, 2): radial-sigma weights, else equal.
     Returns (c_right, c_left, inner radii, outer radii, outliers)."""
     C = [np.array(cR, float), np.array(cL, float)]
     radii = np.array([[tpl["r_in"], tpl["r_out"]], [tpl["r_in"], tpl["r_out"]]])
@@ -389,10 +367,8 @@ def skidpad_layout(geo: SkidpadGeometry) -> dict:
             "entry_half_width": geo.entry_half_width}
 
 
-# Layout prior (A4): the car is staged with its front at the start line (layout "stage_m" = vehicle front overhang
-# from base_link), and the rules put the start line `-layout["start"][0]` (15 m) before the crossing. The crossing
-# is searched for, and accepted, only near that point ahead of the car's start pose: with few cones (a short static
-# look) the unconstrained search placed the template one ring pitch off (11-13 m; randomized layouts, real high).
+# Layout prior: the car is staged with its front at the start line (layout "stage_m"), which the rules put
+# `-layout["start"][0]` (15 m) before the crossing; the crossing is searched and accepted only near that point.
 PRIOR_SEARCH_M = 3.0               # template search: crossing distance within +-this of the prior
 PRIOR_GATE_M = (3.0, 3.0)          # accepted fit: crossing within (along, lateral) of the prior, m
 PRIOR_GATE_DEG = 12.0              # accepted fit: centre line within this of square to the start heading

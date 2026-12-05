@@ -3,10 +3,8 @@
     pixi run test-fast                     # pytest -m "not slow"
     pixi run test-python                   # everything
 
-Pixi tasks run in the manifest's folder, so `pixi run --manifest-path <main>/pixi.toml test-fast` started inside a
-git worktree would test the main checkout. Pixi passes the folder it was started from as INIT_CWD; this script
-tests the git checkout that contains it (a worktree, or the main checkout from any of its subfolders). Extra
-arguments go to pytest.
+Pixi tasks run in the manifest's folder; pixi passes the folder it was started from as INIT_CWD, and this script
+tests the git checkout that contains it (a worktree under --manifest-path). Extra arguments go to pytest.
 """
 from __future__ import annotations
 

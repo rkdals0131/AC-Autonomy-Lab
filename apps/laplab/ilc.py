@@ -3,33 +3,9 @@ correction dk(s) and a speed correction dv(s) for the trim driver, learned from 
 
     w(s)        = clip((alpha_cap - alpha_f(s)) / SAT_BAND_DEG, 0, 1)     1: front tyres below their peak
     dk_{j+1}(s) = clip( Q[ dk_j(s) - gain * w * e_j(s + v lead_s) / lam^2 ], +-dk_max )
-    dv_{j+1}(s) = clip( Q[ dv_j(s) - gain_v * (1 - w) * max(0, e_out(s + v lead_v_s))
-                               + probe * w * [|e(s + v lead_v_s)| < PROBE_BAND] ], +-dv_max )
+    dv_{j+1}(s) = clip( Q[ dv_j(s) - gain_v (1 - w) max(0, e_out) + probe w [|e| < PROBE_BAND] ], +-dv_max )
 
-- e_j(s): the trim driver's lateral error (m, + left of the reference) at path position s in run j;
-  e_out = the part of it towards the outside of the corner.
-- Steering is learned only where the front tyres have grip to give. In game at the front limit more curvature
-  only scrubs and a steering-only ILC wound dk up run after run while the car still ran 0.2-0.4 m wide.
-- Where the front is saturated and the car runs wide, the speed target is lowered there (lead_v_s earlier);
-  with `probe` > 0 it is raised a little where the tyres are below the peak and the line is held, so the
-  speed profile creeps towards the limit run by run.
-- lead: the error shows up about lead_s (steering) / lead_v_s (speed) seconds after its cause.
-- Q: moving average over +-q_m metres, so the corrections stay smooth and do not learn frame noise.
-- On a steady circle the trim driver's P term holds e = -dk * lam^2, so gain 0.5 halves the error per run.
-
-The game is close to deterministic (the same parameters give lap times within ~0.003 s), which is what ILC
-needs: the error it saw last run is the error it will see next run.
-
-  # learn 8 runs in the game from a tuned parameter set (trim driver), then replay the best table 3 times
-  pixi run python apps/laplab/ilc.py --env ros --params bridge/recordings/laptune/<session>/best.json --iters 8 \\
-      --session ilc1
-  pixi run python apps/laplab/ilc.py --env ros --params <best.json> --table <session>/ilc_best.json --iters 0 \\
-      --repeats 3 --session ilc1_check
-  # offline check of the loop (kinematic stand-in)
-  pixi run python apps/laplab/ilc.py --env kin --params <best.json> --iters 6 --session ilc_dry
-
-Output in bridge/recordings/laptune/<session>/: trials.jsonl (kind "ilc", iteration, table stats),
-traj/<trial>.json, ilc_<k>.json (the table used in run k) and ilc_best.json.
+  pixi run python apps/laplab/ilc.py --env ros --params bridge/recordings/laptune/<session>/best.json --iters 8
 """
 from __future__ import annotations
 
@@ -81,7 +57,6 @@ def ilc_update(tab: dict, trace: list, lam: float, gain: float = 0.5, lead_s: fl
                gain_v: float = 0.0, lead_v_s: float = 0.8, probe: float = 0.0,
                dv_max: float = 1.5) -> tuple[dict, dict]:
     """New table from the old one and the trace [(s, e_y, v[, alpha_f]), ...] of one run. Returns (table, stats).
-
     `curvature` (path curvature on the table's grid) is needed for the speed part (which side is outside)."""
     s_grid, dk = tab["s"], tab["dk"].copy()
     dv = tab.get("dv", np.zeros(len(s_grid))).copy()

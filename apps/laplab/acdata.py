@@ -4,14 +4,8 @@ identification, and optional priors for dynfit.
   pixi run python apps/laplab/acdata.py --car-dir <AC>/content/cars/<car>/data --model <fitted model.json>
       [-o bridge/recordings/models/answerkey_<model>.json]
 
-Only the unpacked data/ folder is read (plain INI / LUT text); packed data archives are not read or decoded. The
-key quantities are derived with the usual meaning of the INI fields (mass, front weight fraction, box-formula yaw
-inertia, tyre reference friction / load exponent / limit angle / relaxation length, brake torque split, motor
-torque curve peaks, wing lookup tables present or not). compare() returns identified-vs-file relative errors.
-
-Data policy: the values come from game files. Keep the output JSON under bridge/recordings/ (git-ignored), report
-only relative errors; never copy the values into code, tests, docs or commit messages. The tests use a synthetic
-folder written by the test itself.
+Reads only the unpacked data/ folder (INI / LUT text); packed archives are not read. The values come from game
+files: keep the output under bridge/recordings/ and out of code, tests, docs and commits; report relative errors.
 """
 from __future__ import annotations
 
@@ -215,7 +209,7 @@ def identified(params: dict) -> dict:
 
 
 def compare(params: dict, key: dict) -> list[dict]:
-    """Rows {quantity, rel_err_pct, note}: identified vs file (values kept out of the rows on purpose)."""
+    """Rows {quantity, rel_err_pct, note}: identified vs file, relative errors only."""
     ide = identified(params)
     rows = []
 

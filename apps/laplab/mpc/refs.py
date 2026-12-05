@@ -3,16 +3,9 @@
     ref = PathRef.build(path, vehicle, params, course)
     stage = ref.stage(s_abs0, s_rel)       # (N+1, 6): kappa0, dkappa, s_hat, c, hw, v_ref per shooting node
 
-Corridor: course.corridor(path) (cone lines relative to the path, + left; courses.py) when the course has it,
-else a local stand-in (path half widths). The MPC keeps its centre of gravity inside the cone lines minus
-`margin` = half width + cone radius + clearance, plus the front overhang swinging out on the outside of a turn;
-the cone lines are the tightest over the body's length around each point.
-Speed target: the path driver's profile (driver.PathDriver._profile: a_lat / a_acc / a_brake / v_max, the course's
-ramp windows and friction-circle flag) from the candidate's params, with mpc_* overrides (mpc_a_lat, ...).
-Steering-rate cap (A4, `steer_rate`): the wheel angle the path asks for, delta ~ (L + k_us v^2) kappa, changes at
-v (L + k_us v^2) |dkappa/ds| (rad/s); where that exceeds rate_frac x the steering rate limit at that speed the speed
-is capped (v_max per point of the profile, then the usual braking / acceleration passes), so a slalom is entered at
-a speed the steering can reverse at.
+Corridor: course.corridor(path) when the course has it, else the path half widths, minus `margin` and the front
+overhang. Speed target: driver.PathDriver._profile with mpc_* overrides, capped where the path's steering needs more
+than rate_frac of the steering rate limit (rate_cap).
 """
 from __future__ import annotations
 
@@ -60,10 +53,8 @@ def _cap(a, b):
 
 
 def skidpad_corridor_fast(course, path, max_m: float = 6.0, step_m: float = 0.02):
-    """skidpad.SkidpadCourse.corridor without scanning 300 offsets per point: the lanes (two annuli, the entry
-    and exit lanes as capsules, the box at the crossing) cut each normal ray into intervals, the first grid
-    offset outside them is found by walking the intervals, and inside_lanes_vec confirms the two grid points
-    around it (any ray that disagrees is scanned the original way). Same values as course.corridor(path)."""
+    """skidpad.SkidpadCourse.corridor from ray / lane interval intersections instead of scanning 300 offsets per
+    point; rays that disagree with inside_lanes_vec are scanned. Same values as course.corridor(path)."""
     from corridor import Corridor
     g = course.geo
     xy = np.asarray(path.xy, dtype=float)
@@ -202,7 +193,7 @@ class PathRef:
         prof = prof * float(v_scale if v_scale is not None else p.get("mpc_v_scale", 1.0))
         left, right, src = course_corridor(course, path)
         # the body spans [s - back, s + ahead] around the centre of gravity: a cone anywhere along it bounds the
-        # centre's offset (the nodes sample the corridor ~1 m apart, a slalom gate is only a few metres long)
+        # centre's offset
         ahead = max(vehicle.front_m - lr, 0.5)
         back = lr + float(getattr(vehicle, "rear_m", 0.45))
         left, right = _body_window(np.asarray(path.s, float), left, right, ahead, back, not hasattr(path, "closed")
@@ -253,8 +244,7 @@ class PathRef:
 
 def speed_profile_fast(track, a_lat, a_acc: float, a_brake: float, v_max, v_min: float = 3.0,
                        friction_circle: bool = False) -> np.ndarray:
-    """driver.speed_profile, the same operations in the same order on Python floats (numpy scalar indexing in
-    the passes was most of its time): the same values, 5-10x faster."""
+    """driver.speed_profile on Python floats, the same operations in the same order: the same values, faster."""
     from driver import FC_FLOOR
     k = np.abs(track.curvature)
     v = np.minimum(v_max, np.sqrt(a_lat / np.maximum(k, 1e-6)))
@@ -331,9 +321,8 @@ def path_profile(track, p: dict) -> np.ndarray:
 
 def rate_cap(path, steer_rate, rate_frac: float, wheelbase: float, k_us: float, prof: np.ndarray,
              window_m: float = 2.0) -> np.ndarray:
-    """Speed cap per path point (inf where none): v (L + k_us v^2) |dkappa/ds| <= rate_frac x steer_rate(v).
-    dkappa/ds of the curvature smoothed over window_m (a car length: the steering follows the path's curvature
-    over the body, not point by point). steer_rate(v) is evaluated at the profile speed (the cap only lowers it)."""
+    """Speed cap per path point (inf where none): v (L + k_us v^2) |dkappa/ds| <= rate_frac x steer_rate(v), with
+    dkappa/ds of the curvature smoothed over window_m; steer_rate(v) at the profile speed."""
     s = np.asarray(path.s, float)
     k = np.asarray(path.curvature, float)
     ds = float(np.mean(np.diff(s))) if len(s) > 1 else 1.0

@@ -1,13 +1,10 @@
-"""Below-normal CPU priority for offline jobs, so that the game (which may run on the same PC) keeps its frame rate;
-above normal for a live controller (drive.py --env ros), the real-time process of the car computer.
+"""Process priority: below normal for offline jobs (the game may share the PC), above normal for a live controller.
 
     from lowprio import above_normal, below_normal, low_priority_pool
-    below_normal()                          # this process
+    below_normal()                          # this process (Windows priority class; elsewhere os.nice(5) once)
     above_normal()                          # a live controller (it holds the drive lease)
     ct = ControlThreads(); ct.tick()        # ... and its threads at real-time thread priority (once per frame)
     with low_priority_pool(3) as ex: ...    # a ProcessPoolExecutor whose workers start at below-normal priority
-
-Windows: SetPriorityClass(BELOW_NORMAL_PRIORITY_CLASS); elsewhere: os.nice(5) once. Failures are ignored.
 """
 from __future__ import annotations
 
@@ -86,19 +83,14 @@ def thread_priority(native_id: int) -> int | None:
         k32.CloseHandle(h)
 
 
+# EXT(Windows): a thread holding the GIL at a lower priority than the frame loop starves the loop under load
+# (priority inversion through the GIL). A process tamer (Process Lasso's ProBalance) lowers a busy normal-class
+# process for a few seconds and then restores the class it saw first, normal, over a later above_normal(); in the
+# lowered class the DDS threads that carry the frames and commands fall below the batch work.
 class ControlThreads:
-    """Keeps every Python thread of a live controller at control_thread priority: the frame loop's own and the
-    ones whose GIL it waits for (the MPC's solver worker and spare loader, the map-refit worker). A thread holding
-    the GIL at a lower priority than the loop would starve the loop under load (priority inversion through the GIL).
-    tick() (once per frame) raises the threads started since the last tick.
-
-    It also keeps the process's priority class (the one at the first keep_class(): above normal for a live
-    controller): a process tamer (Process Lasso's ProBalance) lowers a busy normal-class process for a few seconds and
-    then "restores" the class it saw first, normal, over a later above_normal() (measured: K2, docs/16 section 2.2).
-    The frame loop's own threads stay at time-critical either way, but the DDS threads that carry its frames and
-    commands drop to the class's base, below the batch work (and the frames stop arriving on a saturated machine).
-    keep_class() keeps it (a time-critical thread, also while no frame ticks: start-up, the relay wait, the arm);
-    tick() checks it too; class_restores counts the restores."""
+    """Keeps every Python thread of a live controller at control_thread priority and the process in the class of the
+    first keep_class(). tick() (once per frame) raises the threads started since the last tick and checks the class;
+    class_restores counts the restores."""
 
     def __init__(self):
         self.done: set[int] = set()
@@ -151,11 +143,8 @@ _keeper: _ClassKeeper | None = None
 
 
 def keep_class(period_s: float = 0.05) -> _ClassKeeper | None:
-    """Keep the calling process in its current priority class for the rest of its life (Windows; None elsewhere):
-    a live controller calls it right after above_normal(), before its heavy imports. A process tamer (Process
-    Lasso's ProBalance) lowers a busy process of the normal class for a few seconds and then "restores" the class it
-    saw first, normal, over a later above_normal() (K2, docs/16 section 2.2); in a lowered class the DDS threads that
-    carry the frames and commands (and a start-up still importing) fall below the batch work. Idempotent."""
+    """Keep the calling process in its current priority class for the rest of its life (Windows; None elsewhere);
+    a live controller calls it right after above_normal(), before its heavy imports. Idempotent."""
     global _keeper
     if _keeper is None:
         c = priority_class()
@@ -165,12 +154,9 @@ def keep_class(period_s: float = 0.05) -> _ClassKeeper | None:
 
 
 class LoopGC:
-    """No full garbage collection while a live controller drives. A full (generation 2) collection stops every
-    thread for as long as it scans the heap, and the heap grows over a run (the per-frame logs): 67 ms on the DynEnv
-    mock at the end of a skidpad run, triggered by any thread's allocations (the map-refit worker's). Inside the
-    block the automatic collector is off; tick() (right after a command is sent, while the next frame is in flight)
-    collects the young generations when enough objects were allocated (1-2 ms); the old generation's cyclic
-    garbage waits for the end of the block, where the collector is back on and a full collection runs."""
+    """No full garbage collection while a live controller drives (a full collection stops every thread while it
+    scans the grown heap). In the block tick(), right after a command is sent, collects the young generations; the
+    full collection runs at the end of the block."""
 
     YOUNG = 700         # gc.get_count()[0] (allocations minus frees since the last young collection) before tick collects
 

@@ -1,20 +1,12 @@
-"""Tyre-temperature grip term of DynEnv (dynenv.py "thermal" block) fitted to logs with tyre temperatures
-(tyretemp.py channels, e.g. a campaign.py --catalog thermal --tyre-temp session). docs/12 section 10.
+"""Tyre-temperature grip term of DynEnv (dynenv.py "thermal" block) fitted to logs with tyre temperatures.
 
   pixi run python apps/laplab/thermal.py --base <model.json> <npz with tyre_core_c ...> -o <model_thermal.json>
       [--t-amb air|road|mix] [--holdout-tail 0.25] [--t-init <deg C>]
 
-Two stages on the privileged channels:
-1. heat balance per tyre: dT/dt = h P - (c + c_v |vx|) (T - T_amb), with T the core temperature, P the slip power
-   |F_long| |kappa| |v| + |F_lat| |tan alpha| |v| from the wheel channels, T_amb the session's air or road
-   temperature; linear least squares (non-negative) on the smoothed temperature derivative.
-2. friction factor of the temperature: on near-limit frames (|alpha| >= 0.7 alpha_pk or |kappa| >= 0.7 kappa_pk),
-   the ratio of the measured to the base model's tyre force (|F| vs |F_model| at the same alpha, kappa, load) is
-   regressed on T: g(T) = k0 + k1 (T - T_ref) + k2 (T - T_ref)^2, T_ref = the median temperature of those frames.
-The base model's other parameters are unchanged; the result is the base model plus the thermal block. t_init_c
-(the start temperature of a DynEnv episode) defaults to the ambient temperature: Assetto Corsa resets the tyres to
-ambient when the car is teleported, so every campaign run (and every DynEnv episode after reset) starts cold.
+1. heat balance per tyre: dT/dt = h P - (c + c_v |vx|) (T - T_amb), non-negative least squares;
+2. friction factor g(T) = k0 + k1 (T - T_ref) + k2 (T - T_ref)^2 from measured / base-model force near the limit.
 """
+# EXT(AC): the game resets the tyres to ambient when the car is teleported, so t_init_c defaults to the ambient
 from __future__ import annotations
 
 import argparse
@@ -54,8 +46,7 @@ def _smooth(x: np.ndarray, n: int) -> np.ndarray:
 
 
 def _reset_split(seg: np.ndarray, T: np.ndarray, jump_k: float = 2.0) -> np.ndarray:
-    """Split segments where a tyre temperature jumps by more than jump_k between frames: the game resets the
-    tyres to ambient when the car is teleported (every campaign run starts cold), a jump no heat balance has."""
+    """Split segments where a tyre temperature jumps by more than jump_k between frames (a teleport reset)."""
     seg = np.asarray(seg).copy()
     if len(T) < 2:
         return seg
@@ -183,8 +174,7 @@ def fit_grip(R: np.ndarray, quadratic: bool = True) -> dict:
 
 
 def _grip_bounds(grip: dict, margin: float = 0.02) -> dict:
-    """Clip the grip factor to the measured ratio range (+- margin): the quadratic is not extrapolated past the
-    temperatures the data covered (hotter tyres than any run reached would otherwise get an invented grip drop)."""
+    """Clip the grip factor to the measured ratio range (+- margin): no extrapolation past the covered temperatures."""
     r = list(grip.get("_ratio_by_t", {}).values())
     if not r:
         return {"grip_min": 0.5, "grip_max": 1.5}

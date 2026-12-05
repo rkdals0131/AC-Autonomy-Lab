@@ -1,26 +1,13 @@
 """The launcher's non-Qt part: what a run starts (the commands), the processes it owns, the services it sees.
 
-Run plan (build_plan): the run panel's selection -> the processes to start, in order, plus whether the launcher
-itself must hold the game lock and what it tells the judge (/ac/event/select).
-  real-car stack  apps/laplab/realcar_bringup.py --game <track> --vehicle --model --mission --episodes
-                  (AS node + course node + drive.py --platform realcar; it takes the game lock itself)
-  simple driver   apps/laplab/drive.py --env ros --event <event> --cand <MPC or trim> --perception ros:<cones>
-                  (no AS; it takes the game lock itself)
-  measure only    nothing: the judge is armed for a person driving; the launcher holds the game lock
-Position source: GT (/ac/ground_truth/ego/odom) or an estimate (localization.py node, package cones / gnss ->
-/ac/estimation/odom). Cone input: the relay's virtual detector (/ac/sensing/cones) or the L20 rotating LiDAR
-(lidar_deskew.py + perception_node.py -> /ac/perception/cones), for Skidpad and Acceleration, only when the relay
-runs the lidar20 sensor variant.
-
-Processes (ManagedProc): each in its own hidden console (Ctrl+C reaches it alone), logged to a file, in a
-kill-on-close job. stop(): Ctrl+C, wait, terminate only if it does not exit (never taskkill /F). Ctrl+C, not
-Ctrl+Break: Python ends at once on Ctrl+Break, without its finally blocks, and realcar_bringup would then leave its
-children to the job's hard kill (no clean DDS shutdown, stale shared memory).
-
-Services (probe_services): ac_relay.exe, a `ros2 bag record` (or data/notes/bag_loop.sh), foxglove_bridge (port
-8765), the game lock. A service already running is only shown, never stopped; the launcher may start one that is
-down and stops on close only what it started. A relay or recorder on another ROS domain is not this launcher's.
+build_plan: the run panel's selection -> the processes to start (real-car stack: realcar_bringup.py; simple driver:
+drive.py --env ros; measure only: nothing, the launcher holds the game lock) and the judge's /ac/event/select.
+ManagedProc: each child in its own hidden console, logged, in a kill-on-close job; stop() is Ctrl+C, wait, terminate.
+probe_services: ac_relay.exe, a bag recorder, foxglove_bridge, the game lock; a service already running is only shown,
+and on close the launcher stops only what it started.
 """
+# EXT(Windows): Ctrl+C, not Ctrl+Break: Python ends at once on Ctrl+Break, without its finally blocks, and
+# realcar_bringup would leave its children to the job's hard kill (no clean DDS shutdown, stale shared memory).
 from __future__ import annotations
 
 import json
@@ -303,7 +290,7 @@ def make_job():
 
 def service_command(name: str, judge_args: list | None = None) -> list | None:
     """How the launcher starts a service that is down (None: not available here). judge: the event judge
-    (apps/laplab/judge.py, docs/19) with no selection (idle); the run panel's selection reaches it on
+    (apps/laplab/judge.py) with no selection (idle); the run panel's selection reaches it on
     /ac/event/select. judge_args: its extra arguments (default: the game's tracks)."""
     main = main_checkout()
     if name == "judge":

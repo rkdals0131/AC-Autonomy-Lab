@@ -1,31 +1,11 @@
 """System-identification maneuvers in an open area, on any episode environment (game, DynEnv, kinematic).
 
-  # in the game (relay running, Practice on a map with an open area, e.g. ACL Proving Ground `all` / `open`)
-  pixi run python apps/laplab/maneuvers.py --session sysid_open1
-  pixi run python apps/laplab/maneuvers.py --session sysid_open1 --only circle,launch --repeats 2
-  # offline check of the plan (no game)
+  pixi run python apps/laplab/maneuvers.py --session sysid_open1 [--only circle,launch --repeats 2]
   pixi run python apps/laplab/maneuvers.py --env dyn --dyn-model bridge/recordings/models/<car>.json --session t
 
-Each run: teleport to the maneuver's start pose inside the open area, standing start, the maneuver, brake to a
-standstill, release. The data itself is what the relay publishes (recorded by the bag recorder); this tool writes
-bridge/recordings/sysid/<session>/runs.jsonl with one line per run: kind, parameters, status, sim-time window,
-DriveControl epoch (to find the run in the bag) and a summary (speeds, accelerations, slip angles), plus a
-10 Hz trajectory in traj/<run>.json. Rerunning with the same --session skips the runs already done.
-
-Maneuvers (`PLAN` lists the default set):
-- circle:       constant radius R, speed ramped from v0 at `rate` m/s^2 until the car cannot hold the radius
-                (runs wide by > `wide_m` or body slip > `beta_lim_deg`), then held just below that speed for
-                `hold_s`. Steady-state cornering map up to the limit.
-- circle_pedal: steady on a circle at v, then the steering is frozen and a pedal step applied (throttle level,
-                lift-off, or brake level) for `dur_s`: combined slip, rear slip angles past the linear range.
-- step_steer:   straight at v, throttle frozen, steering step of `amp` (normalized) held for `hold_s`.
-- ramp_steer:   straight at v (speed held by the PI), steering ramped at `rate` per second up to `max`.
-- launch:       standing start with a fixed throttle (no traction control) to `v_end` or `dist_m`.
-- throttle_off: straight at v, then throttle and brake 0 for `off_s` (coast / regen at low speed).
-- brake:        straight at v, then a fixed brake level to a standstill.
-- coast:        straight at v, then pedals 0 until `v_end` (or the area ends: status truncated).
-The runner brakes to a stop early when the car would otherwise leave the area (status truncated) or spins
-(body slip > 35 deg: aborted). A human takeover stops everything (exit code 2).
+Each run: teleport to the start pose, the maneuver, brake to a standstill, release; one line per run in
+bridge/recordings/sysid/<session>/runs.jsonl (kind, params, status, sim-time window, DriveControl epoch) and a 10 Hz
+trajectory. Kinds: circle, circle_pedal, step_steer, ramp_steer, launch, throttle_off, brake, coast (default_plan).
 """
 from __future__ import annotations
 

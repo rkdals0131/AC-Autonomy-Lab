@@ -1,18 +1,11 @@
-"""Robustness of a driver over randomized Formula Student layouts (A4, docs/10 section 11): distributions of DNF,
-cones and fallbacks, not best laps.
+"""Robustness of a driver over randomized Formula Student layouts: distributions of DNF, cones and fallbacks.
 
     pixi run python apps/laplab/mpc/randeval.py gen --endurance 101-108 --skidpad 201-206 --jitter 0.10
-    pixi run python apps/laplab/mpc/randeval.py run --out a4_rand_endu --layouts endu --conds "nominal,grip x0.95" \
+    pixi run python apps/laplab/mpc/randeval.py run --out rand_endu --layouts endu --conds "nominal,grip x0.95" \
         --cand "name=mpc,driver=mpc.driver:make,est=st,fc=on,params=..." --cand "..." --workers 2
-    pixi run python apps/laplab/mpc/randeval.py report bridge/recordings/bench/a4_rand_endu/results.json
 
-Layouts (tools/trackgen, synthetic; written to bridge/recordings/tracks_rand/, git-ignored, never tracks/):
-- endurance: tools/trackgen/endurance.generate(seed), FS-rule layouts (330-480 m, slaloms, hairpins, 4 m lanes);
-- skidpad: the FS skidpad (fixed by the rules);
-- every cone moved by N(0, jitter) in x and y (cones are never placed exactly; the course planner works from the
-  nominal geometry, the car must miss the cones where they really are). With perception conditions (bench 'perc' /
-  'real', skidpad only) the course is fitted from detected cones as in bench.py.
-Runs bench.run_job unchanged; only Track.load / SkidpadGeometry.load read 'rand_*' ids from that folder.
+Layouts: tools/trackgen endurance seeds and the FS skidpad, every cone moved by N(0, jitter), written to
+bridge/recordings/tracks_rand/ (gitignored). Runs bench.run_job; 'rand_*' ids load from that folder.
 """
 from __future__ import annotations
 
@@ -61,8 +54,7 @@ def gen_layout(kind: str, seed: int, jitter: float, out_dir: Path = RAND_DIR) ->
     return tid
 
 
-# P1's calibrated detector table (docs/17; data/, gitignored), x2 as P1 recommends for robustness runs: the bench
-# 'perc mid / high' presets are 5-8x more pessimistic than a LiDAR pipeline on the skidpad course fit.
+# the calibrated detector table (data/, gitignored), x2 for robustness runs
 PERC_TABLE = REPO / "data" / "recordings" / "perception" / "eval" / "table_hoop_real" / "perc_table.json"
 
 

@@ -1,19 +1,10 @@
 """Sensor geometry and a synthetic cone scene for perception work (numpy only).
 
-- Mount / CameraModel: the relay's mount convention (bridge/common/coord_frames.hpp basis_from_rpy_deg: R = Rz(yaw)
-  Ry(pitch) Rx(roll) in FLU, pitch + = nose down) and its pinhole model (square pixels, `fov_deg` is the VERTICAL
-  field of view, cx = w/2, cy = h/2 as published in camera_info; `pix_center` = -0.5 gives the pixel-centre
-  convention where pixel i spans [i - 0.5, i + 0.5]).
-- lidar_from_depth: a line-for-line numpy port of bridge/core/depth_lidar.cpp (sample_lidar_from_depth), so recorded
-  depth images can be turned into the relay's LiDAR offline and the relay's behaviour can be tested here.
-- LidarSpec + emulate_lidar: a more realistic LiDAR from a depth image (any beam table, range noise, dropouts by range,
-  beam divergence / mixed pixels, intensity from the RGB image, motion distortion of a spinning sweep). This is the
-  prototype of the relay fixes proposed in docs/15_perception.md.
-- render_scene: ray-cast depth + RGB of flat ground and FS cones (the trackgen mesh sizes) for tests and for
-  detector development without the game.
-
-Frames: base_link FLU (x fwd, y left, z up, origin on the ground under the rear axle); camera link FLU at the mount;
-optical frame x right, y down, z forward.
+- Mount / CameraModel: the relay's mount convention (coord_frames.hpp basis_from_rpy_deg, FLU, pitch + = nose down)
+  and pinhole model (`fov_deg` VERTICAL, cx = w/2, cy = h/2 as camera_info publishes).
+- lidar_from_depth: a line-for-line numpy port of bridge/core/depth_lidar.cpp (sample_lidar_from_depth).
+- LidarSpec + emulate_lidar: a realistic LiDAR from a depth image; render_scene and the rotating sweep: ray-cast scenes.
+Frames: base_link FLU (origin on the ground under the rear axle); optical frame x right, y down, z forward.
 """
 from __future__ import annotations
 
@@ -212,7 +203,7 @@ LIDAR_MODELS = {
     "os1_128": (uniform_beams(128, -22.5, 22.5), 0.35, 0.02, 45.0, 360.0),
     "os2_128": (uniform_beams(128, -11.25, 11.25), 0.18, 0.025, 120.0, 360.0),  # long range, narrow v-fov
     "hesai_xt32": (uniform_beams(32, -16.0, 15.0), 0.18, 0.01, 60.0, 360.0),
-    "relay16": (uniform_beams(16, -12.0, 8.0), 110.0 / 319.0, 0.0, 45.0, 110.0),  # what the relay emits now
+    "relay16": (uniform_beams(16, -12.0, 8.0), 110.0 / 319.0, 0.0, 45.0, 110.0),  # what the relay emits
 }
 
 
@@ -240,12 +231,9 @@ class LidarSpec:
 def emulate_lidar(depth: np.ndarray, cam: CameraModel, spec: LidarSpec, rng: np.random.Generator,
                   rgb: np.ndarray | None = None, twist: tuple[float, float, float] | None = None,
                   az_range_deg: tuple[float, float] | None = None) -> np.ndarray:
-    """A LiDAR sweep from a depth image (the camera's coverage limits the sweep to its h-fov).
-    Returns (N, 7) float32: x, y, z (lidar = camera link FLU), range, ring, intensity (0..1, from the RGB image's
-    luminance when given, else NaN: the relay has no intensity), t (s after the sweep's reference time, as a real
-    sensor's per-point time field; 0 without a sweep).
-    twist = (vx, vy, yaw_rate) of the sensor: a sweep column measured dt after the reference time sees the world from
-    where the sensor is then, but is reported in the reference frame (no deskew): motion distortion."""
+    """A LiDAR sweep from a depth image (h-fov limited by the camera). Returns (N, 7) float32: x, y, z (camera link
+    FLU), range, ring, intensity (from the RGB luminance, else NaN), t (s after the sweep's reference time). twist =
+    (vx, vy, yaw_rate) of the sensor: each column sees the world from where the sensor is then (motion distortion)."""
     h, w = depth.shape
     f, cx, cy = cam.f, 0.5 * w, 0.5 * h
     half_cam = math.atan(0.5 * w / f)
@@ -445,7 +433,7 @@ def accel_scene(length: float = 75.0, half_w: float = 1.5, spacing: float = 5.0)
 # ----------------------------------------------------------------------------------------------- rotating sweep
 @dataclass
 class RotatingSpec:
-    """A rotating column LiDAR (the relay's lidar20 model, docs/17 section 11): columns_per_rev columns per
+    """A rotating column LiDAR (the relay's lidar20 model): columns_per_rev columns per
     revolution of period_s, column c at time c * period_s / columns_per_rev after the revolution start and azimuth
     180 - c * 360 / columns_per_rev deg (clockwise from above), rings uniform in [min_elev_deg, max_elev_deg]
     (ring 0 lowest); only azimuths in [az_min_deg, az_max_deg] are emitted."""

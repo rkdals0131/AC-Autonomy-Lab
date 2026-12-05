@@ -1,33 +1,11 @@
-"""Gated policy control (docs/09_policy_contract.md section 8): the policy drives, a reference driver (trim or MPC)
-runs alongside every frame, and every policy command is checked before it is sent.
+"""Gated policy control: the policy drives, a reference driver (trim or MPC) runs alongside every frame, and every
+policy command is checked before it is sent.
 
-    gate per frame (the policy's proposal cmd_p, the reference's cmd_r, the estimator output seen):
-      1. hold cmd_p for HORIZON frames (0.5 s) and predict with the single-track model from seen (the estimator
-         output is already latency-compensated): no closed-loop policy rollout (too expensive);
-      2. every predicted pose inside the corridor with a margin relative to the course: car edge to the corridor edge
-         >= clip(path clearance - MARGIN_DEV, MARGIN_FLOOR, MARGIN) where the path clearance is the reference path's
-         own room at that point (corridor width - half width; Skidpad racing line ~0.23 m, so a fixed 0.10 m left
-         the policy 0.13 m); defaults 0.20 m / 0.0 m / 0.10 m;
-      2b. no predicted footprint touching a known cone (clearance >= CONE_MARGIN, 0 m; the timing's cone-hit box
-         test as a distance): the course's cones (make(): course_cones), or a perception map via set_cones; the
-         corridor alone missed cones at the Skidpad crossing (G2b, docs/11 11.5–11.7);
-      3. slip under the limit: |front slip| <= alpha_pk_front + 1 deg, |rear slip| <= alpha_pk_rear + 1 deg (v > 3 m/s);
-      4. close to the reference: |steer_p - steer_r| <= 0.15, |long_p - long_r| <= 0.5;
-      5. any violation: the reference's command is sent; after a trip at least HOLD frames (0.25 s) of reference,
-         then after RETURN consecutive passes the command is blended back to the policy over BLEND frames
-         (cmd = (1-w) ref + w policy, w rising linearly; a failed check during the blend goes back to the reference).
-         Trips, the policy share (sum of w) and the reasons are counted.
-After the scored part (stop_mode) the reference drives. The executed command goes into the policy's action history
-(and the reference's actuator memory: collect.sync_state), so both stay consistent with what the car did.
-
-Bench / drive.py candidate (module:attr; the reference is the trim driver with the candidate's params, or
-LAPLAB_GATE_REF='mpc' for the MPC with them (then params= is an MPC params file, e.g. A4's skid_mpc_grip_hi_store);
-the model from model=; the prediction model from LAPLAB_GATE_MODEL or the v3c DynEnv model; GateConfig overrides
-from LAPLAB_GATE_CFG (JSON, e.g. '{"margin_dev_m": 0, "blend": 0}' = the G2 gate); the policy is checked
-against LAPLAB_POLICY_CONTRACT / _STEER_RATE / _PROFILE as policy.driver.make does). set_actuator (actuator.
-notify_actuator, a virtual actuator) is passed on to the reference.
+Per frame cmd_p is held for HORIZON frames and predicted with the single-track model; it passes when every predicted
+pose keeps the corridor margin and the cone clearance, slip stays under the peak + 1 deg, and it is close to cmd_r.
+Any violation sends the reference for at least HOLD frames, then blends back to the policy over BLEND frames.
     --cand "name=gated,driver=policy.gate:make,est=st,model=<x.onnx>,params=<teacher params.json>,transitions=clothoid"
-The candidate's est= must be the model's obs_source spec (bench checks it: GatedDriver.obs_source).
+Env: LAPLAB_GATE_REF=mpc, LAPLAB_GATE_MODEL, LAPLAB_GATE_CFG (GateConfig overrides as JSON).
 """
 from __future__ import annotations
 

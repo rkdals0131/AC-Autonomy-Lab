@@ -1,37 +1,11 @@
-"""DynEnv behind the platform side of the ROS contract (contract.py, docs/16 section 2.2): an AC-free stand-in for the
-car's car_bridge whose plant is a DynEnv model (the spec's, in realcar_bringup --mock), so the bringup verdict tests
-the stack on the car's dynamics, not on a kinematic toy (mock_ac: no tyre slip, its own steering and a fixed 7.5 m/s^2).
+"""DynEnv behind the platform side of the ROS contract (contract.py): an AC-free stand-in for the car's car_bridge
+whose plant is a DynEnv model, with the relay's QoS, topics and virtual cone detector.
 
-    # realcar_bringup --mock <track> starts it; alone, on a private domain (never the game's 43):
     python apps/laplab/dyn_platform.py --track FSK-2026-Skidpad --model <DynEnv model JSON> \
         --vehicle docs/profiles/fs_spec_example.json --domain 56 --stats <file.json>
 
-Publishes, with the relay's QoS (state topics reliable depth 10, the cone detector best effort depth 2, the config
-latched), stamped with the platform clock (seconds since start, as the game's sim clock):
-- /ac/ground_truth/ego/odom: base_link (rear axle) pose and body twist, every plant frame (the car's INS)
-- /ac/vehicle/state: speed, gear, applied steering (hand-wheel deg, + right) / pedals, body rates and accelerations;
-  rpm NaN, no lap fields (as the car)
-- /ac/wheels/state: wheel speeds, road-wheel angles, rolling radius; loads, slips, forces NaN (as the car)
-- /ac/drive/state: armed, epoch, last sequence, disarm reason, applied commands (every frame)
-- /ac/sensing/cones: the relay's virtual cone detector (sensor_synthesizer.cpp simulate_cone_scan: range, FOV,
-  occlusion, detection probability, range / bearing noise, colour errors) with the preset's cone_detector block, on
-  the track's surveyed cones, seeded
-- /ac/sensors/config: vehicle_spec.platform_config of --vehicle (latched JSON)
-Serves:
-- /ac/drive/control: arm = a new epoch for that owner; the car is armed by the first command of the epoch (as the
-  relay + game). Disarm request -> DISARM_HOST.
-- /ac/sim/command: TELEPORT (with the request's body velocity vx, vy: 0 = standing; refused while armed, people
-  put the car at the start) and SET_VELOCITY (the body velocity where the car is, armed or not, yaw rate and wheel
-  speeds kept: the game's velocity kick); /ac/sim/command_result. vx, vy as the game's: base_link axes, at the
-  point VehicleState.velocity_base_mps reports.
-Drive-by-wire as the car_bridge: a command lease of contract.COMMAND_LEASE_S from the arrival of the newest command
-of the epoch; a lost lease disarms (TIMEOUT) and stays disarmed for that epoch (the car never re-arms on its own).
-Disarmed, the plant gets no throttle, full brake and the wheel straight (the car's brakes hold it).
-Real time: one plant frame per model dt on absolute deadlines (a frame later than one dt skips ahead, no burst); the
-ROS callbacks run on their own executor thread. --stats writes the frame timing, the late frames and the lease
-events on exit (Ctrl+C, --seconds or --stop-file).
-ROS_DOMAIN_ID: --domain (or the environment's), set in-process before rclpy starts and checked from inside the node;
-the game's 43 is refused.
+Drive-by-wire as the car_bridge: a lost command lease disarms for the rest of the epoch. One plant frame per model
+dt on absolute deadlines; the game's ROS domain 43 is refused.
 """
 from __future__ import annotations
 
@@ -260,8 +234,7 @@ class DynPlatform:
                 self.stats["delivery_ms_max"] = max(self.stats["delivery_ms_max"], round(d, 1))
                 ev = self.stats["lease_events"][-1] if self.stats["lease_events"] else None
                 if ev is not None and ev["epoch"] == m.epoch and "next_sent_gap_ms" not in ev and self._sent_ns:
-                    # the first command after a lost lease: sent within the lease of the one before (the platform or
-                    # the delivery was late) or not (the sender was)
+                    # the first command after a lost lease: sent within the lease of the one before or not
                     ev["next_sent_gap_ms"] = round((int(m.sent_steady_ns) - self._sent_ns) * 1e-6, 1)
                     ev["next_delivery_ms"] = round(d, 1)
                 if m.epoch != self.lost_epoch:
@@ -335,8 +308,7 @@ class DynPlatform:
 
     def _stamp(self, ahead: float = 0.0):
         from builtin_interfaces.msg import Time
-        # split the rounded nanoseconds, not the float: t_sim just below a whole second (k / 60 in floats) used to
-        # give sec = n - 1 with nanosec 1e9 % 1e9 = 0, a stamp 1 s early once a second (laps off by up to 1 s)
+        # split the rounded nanoseconds, not the float: a t_sim just below a whole second must not give nanosec 1e9
         sec, nanosec = divmod(int(round((self.t_sim + ahead) * 1e9)), 1000000000)
         return Time(sec=sec, nanosec=nanosec)
 
@@ -401,8 +373,7 @@ class DynPlatform:
         self._publish_cones()
         self.spin_thread.start()
         from lowprio import ControlThreads, process_counters
-        # the car_bridge's frame clock and drive lease: its plant loop and ROS executor at real-time thread priority,
-        # the class kept (lowprio.ControlThreads; the relay stand-in must not stall a frame or a command's arrival)
+        # the plant loop and ROS executor at real-time thread priority, the class kept (lowprio.ControlThreads)
         self.threads = ControlThreads()
         self.threads.tick()
         pc_prev = process_counters()
@@ -478,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
     keep_class()                                     # it starts up: lowprio.keep_class)
     if sys.platform == "win32":
         import ctypes
-        ctypes.windll.winmm.timeBeginPeriod(1)       # 1 ms waits for the executor and the frame pacing
+        ctypes.windll.winmm.timeBeginPeriod(1)       # EXT(Windows): 1 ms timer resolution for the frame pacing
     plat = DynPlatform(a.track, a.model, a.vehicle, seed=a.seed, tracks_dir=Path(a.tracks_dir))
     print(f"dyn_platform: {a.track} on {a.model}, dt {plat.dt:.4f} s, domain {plat.domain}", flush=True)
     code = 0

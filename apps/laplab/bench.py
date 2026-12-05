@@ -2,48 +2,10 @@
 
   pixi run python apps/laplab/bench.py --suite standard --seeds 5 --workers 6 \
       --cand name=trim_cl1,driver=trim,params=bridge/recordings/laptune/ksae_cl1/best.json,transitions=clothoid \
-      --cand name=path_n2,driver=path,params=bridge/recordings/laptune/skid_night2/best.json \
-      --event skidpad:FSK-2026-Skidpad:ksae --env dyn:bridge/recordings/models/ucm_2016_dyn_v0.json \
-      --out bridge/recordings/bench/<name>
+      --event skidpad:FSK-2026-Skidpad:ksae --env dyn:bridge/recordings/models/ucm_2016_dyn_v0.json
 
-A run = candidate x event x environment x condition x seed. Each run is one episode (episode.run_episode); the
-timer and the cone-hit penalties always use the GT course and the true state, the driver gets what the condition
-gives it (noise.NoisyEnv) and drives a path built from the GT or the ESTIMATED cone map (perception.py).
-
-Candidates (`Candidate`): a driver factory + parameters (+ course options of its own planner: `transitions`,
-  `friction_circle` (circuits: auto | on | off)).
-  driver: 'path' (PathDriver), 'trim' (TrimDriver), 'launch' (accel.LaunchDriver), 'course' (the course's own
-  choice), or 'module:attr' - any importable callable (apps/laplab is on sys.path)
-      factory(path, vehicle, params, course=None) -> driver     (course is passed only if accepted)
-  driver_stack() builds the same driver (+ estimator) for bench.py, robust.py (--cand) and drive.py.
-  model=<path>: passed to a 'module:attr' factory that takes a `model` keyword (a policy's ONNX file, ...).
-  A driver that declares `obs_source` ('estimator:<spec>', policy contract docs/09) must get exactly that
-  observation: driver_stack refuses a candidate whose est= differs (est none <-> 'estimator:none').
-  est_delay=<frames>: the estimator's actuator dead time (steering and pedals) for this run instead of the model
-  JSON's delay_frames (an effective value: plant dead time; the measured game transport delay is 1 frame, docs/07).
-  Equivalent to the estimator option act=<frames>; recorded in the candidate (results meta) and in row["est"].
-  A driver with summary() (e.g. mpc.driver.MpcDriver: solve times, fallback share) adds row["driver"].
-  act_profile=<profile.json>: the real car's actuator (actuator.py, docs/14) between the driver stack and the plant
-  (actuator.ActuatedDriver, outermost): steering delay / dynamics / rate limit / backlash, pedal lags. A DynEnv
-  model's own `actuator` block is then bypassed (applied once). row["act"]: lag / rate saturation summary.
-  A driver needs reset() and act(obs) -> Command; optional stop_mode (bool attribute; without it the harness
-  brakes after the scored part) and predicted_time(). An MPC, an imitation or RL policy, or an e2e net plugs in
-  as such a factory; with `privileged: false` conditions it gets no per-wheel signals, so it must not need them.
-Events: 'skidpad:<track>:<scoring>', 'accel:<track>', 'circuit:<track>' (perception is skidpad/accel only).
-Environments: 'dyn:<model.json>' (DynEnv, the fitted model; robust.py's model perturbations apply), 'kinematic'.
-Conditions (`CONDITIONS`, one dict; `SUITES` lists them): model perturbation (robust.SCENARIOS name),
-  localization noise (noise.LOC_LEVELS spec), privileged on/off (+ slip estimate), perception level
-  (perception.PERC_LEVELS) and protocol. Stochastic conditions run `seeds` times; the seeds are shared between
-  candidates (common random numbers: the same noise for everyone).
-Estimator (estimator.py): a candidate may put a state estimator between the observation and its driver
-  (`est=st+filt`, see estimator.estimator_config). It uses the NOMINAL model JSON of the environment (it does not
-  know the perturbation) and the measurement stamps (as a ROS stack would use header stamps). Conditions with
-  slip_est then get the estimator's slip angles (from the predicted state) instead of noise.py's.
-Localization without GT (localization.py, docs/07 section 8): conditions with `fusion` (gnss | cones | dr, '*2'
-  = twice realcar.NOISE) give the driver the EKF estimate from emulated real-car sensors (localization.FusionEnv)
-  instead of GT + noise; the run's frame is the start pose, the car stands at the start for the static look (gyro
-  calibration), the perception map and the landmarks (package cones: the static course) use the same cone scans.
-Output: results.json (every run) and REPORT.md (per condition and aggregate: mean, worst, DNF rate, CVaR 20 %).
+A run = candidate x event x environment x condition x seed (one episode); timer and cone hits use the GT course and
+state, the driver gets what the condition gives it. Candidates: see Candidate and driver_stack; conditions: CONDITIONS.
 """
 from __future__ import annotations
 
@@ -81,9 +43,8 @@ MAX_WORKERS = 6
 DNF_NO_COURSE = 2000.0       # cost when no course could be fitted (nothing driven)
 
 # ----------------------------------------------------------------------------------------------- conditions
-# One dict: name -> condition. Fields (all optional): group, model (robust.SCENARIOS name), loc (noise spec),
-# perc (perception level / spec or None = GT map), protocol (static | survey | online), privileged, slip_est,
-# look_s (static look), survey_mps, refit_s.
+# name -> condition. Fields (all optional): group, model (robust.SCENARIOS name), loc (noise spec), perc (perception
+# level / spec or None = GT map), protocol (static | survey | online), privileged, slip_est, look_s, survey_mps, refit_s
 CONDITIONS: dict[str, dict] = {"nominal": {"group": "nominal"}}
 for _n in robust.CHECK_SET[1:]:
     CONDITIONS[_n] = {"group": "model", "model": _n}
@@ -105,8 +66,7 @@ CONDITIONS["real mid + grip x0.95"] = {"group": "real", "model": "grip x0.95", "
                                        "privileged": False, "slip_est": True, "protocol": "online"}
 CONDITIONS["real mid + delay +1 frame"] = {"group": "real", "model": "delay +1 frame", "loc": "mid", "perc": "mid",
                                            "privileged": False, "slip_est": True, "protocol": "online"}
-# sensor latency alone, in whole frames at 60 Hz (the delivered state is the newest at least this old; the
-# latency_s is set half a frame below N frames so the frame count is exact)
+# sensor latency alone, in whole frames at 60 Hz (latency_s half a frame below N frames)
 LATENCY_FRAMES = (1, 2, 3, 4, 5, 6, 7, 8)
 for _f in LATENCY_FRAMES:
     CONDITIONS[f"latency {_f}f"] = {"group": "latency", "loc": {"latency_s": round((_f - 0.5) / 60.0, 5)}}
@@ -118,8 +78,8 @@ for _f in (3, 5, 8):
 CONDITIONS["real mid + no vy"] = {"group": "real", "loc": "mid", "perc": "mid", "privileged": False, "slip_est": True,
                                  "protocol": "online", "vy": False}
 
-# state from real-car sensors (localization.py): the perception course (calibrated `lidar` table, ghost mapper,
-# online refits), GT state as the reference, then each sensor package at 1x and 2x realcar.NOISE
+# state from real-car sensors (localization.py): the perception course, GT state as the reference, then each sensor
+# package at 1x and 2x realcar.NOISE
 CONDITIONS["perc lidar online"] = {"group": "fusion", "perc": "lidar", "protocol": "online", "mapper": "ghost"}
 for _pk in ("gnss", "cones", "dr"):
     for _k in (1, 2):
@@ -252,10 +212,9 @@ def course_options(cand) -> dict:
 
 def driver_stack(cand, path, vehicle, params: dict, course, est_model: dict | None, wrap=None,
                  external_commit: bool = False, own_estimator: bool = True):
-    """The candidate's driver as every harness runs it: factory -> PolicyAdapter (if needed) -> wrap(drv)
-    (e.g. perception.OnlineRefit) -> EstimatedDriver (if the candidate has an estimator; est_model: the NOMINAL
-    model JSON dict or None for synthetic defaults). own_estimator=False: no EstimatedDriver (the caller feeds
-    the driver a shared estimate of the same spec; drive.py). Returns (driver, EstimatorConfig or None)."""
+    """The candidate's driver as every harness runs it: factory -> PolicyAdapter (if needed) -> wrap(drv) ->
+    EstimatedDriver (est_model: the NOMINAL model JSON dict or None). own_estimator=False: no EstimatedDriver.
+    Returns (driver, EstimatorConfig or None)."""
     c = as_candidate(cand)
     raw = make_factory(c.driver, model=c.model or None)(path, vehicle, params, course=course)
     check_obs_source(raw, candidate_estimator(c))
@@ -321,9 +280,8 @@ def check_obs_source(driver, estimator_spec) -> None:
 
 
 def make_factory(name: str, model: str | None = None):
-    """Driver factory by name: factory(path, vehicle, params, course=None) -> driver. A 'module:attr' callable
-    may take (path, vehicle, params) or (path, vehicle, params, course=...); model (the candidate's model=) is
-    passed as model= to a callable that takes it, and is an error for one that does not."""
+    """Driver factory by name: factory(path, vehicle, params, course=None) -> driver. A 'module:attr' callable may
+    take course=; model (the candidate's model=) goes to a callable that takes it, else it is an error."""
     if model and ":" not in name:
         raise ValueError(f"driver '{name}' takes no model= (candidate model={model})")
     if name == "path":
@@ -516,8 +474,7 @@ def run_job(job: dict) -> dict:
                         detector=fdet, mapping=mapping, landmarks=CourseLandmarks.from_course(course),
                         privileged=cond.get("privileged", False), slip=cond.get("slip"))
     elif noisy:
-        # with an estimator, the estimator makes the slip-angle estimate (from its predicted state) instead of
-        # noise.py's single-track estimate at the measurement time
+        # with an estimator, its slip angles replace noise.py's estimate
         slip_est = cond.get("slip_est", False) and (ecfg is None or ecfg.slip == "off")
         env = NoisyEnv(env, lcfg, privileged=cond.get("privileged", True), slip_est=slip_est,
                        seed=r_env, perception=mapping, loc_process=proc, vy=cond.get("vy", True))
@@ -600,9 +557,8 @@ def run_bench(candidates: list[Candidate], events: list[dict], envs: list[dict],
 
 
 # ----------------------------------------------------------------------------------------------- scenario cost
-# Scenario sets for noise-robust tuning (tune.py --env dyn --robust --robust-set <name or a,b,c>): model
-# perturbations mixed with sensing-noise conditions. The seeds are fixed per condition and event (common random
-# numbers), so every candidate of a tuning run sees the same noise.
+# Scenario sets for noise-robust tuning (tune.py --robust-set): model perturbations mixed with sensing noise; seeds
+# fixed per condition and event (common random numbers)
 ROBUST_SETS: dict[str, list[str]] = {
     "model": list(robust.TUNE_SET),
     "mix": ["nominal", "grip x0.95", "front grip x0.95", "rear grip x0.95", "delay +1 frame", "loc mid",

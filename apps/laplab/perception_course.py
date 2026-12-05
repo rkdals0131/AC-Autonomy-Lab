@@ -1,33 +1,10 @@
-"""Course node: cone map + course fit + refits in their own process (P1, docs/17 section 10.9).
-
-The real car runs mapping and course estimation beside the controller, not inside it. This node takes the cone
-detections (ac_msgs/ConeArray, base_link, capture stamps) and the pose (--odom: GT odom in the game, an INS or an
-estimated odom on the car), keeps the map, fits the event's course and publishes it; the driver
-(drive.py --perception ...,remote=1) only builds the path from it and swaps it in at its safe point
-(perception_live.RemoteRefit). Topics (contract v1, docs/16 section 2, contract.py):
-
-  /ac/perception/course_cmd  ac_msgs/CourseCommand   driver -> node  CMD_RESET, episode, header.stamp = the time from
-                                                     which the car stands at the start (a new map)
-  /ac/perception/course      ac_msgs/CourseEstimate  node -> driver  episode, seq, phase (static|online|failed), kind,
-                                                     the event geometry (skidpad | accel block + cones), reference line
-                                                     and lane edges, quality (fit rms, cones, scans), limited, pose0
-  /ac/perception/map         ac_msgs/ConeArray       node -> anyone  map cones in the odom frame (2 Hz),
-                                                     confidence = hits / scans since the reset
-  /ac/viz/perception/map     MarkerArray             the same map for Foxglove (2 Hz): a cylinder per cone in its
-                                                     colour, opacity from the confidence (docs/20)
-  /diagnostics               DiagnosticArray         heartbeat (1 Hz; WARN while an episode runs without poses)
-
-Inside, a course is a payload dict (CourseServer.step(): "episode", "seq", "phase", "stamp", "kind", "geo" (course
-parameters), "fit", "quality" {"rms_m", "n", "map_cones", "scans"}, "limited", "pose0"); payload_to_msg /
-msg_to_payload convert it at the topic. --transport json keeps the old std_msgs/String JSON topics (one release,
-for an install without the new messages; auto picks json only when ac_msgs has no CourseEstimate).
-
-Protocol: after a reset the node maps the scans stamped after it; once look_s of pose time has passed (and
-min_scans scans) it publishes the static course (cones seen in >= static_frac of the scans). Then every refit_s
-it refits the growing map and publishes only when a course parameter moved by >= min_change_m (each refit is
-limited to max_step_m from the last published course), so the driver rebuilds its path only for real changes.
+"""Course node: cone map + course fit + refits in their own process, beside the controller.
 
   pixi run python apps/laplab/perception_course.py --event skidpad:acl_proving_ground-all:ksae
+
+In: cone detections (ac_msgs/ConeArray), --odom, /ac/perception/course_cmd (CMD_RESET: a new map). Out:
+/ac/perception/course (the static course after look_s, then a refit every refit_s when a parameter moved by
+>= min_change_m), /ac/perception/map (2 Hz), /ac/viz/perception/map, /diagnostics. --transport json: String JSON.
 """
 from __future__ import annotations
 

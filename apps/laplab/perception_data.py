@@ -2,16 +2,9 @@
 
   pixi run python apps/laplab/perception_data.py <bag_dir> [--out labels.npz] [--every 1] [--static-every 10]
 
-The bag holds (data/notes/p1 recording session): /ac/lidar/<L>/points, /ac/camera/<C>/{image_raw,
-depth/image_raw, camera_info}, /ac/camera/C_FRONT/preview/image/compressed, /ac/ground_truth/{cones, ego/odom},
-/ac/sensing/cones, /ac/debug/cone_detection_truth, /ac/vehicle/state, /tf_static, /ac/sensors/config.
-
-Nothing is copied: `BagFrames` streams frames out of the bag (pass 1 reads the small topics: poses, GT cones,
-mounts, the virtual detector; pass 2 the images and point clouds, grouped by their common stamp). `label_frame`
-makes the auto-labels of one frame: every GT cone in base_link, its range / bearing from the LiDAR, the pixel box
-in the camera, the visible fraction (surface samples on the camera-facing half of the cone compared with the
-depth image, so cones hidden by other cones or by the car are marked) and the number of LiDAR points on it.
-Needs the ROS environment (message deserialization).
+`BagFrames` streams frames out of the bag (pass 1: poses, GT cones, mounts, virtual detector; pass 2: images and
+clouds by common stamp). `label_frame` labels one frame: each GT cone's range / bearing, pixel box, visible fraction
+(against the depth image) and LiDAR point count. Needs the ROS environment.
 """
 from __future__ import annotations
 
@@ -248,9 +241,8 @@ class BagFrames:
 
     @property
     def camera_stamp_offset(self) -> float:
-        """Pose-lookup offset for the bag's camera / depth / LiDAR stamps: 0 when the relay stamps the render
-        time (/ac/sensors/config camera_stamp == "capture"), else -1/60 s (older relays stamp a frame one game
-        frame after it was rendered; measured with perception_bench.py offset)."""
+        """Pose-lookup offset for the bag's camera / depth / LiDAR stamps: 0 when /ac/sensors/config camera_stamp is
+        "capture", else -1/60 s (that relay stamps a frame one game frame after its render)."""
         try:
             cfg = json.loads(self.st.config) if self.st.config else {}
         except ValueError:

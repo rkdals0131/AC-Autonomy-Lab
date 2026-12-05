@@ -1,57 +1,10 @@
 """MPC driver: the Frenet tracking NMPC (ocp.py) behind the laplab driver interface, with a trim driver in shadow.
 
-    bench candidate:  driver=mpc.driver:make,est=st,params=<best.json of the trim/path driver>,transitions=clothoid
-    drv = make(path, vehicle, params, course=None)       # factory (bench.make_factory signature)
+    bench candidate: driver=mpc.driver:make,est=st,params=<best.json of the trim/path driver>,transitions=clothoid
 
-Per frame (act):
-- the trim driver (trim.TrimDriver, same path and params) always runs in shadow, so its integrators and pedal
-  slews are warm for a bumpless fallback; it also drives the launch (below `mpc_v_on`, default 4 m/s) and the
-  stop after the scored part;
-- initial state: the observation as given. With an estimator in front (bench est=st) that is the StateEstimator's
-  prediction at frame n + d_steer, where the command sent now takes effect; delta and Fx are the previous executed
-  command (inverse steering polynomial / pedal map);
-- one SQP-RTI iteration warm-started with the previous solution shifted by the measured frame period (5 iterations
-  after a reset or a handover); stage data from mpc.refs (curvature, corridor, speed profile);
-- frame timing: the frame period is measured from the observation clock (o.t differences, low-passed and clipped
-  to [0.25, 4] x 1/60 s), never assumed: the game's frame rate is not locked (seen at 160 Hz) and the relay
-  publishes at 100 Hz. The warm-start shift, the disturbance observer and the command sample use it;
-- delay: transport is a configuration, not a constant. With bench est=st the estimator in front predicts over its
-  own delay_frames (the DynEnv models' value, 2, an effective figure from the rollout fit that also absorbs
-  compliance/relaxation). Alone, `mpc_est_act` >= 0 runs an internal StateEstimator that predicts over that
-  many frames (the game: 1 frame transport + compute time, docs/07 section 7); -1 (default) = none;
-- command = the plan one (measured) frame ahead: steering via the inverse steering map, Fx to
-  throttle/brake via the inverse DynEnv powertrain/brake map (model_st.Pedals);
-- fallback: solver status not in {0, 2}, over the time budget, a large slack of the vehicle constraints (friction,
-  slip, bounds, power; not the corridor) in the first 0.4 s, or a non-finite result -> the previous plan's
-  shifted tail for at most 3 frames, then the trim driver until the MPC has been
-  healthy again for `RECOVER_FRAMES` frames (the MPC keeps solving in shadow);
-- solver watchdog: a solve that does not return within mpc_deadline_s retires the instance (it is never freed). A
-  spare instance, loaded on a worker thread when the driver is made, is swapped in at the next frame; it solves in
-  shadow and takes over after mpc_rearm_s of clean solves; at most mpc_rearm_max re-arms per episode (0 = trim
-  until the next reset, as before A4). The next spare loads in the background after each swap.
-Per-frame `log` (and `frames`, a list of them): solve time (acados time_tot), wall time of act, status, slack,
-fallback flag, mode; summary() aggregates them.
-
-The MPC's own model: model_st.fit_st of the nominal DynEnv model (default bridge/recordings/models/
-DEFAULT_MODEL = ucm_2016_dyn_v2.json, env LAPLAB_MPC_MODEL), constraint limits the minimum over the nominal model
-and the limit models (default none, env LAPLAB_MPC_LIMIT_MODELS, ';'-separated; e.g. v2;v1 for the A2 setting). Without those files (CI, other PCs): the synthetic
-dynenv.default_params(). Fits are cached under bridge/recordings/models/mpc/ (gitignored).
-
-Params (float, from the candidate's params; defaults below): mpc_v_on, mpc_lam, mpc_alpha_k (slip limit = k x the
-peak slip angle), mpc_clearance, mpc_v_scale, mpc_a_lat / mpc_a_acc / mpc_a_brake / mpc_v_max (speed profile
-overrides), mpc_ay_frac (factor on the steady-state lateral limit that caps the speed profile), mpc_budget_ms,
-mpc_slack_max, mpc_est_act, mpc_dist_k (disturbance observer speed), mpc_grip_tau / mpc_grip_vref_max (online grip
-estimate), mpc_slide_deg, mpc_deadline_s (solver watchdog), mpc_fb_slew (steering rate on the fallback to trim, x
-ddelta_max), mpc_speed_grip (1: the single-track tyres carry the model's speed-dependent grip, a separate fit; default
-0, docs/10 section 10), mpc_steer_tau (steering lag state time constant, s; < 0 auto: actuator profile / model
-compliance, 0 off), mpc_exec_band (the plan's steering state from the own last command within this band, rad, of
-the executed one; 0 the executed), mpc_warmup (dummy solves on a fresh solver; docs/10 section 13.10), mpc_rate_frac
-(speed cap where the path's steering needs more than this share of the rate limit,
-0 off), mpc_vref_reach (speed target capped at the speed reachable at full throttle + this, m/s; 0 off) (A4,
-docs/10 section 11), and runtime cost weights mpc_w_n / mpc_w_chi / mpc_w_v / mpc_w_r / mpc_w_ddelta /
-mpc_w_dfx / mpc_w_term / mpc_ddelta_max / mpc_dfx_max (same compiled solver); recovery (docs/10 section 15):
-mpc_recover, mpc_recover_tau, mpc_recover_max_deg, mpc_front_band, mpc_front_trim, the front-lock limit mpc_abs, and
-mpc_sim_timing (benchmarks: simulated solve latency instead of the wall clock).
+Per frame: one SQP-RTI iteration warm-started from the shifted previous plan; the command is the plan one measured
+frame period ahead. The trim driver runs in shadow, drives the launch and the stop, and takes over on a failed, late
+or hung solve (a spare solver instance swaps in). Params: DEFAULTS; per-frame log: `log` / `frames`, summary().
 """
 from __future__ import annotations
 
@@ -85,75 +38,47 @@ from mpc.refs import PathRef, path_profile, wrap_pi  # noqa: E402
 
 MODELS_DIR = REPO / "bridge" / "recordings" / "models"
 CACHE_DIR = MODELS_DIR / "mpc"
-# A2 choices (docs/10 section 7): slow disturbance observer (mpc_dist_k 0.3), online grip estimate (1 s, speed target
-# never raised by it), rear/front slip limit at 90 % of the fitted peak
 DEFAULTS = {"mpc_v_on": 4.0, "mpc_lam": 1.0, "mpc_alpha_k": 0.9, "mpc_clearance": 0.10, "mpc_v_scale": 1.0,
             "mpc_ay_frac": 1.08, "mpc_budget_ms": 12.0, "mpc_slack_max": 0.6, "mpc_est_act": -1.0,
             "mpc_dist_k": 0.3, "mpc_grip_tau": 1.0, "mpc_grip_vref_max": 1.0, "mpc_slide_deg": 3.0,
-            # solver watchdog: half the drive lease (contract.SOLVE_DEADLINE_MAX_S), so a missed deadline still leaves
-            # the frame, the trim command and the transport inside it; a hung call that returns late is revived
-            # (memory reset) at most mpc_revive_max times per episode, a spare loaded before the arm swaps in for one
-            # that does not (mpc_rearm_max); either drives again after mpc_rearm_s of healthy shadow solves
+            # solver watchdog: half the drive lease, so a missed deadline leaves the frame time for the trim command
             "mpc_deadline_s": SOLVE_DEADLINE_MAX_S, "mpc_fb_slew": 1.0, "mpc_speed_grip": 0.0, "mpc_rearm_max": 3.0,
             "mpc_rearm_s": 0.5, "mpc_hang_at": -1.0, "mpc_hang_s": 0.2, "mpc_revive_max": 3.0,
             "mpc_vref_reach": 1.0, "mpc_rate_frac": 0.7, "mpc_steer_tau": -1.0,
-            # A4 unknown-grip start (docs/10 section 13): prior grip scale, posterior estimate (off by default)
+            # unknown-grip start: prior grip scale, posterior estimate (off by default)
             "mpc_grip0": 1.0, "mpc_grip_bayes": 0.0, "mpc_grip_sigma0": 0.2, "mpc_grip_k": 1.5, "mpc_grip_r": 0.3,
             "mpc_grip_q": 0.01, "mpc_grip_probe": 0.0, "mpc_grip_probe_s": 8.0, "mpc_grip_sigma_done": 0.04,
             "mpc_grip_carry": 1.0,
-            # grip posterior kept between driver objects / runs / days: a JSON store keyed by car | track |
-            # session (grip_store_path); a stored entry is trusted less with the hours since it was written
-            # (sd mpc_grip_forget_h per sqrt(hour)) and once more from another session (sd mpc_grip_forget_session).
-            # Bench params are numbers: mpc_grip_store 1 = the default store (or a path, given as a string),
-            # mpc_grip_session a number (or a string); the car is LAPLAB_CAR or mpc_grip_car
+            # grip store between runs, keyed car | track | session (grip_store_path); trust decays with the hours
+            # since writing and across sessions. mpc_grip_store: 1 = the default store, or a path string
             "mpc_grip_store": 0.0, "mpc_grip_car": "", "mpc_grip_session": 0.0, "mpc_grip_forget_h": 0.01,
             "mpc_grip_forget_session": 0.1,
-            # the grip measurement's lateral acceleration: 1 = measured (vx r + dvy/dt of the state, low-passed
-            # mpc_grip_ay_tau s, the model's the same), 0 = the model at the grip in use + the observer's lateral
-            # disturbance (before 13.11: the observer lags and clips at 2 m/s^2, so the measurement followed the grip
-            # in use, which is mean - k sd: the store ratcheted down run over run)
+            # grip measurement's lateral acceleration: 1 = measured (vx r + dvy/dt, low-passed mpc_grip_ay_tau s),
+            # 0 = the model at the grip in use + the observer's lateral disturbance
             "mpc_grip_ay": 1.0, "mpc_grip_ay_tau": 0.1,
-            # no grip evidence while a wheel spins or locks (largest slip ratio above this; NaN = not known): the
-            # single-track's lateral forces have no combined slip, so a spinning launch read as a low mu (13.12:
-            # x0.7 plant, slip ratio 6-30 at 8-11 m/s without TC, mu 1.0 -> 0.53 in 0.3 s, stored for the next run)
+            # no grip evidence while a wheel spins or locks (largest slip ratio above this; NaN = not known)
             "mpc_grip_sr_max": 0.25,
-            # traction control on the executed throttle (0 = off): cut when the largest wheel slip ratio passes
-            # mpc_tc_slip (the car drives all four wheels; at low grip a full-throttle launch spins them for
-            # seconds and the front loses its lateral force - the unknown-grip study's x0.7 DNFs)
+            # traction control on the executed throttle (0 = off): cut above this largest wheel slip ratio
             "mpc_tc_slip": 0.0, "mpc_tc_gain": 5.0,
-            # front-lock limit (ABS) on the executed brake (0 = off; docs/10 section 15.9): the brake is cut while a
-            # front wheel's braking slip ratio is past mpc_abs x the front tyre's peak slip ratio (the DynEnv model's
-            # kappa_pk; on the car the measured slip ratio, slipmeas.py), by the excess over that peak (all of it at
-            # twice the peak), at once, and given back with ABS_TAU_S. A locked front wheel has no lateral force:
-            # the trim's and the MPC's braking in an understeer locked it (docs/10 section 15.8)
+            # front-lock limit (ABS) on the executed brake (0 = off): cut while a front wheel's slip ratio is past
+            # mpc_abs x the front tyre's peak slip ratio
             "mpc_abs": 0.0,
-            # A4 command noise (docs/10 section 13.10): the OCP's steering state starts from this driver's own
-            # last command, kept within mpc_exec_band (rad of wheel angle) of the command that was really executed
-            # (commit_executed); the wheel-angle lag state follows the executed one. 0 = the executed command
-            # (noise added to the executed command is then integrated by the plan: with the example EPS the loop
-            # lost the car from 0.02 noise)
+            # the OCP's steering state starts from this driver's last command, kept within this band (rad) of the
+            # executed one (commit_executed); 0 = the executed command
             "mpc_exec_band": 0.05,
-            # cold start (13.10): dummy solves when a driver gets a solver that has not solved yet (the first solves
-            # in a fresh process were slow in the game: fallbacks to trim in the first run); 0 = off
+            # cold start: dummy solves on a solver that has not solved yet; 0 = off
             "mpc_warmup": 5.0,
-            # recovery (docs/10 section 15): plan through and out of a slide instead of handing it to the trim driver.
-            # 1: a measured state beyond the slip / friction limits opens them at the first nodes and closes them
-            # with time constant mpc_recover_tau (s; the yaw / lateral dynamics' order of magnitude), and the solve
-            # is only cut off (STATUS_SLIDE, trim) beyond a rear slip angle of mpc_recover_max_deg (a spin, the
-            # benchmark's 30 deg). 0: the earlier behaviour (cut off mpc_slide_deg beyond the rear slip limit)
+            # recovery: 1 = plan through a slide (limits opened at the first nodes, closed with mpc_recover_tau s),
+            # trim only beyond a rear slip angle of mpc_recover_max_deg; 0 = trim beyond mpc_slide_deg
             "mpc_recover": 0.0, "mpc_recover_tau": 0.3, "mpc_recover_max_deg": 30.0,
-            # recovery with the front past its peak slip angle (an understeer): the plan's front slip angle is held
-            # between this share of the peak and the peak (0 = off: the funnel as for the other axle)
-            # and an understeer (a front-only slide in a corner, the car turning less than the path) is left to the
-            # trim driver (mpc_front_trim 1; docs/10 section 15.10)
+            # understeer: the plan's front slip angle held within mpc_front_band x peak .. peak (0 = off);
+            # mpc_front_trim 1 leaves a front-only slide in a corner to the trim driver
             "mpc_front_band": 0.9, "mpc_front_trim": 1.0,
-            # simulated solve timing (benchmarks; docs/10 section 15.9): 1 = the solve runs on the calling thread and
-            # the time budget / deadline checks read a latency computed from the work the solve did (SQP and QP
-            # iterations, SIM_MS_*), not the wall clock, so a closed loop in DynEnv gives the same result whatever
-            # the machine's load. 0 (default; the game and the car): the wall clock and the watchdog thread
+            # simulated solve timing (benchmarks): 1 = budget and deadline read a latency computed from the solver's
+            # iterations (SIM_MS_*), not the wall clock; 0 = wall clock and watchdog thread (game, car)
             "mpc_sim_timing": 0.0}
 _DEFAULT_CFG: MpcConfig | None = None    # process-wide override of MpcConfig() (experiments)
-GRIP_MIN, GRIP_MAX = 0.80, 1.15                # A2 estimate
+GRIP_MIN, GRIP_MAX = 0.80, 1.15                # online grip estimate (mpc_grip_tau)
 MU_MIN, MU_MAX = 0.5, 1.7                      # posterior estimate (mpc_grip_bayes)
 STATUS_SLIDE = -5                        # not solved: the car slides far beyond the rear slip limit
 RUNTIME_W = ("w_n", "w_chi", "w_v", "w_r", "w_ddelta", "w_dfx", "w_term", "ddelta_max", "dfx_max")
@@ -233,7 +158,7 @@ def load_grip(path: str, parts: tuple[str, str, str], now: float, sd_per_sqrt_h:
         return None
     got = _grip_entry(store, parts)
     if got is None and legacy is not None:
-        # nothing under the key with the event kind (13.11): a store written before, keyed car | track | session
+        # a store written before the event kind was part of the key
         got = _grip_entry(store, legacy)
         if got is not None:
             got[2]["legacy_key"] = True
@@ -306,7 +231,7 @@ def fitted(dyn: dict, cache: bool = True, speed_grip: bool = False) -> StParams:
 def model_bundle(nominal: str | dict | None = None, limit_models: list | None = None, speed_grip: bool = False
                  ) -> tuple[StParams, dict, dict]:
     """(nominal StParams, nominal DynEnv dict, limit info) - limits are the minimum over the limit models.
-    speed_grip: the single-track tyres carry the model's speed-dependent lateral grip (mpc_speed_grip, A3)."""
+    speed_grip: the single-track tyres carry the model's speed-dependent lateral grip (mpc_speed_grip)."""
     if nominal is None and limit_models is None:
         nominal, limit_models = _default_model_paths()
     dyn = nominal if isinstance(nominal, dict) else _load_dyn(nominal)
@@ -465,10 +390,8 @@ class MpcDriver:
         self.reset()
 
     def prepare(self, timeout_s: float = 30.0) -> dict:
-        """Before the arm (drive.py calls it while the car is disarmed): everything that loads or warms a solver
-        happens here and never inside the drive lease. A retired solver is revived or replaced (loading one if need
-        be), the solver is warm, and the spare for the watchdog (mpc_rearm_max > 0) is loaded and warm. Once armed,
-        a hang only revives the hung instance or swaps in this spare (reset() and the watchdog never load one)."""
+        """Before the arm, while the car is disarmed: loads, revives and warms the solver and the watchdog's spare.
+        Once armed nothing loads: a hang only revives the hung instance or swaps in this spare."""
         w0 = time.perf_counter()
         n = int(round(float(self.params["mpc_warmup"])))
         if self.own_solver and self.sol.dead and not _revive(self.sol):
@@ -487,10 +410,8 @@ class MpcDriver:
         return self.prepared
 
     def warm_up(self, n: int, sol=None) -> float | None:
-        """Cold start: n solves on a stand-in state (straight, 10 m/s, at the start of the path) through the guarded
-        path (it also starts the solver thread), then the solver memory is reset, so the first real solve starts as
-        from a fresh instance. Once per solver instance (default this driver's, or a spare); returns the wall time
-        (ms), None if nothing was done."""
+        """Cold start: n solves on a stand-in state through the guarded path, then a solver memory reset. Once per
+        solver instance (default this driver's, or a spare); returns the wall time (ms), None if nothing was done."""
         sol = self.sol if sol is None else sol
         if n <= 0 or not isinstance(sol, MpcSolver) or sol.dead or getattr(sol, "warm", False):
             return None
@@ -526,16 +447,14 @@ class MpcDriver:
 
     # ------------------------------------------------------------------ interface
     def reset(self) -> None:
-        # run_episode resets the driver after the env's reset, i.e. armed: nothing may load here. A retired solver
-        # is revived (its late call came back) or replaced by the spare loaded in prepare(); else it stays retired
-        # (trim) until the next prepare() of a disarmed car. The hung one is dropped, never freed.
+        # armed here (run_episode resets after the env): nothing may load. A retired solver is revived or replaced
+        # by the spare from prepare(), else it stays retired (trim) until the next prepare().
         if self.sol.dead and self.own_solver and not _revive(self.sol):
             sol = take_spare(self.sol.cfg)
             if sol is not None:
                 self.sol = sol
         if self._sim_timing() and isinstance(self.sol, MpcSolver) and not self.sol.dead:
-            # simulated timing (a benchmark): every run starts from the same solver memory, whichever runs this
-            # process (a pool worker) did before
+            # simulated timing: every run starts from the same solver memory
             self.sol.solver.reset(reset_qp_solver_mem=True)
         self.rearms = 0
         self.revivals = 0
@@ -567,7 +486,7 @@ class MpcDriver:
         self.understeer = False           # the front-slide state is an understeer (mpc_front_trim)
         self.front_only = False           # the front-slide state began with the rear under its peak
         self.dist = np.zeros(3)
-        self.delta_a = None               # actual wheel angle estimate (steering lag, A4)
+        self.delta_a = None               # actual wheel angle estimate (steering lag)
         p = self.params
         if self.post is None or not (float(p["mpc_grip_bayes"]) > 0 and float(p["mpc_grip_carry"]) > 0):
             self.post = [float(p["mpc_grip0"]), float(p["mpc_grip_sigma0"]) ** 2, 0.0]
@@ -586,15 +505,9 @@ class MpcDriver:
         return self.trim.predicted_time()
 
     def set_actuator(self, profile: dict) -> None:
-        """A real car's actuator in front of the plant (actuator.ActuatedDriver calls this once, docs/14):
-        - input-rate bounds ddelta_max / dfx_max from actuator.mpc_limits (None = keep the solver's), updated
-          every solve with the current speed and lateral acceleration (the EPS rate drops with load);
-        - the actuator's dead times are added to the internal estimator's prediction (mpc_est_act); an estimator
-          that wraps this driver (bench est=...) does not learn them here (see self.actp["delay_unmodelled"]);
-        - the trim fallback slews its steering at actuator.trim_steer_rate, from the executed steer;
-        - the steering position lag (first order tau_s, second order ~ 2 zeta / wn) is the OCP's delta_a state
-          time constant (mpc_steer_tau < 0, auto), and the speed target respects the steering rate (mpc_rate_frac)
-          (A4, docs/10 section 11)."""
+        """A real car's actuator in front of the plant (actuator.ActuatedDriver calls this once): input-rate bounds
+        per solve from actuator.mpc_limits, the dead times added to the internal estimator, the trim fallback's
+        steering rate, and the steering lag as the OCP's delta_a time constant (mpc_steer_tau < 0)."""
         import actuator as A
         # actuator.mpc_limits on a (v, ay) grid once (it costs ~1 ms a call); bilinear lookup per solve
         vg, ag = np.arange(0.0, 37.0, 3.0), np.array([0.0, 5.0, 10.0, 15.0, 20.0])
@@ -655,11 +568,8 @@ class MpcDriver:
         self.sol.set_input_bounds(self.cfg.ddelta_max, self.cfg.dfx_max)
 
     def set_path(self, path, course=None) -> None:
-        """New driver path mid-episode (perception.OnlineRefit after a map refit). The plan is relative to the
-        car's arc length, so it stays a valid warm start; the references are rebuilt and the projection hint moves to the
-        same arc length on the new path.
-        course: the course the path was built from (its corridor); None keeps the current course, whose corridor
-        course_corridor re-expresses relative to the new path (or the path width without one)."""
+        """New driver path mid-episode (perception.OnlineRefit after a map refit); the plan stays a valid warm start.
+        course: the course the path was built from (its corridor); None keeps the current course."""
         if course is not None:
             self.course = course
         if self.hint is not None:
@@ -691,8 +601,8 @@ class MpcDriver:
                                        math.sqrt(float(self.post[1])), float(self.params["mpc_grip_k"]))
 
     def _grip_key_parts(self, kind: bool = True) -> tuple[str, str, str]:
-        """(car, track, session) of the grip store; the track part carries the event kind (track:skidpad, 13.11:
-        skidpad and circuit on one map are different surfaces / loads); kind=False: the key before 13.11."""
+        """(car, track, session) of the grip store; the track part carries the event kind; kind=False: the key
+        without it."""
         p = self.params
         track = getattr(self.course, "track_id", "") or getattr(getattr(self.course, "geo", None), "track_id", "")
         k = course_kind(self.course) if kind else ""
@@ -703,10 +613,8 @@ class MpcDriver:
         return car, str(track or "unknown"), ses
 
     def save_grip(self, wait: bool = True) -> None:
-        """Write the grip posterior to mpc_grip_store (once per run; at the finish, or from summary()). The values
-        are taken now; wait=False (the stop-entry frame, inside the drive loop) writes the file on a worker thread
-        (read, update, replace: file I/O the loop must not wait for), which summary() joins (drive.py calls it at
-        the end of every episode, before the next driver loads the store)."""
+        """Write the grip posterior to mpc_grip_store (once per run). wait=False (inside the drive loop) writes on a
+        worker thread, which summary() joins."""
         p = getattr(self, "params", None)
         if (p is None or getattr(self, "grip_saved", True) or self.post is None or float(p["mpc_grip_bayes"]) <= 0
                 or not grip_store_path(p) or getattr(self, "t_mpc0", None) is None):
@@ -731,8 +639,8 @@ class MpcDriver:
             th.join(timeout_s)
             self.grip_writer = None
 
-    # drive.py calls commit_executed(cmd) on a shadow that has external_commit: the MPC then starts its next plan
-    # from the command the car really got (delta, Fx in x0; the internal estimator's history), not its own
+    # drive.py calls commit_executed(cmd) on a shadow that has external_commit: the next plan starts from the
+    # command the car really got, not its own
     external_commit = True
 
     def commit_executed(self, cmd: Command) -> None:
@@ -791,8 +699,8 @@ class MpcDriver:
         return cmd
 
     def _tc(self, cmd: Command, o: Obs, log: dict) -> Command:
-        """Traction control (mpc_tc_slip > 0), as accel.LaunchDriver's: the throttle is cut by
-        mpc_tc_gain x (slip ratio - mpc_tc_slip), cut at once, given back over ~0.1 s."""
+        """Traction control (mpc_tc_slip > 0): the throttle is cut by mpc_tc_gain x (slip ratio - mpc_tc_slip) at
+        once and given back over ~0.1 s."""
         slip = max((float(k) for k in (o.slip_ratio or ())), default=0.0)
         target = min(1.0, float(self.params["mpc_tc_gain"]) * max(0.0, slip - float(self.params["mpc_tc_slip"])))
         self.tc_cut = target if target > self.tc_cut else self.tc_cut + 0.3 * (target - self.tc_cut)
@@ -807,11 +715,9 @@ class MpcDriver:
     ABS_TAU_S = 0.05                     # the brake is given back with this time constant (a wheel's spin-up)
 
     def _abs(self, cmd: Command, o: Obs, log: dict) -> Command:
-        """Front-lock limit (mpc_abs > 0) on the executed brake, whichever driver made it (MPC, tail, trim, stop):
-        the braking slip ratio of the more locked front wheel (wheel speeds and the estimated speed: the game's /
-        DynEnv's channel, on the car slipmeas.py) past mpc_abs x the front peak slip ratio cuts the brake by the
-        excess over the peak in units of the peak (all of it at twice the peak), at once; the cut is given back
-        with ABS_TAU_S. One brake pedal: the cut takes the rear brake with it."""
+        """Front-lock limit (mpc_abs > 0) on the executed brake, whichever driver made it: past mpc_abs x the front
+        peak slip ratio the brake is cut by the excess over the peak (all of it at twice the peak), given back with
+        ABS_TAU_S. One brake pedal: the cut takes the rear brake with it."""
         sr = [float(k) for k in (o.slip_ratio or ())[:2] if k == k]
         if not sr:
             return cmd
@@ -828,8 +734,8 @@ class MpcDriver:
         return replace(cmd, brake=float(cmd.brake * (1.0 - self.abs_cut)))
 
     def _slew(self, cmd: Command, log: dict) -> Command:
-        """Fallback to trim: the wheel angle moves at most mpc_fb_slew x the MPC's own rate limit (ddelta_max) per
-        frame from the last executed command, so the handover does not jump the steering (0 = off)."""
+        """Fallback to trim: the wheel angle moves at most mpc_fb_slew x ddelta_max per frame from the last
+        executed command (0 = off)."""
         k = float(self.params.get("mpc_fb_slew", 0.0))
         if k <= 0.0:
             return cmd
@@ -854,12 +760,11 @@ class MpcDriver:
         delta = d_exec
         band = float(self.params["mpc_exec_band"])
         if band > 0.0 and self.own is not None:
-            # the plan continues this driver's own command (an executed command that differs by noise is not
-            # integrated); a larger difference (another driver drove, a hand-back) is followed to within the band
+            # the plan continues this driver's own command; an executed command further away than the band (another
+            # driver drove) is followed to within the band
             delta = d_exec + min(max(st.steer_delta(self.own.steer) - d_exec, -band), band)
         fx = self.pedals.force(self.last.throttle, self.last.brake, max(o.vx, 0.0))
-        # actual wheel angle: the executed commands through the lag (first order, k_lag), the command itself
-        # without a lag
+        # actual wheel angle: the executed commands through the first-order lag (k_lag)
         if self.lag[0] <= 0.0 or self.delta_a is None:
             self.delta_a = delta
         else:
@@ -870,9 +775,8 @@ class MpcDriver:
     TAU_MIN_S = 0.025                    # below: no lag state (the OCP's 0.05 s RK4 steps need k_lag h < 2.8)
 
     def _lag(self) -> np.ndarray:
-        """(w_lag, k_lag) from mpc_steer_tau: > 0 that time constant (s), 0 off, < 0 auto: the actuator profile's
-        (set_actuator: first order tau_s, second order 2 zeta / wn) or the DynEnv model's steering compliance.
-        Time constants below TAU_MIN_S: off (the game's steering is near ideal; v2's compliance is ~1 frame)."""
+        """(w_lag, k_lag) from mpc_steer_tau: > 0 that time constant (s), 0 off, < 0 the actuator profile's or the
+        DynEnv model's steering compliance. Below TAU_MIN_S: off."""
         tau = float(self.params["mpc_steer_tau"])
         if tau < 0.0:
             tau = self.act_tau or float(self.dyn.get("steering", {}).get("compliance_tau_s", 0.0) or 0.0)
@@ -911,10 +815,8 @@ class MpcDriver:
                              steer_rate=rate, rate_frac=float(self.params["mpc_rate_frac"]))
 
     def _v_reach(self, v0: float) -> np.ndarray:
-        """Speed the car can reach at each node from v0 at full throttle (the model's drive force less drag) plus
-        mpc_vref_reach m/s: the profile is a flying-lap one, so after the standing start (or a slowdown) its target
-        can be far out of reach, and the plan then trades the corridor and the slip limit for speed (A4, the
-        t00080 start: front-slip slack on full-rate steering reversals at 5-15 m/s)."""
+        """Speed reachable at each node from v0 at full throttle (drive force less drag) plus mpc_vref_reach m/s:
+        caps the flying-lap profile after a standing start or a slowdown."""
         st, t = self.st, self.t_nodes
         v = np.empty(len(t))
         v[0] = max(v0, 0.0)
@@ -931,15 +833,14 @@ class MpcDriver:
         return Command(steer=steer, throttle=thr, brake=brk, gear=gear)
 
     def _shadow_restart(self) -> None:
-        """A revived or swapped-in solver: it solves in shadow (the trim drives) and takes over after mpc_rearm_s of
-        healthy solves in a row (status ok, inside the time budget, early slack under mpc_slack_max)."""
+        """A revived or swapped-in solver solves in shadow and takes over after mpc_rearm_s of healthy solves."""
         self.first, self.X, self.U, self.healthy, self.mode = True, None, None, 0, "fallback"
         self.recover_frames = max(RECOVER_FRAMES, int(round(float(self.params["mpc_rearm_s"]) / self.st.dt)))
         self.rearm_pending = True
 
     def _revive(self, log: dict) -> bool:
-        """The hung call has come back (a transient miss: the machine was busy, not HPIPM stuck): the same instance,
-        memory reset, solves in shadow again; at most mpc_revive_max per episode. Nothing is loaded."""
+        """The hung call has come back: the same instance, memory reset, solves in shadow again; at most
+        mpc_revive_max per episode. Nothing is loaded."""
         if self.revivals >= int(float(self.params["mpc_revive_max"])) or not _revive(self.sol):
             return False
         self.revivals += 1
@@ -951,15 +852,12 @@ class MpcDriver:
         return True
 
     def _rearm(self, log: dict) -> bool:
-        """The solver was retired and its call has not come back (or a NaN QP retired it): swap in the spare that
-        prepare() loaded and warmed before the arm (then it solves in shadow until mpc_rearm_s of clean solves);
-        False while there is none (or the re-arms are used up). Never loads one: that waits for the next
-        prepare() of a disarmed car."""
+        """Swap in the spare prepare() loaded for a retired solver whose call has not come back (or a NaN QP); it
+        solves in shadow until mpc_rearm_s of clean solves. False while there is none or the re-arms are used up."""
         if not self.own_solver or self.rearms >= int(float(self.params["mpc_rearm_max"])):
             return False
         if self._sim_timing():
-            # simulated timing: the run must not depend on how far the spare's loader thread got on a loaded
-            # machine; waiting here costs no simulated time
+            # simulated timing: wait for the spare's loader (costs no simulated time)
             prefetch_spare(self.sol.cfg)["done"].wait(self.SPARE_WAIT_S)
         sol = take_spare(self.sol.cfg)
         if sol is None:
@@ -978,7 +876,7 @@ class MpcDriver:
             self._shadow_restart()
             log["revive"] = self.revivals
         if self.sol.dead and not (self._revive(log) or self._rearm(log)):
-            # a solve hung earlier this episode and there is no spare (yet / any more): trim
+            # no spare (yet / any more) after a hang: trim
             log.update({"mode": "trim", "why": "dead", "fallback": 1, "status": STATUS_HUNG})
             self.mode = "trim"
             return trim_cmd
@@ -1012,8 +910,8 @@ class MpcDriver:
         self.sol.lim_nodes = self._funnel(x0, stage, log) if recover else None
         self.sol.slip_f_lo = self.band_lo if self.sol.lim_nodes is not None else None
         if self.sol.lim_nodes is not None and not self.funnel_on and not self.first and self.X is not None:
-            # a slide begins (a disturbance the plan did not predict): the warm start is shifted by the measured
-            # minus predicted state, fading with the funnel, and the step gets the iterations of a fresh start
+            # a slide begins: the warm start is shifted by the measured minus predicted state, fading with the
+            # funnel, and the step gets the iterations of a fresh start
             tau = max(float(self.params["mpc_recover_tau"]), 1e-3)
             fade = np.exp(-self.t_nodes / tau)
             for j in (IX["vx"], IX["vy"], IX["r"]):
@@ -1024,18 +922,14 @@ class MpcDriver:
         elif self.sol.lim_nodes is not None:
             iters = max(iters, 2)          # far from the warm start's linearization while the slide lasts
         self.funnel_on = self.sol.lim_nodes is not None
-        # the friction-limited longitudinal force only in a slide: normal driving keeps the model it was tuned with
-        # (a launch or a braking zone near the friction limit would otherwise plan with a different car)
+        # the friction-limited longitudinal force only in a slide
         self.sol.fxsat = 1.0 if self.funnel_on else 0.0
         gate = (math.radians(float(self.params["mpc_recover_max_deg"])) if recover else
                 self.limits.alim_r + math.radians(float(self.params["mpc_slide_deg"])))
-        # an understeer (_funnel): the trim driver steers it. The model's tyre past its peak is where the plan
-        # was least reliable (docs/10 section 15.10); the trim holds the path's steering and slows the car, the
-        # front-lock limit (mpc_abs) keeps its braking off a locked front
+        # an understeer (_funnel): the trim driver steers it; mpc_abs keeps its braking off a locked front
         understeer = recover and float(self.params["mpc_front_trim"]) > 0.0 and self.understeer
         if alpha_r > gate or understeer:
-            # sliding far beyond the rear slip limit: outside the model's range, and the QPs from such states
-            # failed (max iterations, then NaN). Leave it to the trim driver; solve again once back in range.
+            # sliding far beyond the rear slip limit: outside the model's range; trim until back in range
             status, ok_num = STATUS_SLIDE, False
             self.sol.stats = {"status": STATUS_SLIDE, "time_s": 0.0, "slack_max": 0.0}
         else:
@@ -1053,8 +947,7 @@ class MpcDriver:
         solve_ms = stats.get("time_s", 0.0) * 1e3      # the wall time the solve took (acados time_tot): logged
         t_dec = solve_ms                               # the time the budget check reads
         if self._sim_timing() and status not in (STATUS_SLIDE, STATUS_HUNG):
-            # the budget and deadline checks read the simulated latency; a simulated miss of the deadline is a hang
-            # whose call came back at once: the result is dropped and the instance solves in shadow (as _revive)
+            # simulated latency: a simulated deadline miss is a hang whose call came back at once (as _revive)
             t_dec = log["solve_ms_sim"] = (self.SIM_MS_PER_SQP * iters
                                            + self.SIM_MS_PER_QP_ITER * int(stats.get("qp_iter", 0)))
             if t_dec > float(self.params["mpc_deadline_s"]) * 1e3:
@@ -1095,8 +988,7 @@ class MpcDriver:
             self.X, self.U = self.sol.x.copy(), self.sol.u.copy()
             log["mode"] = "recover"
             return trim_cmd
-        # recovery: no tail while the front is past its peak slip angle: the previous plan was linearized on the
-        # tyre's falling side, and repeating it unwound the steering (docs/10 section 15.8)
+        # no tail while the front is past its peak slip angle: that plan was linearized on the tyre's falling side
         front_slide = recover and math.radians(abs(self._alpha_f(x0))) - self._slip_sd(x0) > self.lim_info["apk_f"]
         if self.mode == "mpc" and self.X is not None and self.tail < TAIL_FRAMES and not front_slide:
             self.tail += 1
@@ -1111,9 +1003,8 @@ class MpcDriver:
         log["mode"] = "trim"
         return trim_cmd
 
-    # simulated solve latency (mpc_sim_timing): a fixed cost per SQP iteration (linearization, condensing) plus one
-    # per QP (HPIPM) iteration, the least-squares fit of acados time_tot on this repo's solver on an idle PC
-    # (docs/10 section 15.9). Only the budget / deadline decisions read it; the logged solve_ms stays the wall time
+    # simulated solve latency (mpc_sim_timing): cost per SQP iteration plus per QP (HPIPM) iteration, fitted to
+    # acados time_tot; only the budget / deadline decisions read it
     SIM_MS_PER_SQP = 0.9
     SIM_MS_PER_QP_ITER = 0.1
 
@@ -1124,10 +1015,8 @@ class MpcDriver:
     SPARE_WAIT_S = 60.0                  # simulated timing: the longest wait for the spare after such a hang
 
     def _deadline(self) -> float:
-        """The watchdog's wall-clock deadline (s) for a solve. With simulated timing the simulated latency is
-        checked against mpc_deadline_s instead, and the watchdog keeps only SIM_HANG_S, a hundred times any solve
-        seen under load: it catches HPIPM stuck for good (synthetic benchmark: ring_beta-5, and ring_throttle
-        mpc_old seed 1), which is then retired as in the real-time path; _rearm waits for the spare."""
+        """The watchdog's wall-clock deadline (s) for a solve. With simulated timing the simulated latency is checked
+        against mpc_deadline_s instead and the watchdog keeps only SIM_HANG_S, for HPIPM stuck for good."""
         return self.SIM_HANG_S if self._sim_timing() else float(self.params["mpc_deadline_s"])
 
     FUNNEL_HEADROOM = 1.2                   # the measured excess x this at the first node (the slide may still grow)
@@ -1140,15 +1029,9 @@ class MpcDriver:
         return self.FUNNEL_Z * float(getattr(self, "vy_sd", 0.0)) / max(float(x0[IX["vx"]]), 1.0)
 
     def _funnel(self, x0: np.ndarray, stage: np.ndarray, log: dict) -> np.ndarray | None:
-        """Recovery funnel (mpc_recover, docs/10 section 15): when the measured state is already beyond the slip or
-        friction-ellipse limits (a slide: understeer, oversteer, a low-grip patch), the limits at node k become
-        limit + headroom x excess x exp(-t_k / mpc_recover_tau) for the friction ellipse and the rear slip angle (the
-        chassis must turn the car back), and closing linearly at the steering rate limit for the front slip angle
-        (the steering sets it directly): the plan starts where the car is and must bring the tyres back inside. Without it the constraints are violated from the first node,
-        the L1 slack grows with the slide (23 at a hand-over) and the step was cut off to the trim driver
-        (mpc_slide_deg). The model (post-peak tyre, combined slip, load transfer) decides how: less steering at
-        the front, countersteer and less drive force at the rear, braking that loads the front. None when the car
-        is not sliding (the solve is then unchanged)."""
+        """Recovery funnel (mpc_recover): when the measured state is beyond the slip or friction-ellipse limits, the
+        limits at node k open to limit + headroom x excess x exp(-t_k / mpc_recover_tau) (friction ellipse, rear slip)
+        and close at the steering rate limit for the front slip angle. None when the car is not sliding."""
         lim = self.sol._lim_stage                   # [lam, alim_f, alim_r, p_drive]
         P = dict(zip(P_NAMES, self.sol.params(stage)[0]))
         T = st_terms(x0, np.zeros(NU), P, float(stage[0, 0]), NP)
@@ -1157,9 +1040,7 @@ class MpcDriver:
         af_s, ar_s = max(0.0, abs(float(T["alpha_f"])) - sa), max(0.0, abs(float(T["alpha_r"])) - sa)
         ex = np.array([max(0.0, max(float(T["ell_f"]), float(T["ell_r"])) - lam2),
                        max(0.0, af_s - lim[1]), max(0.0, ar_s - lim[2])])
-        # open only in a slide: a tyre past its peak slip angle or an axle outside its friction ellipse. Between the
-        # planning limit (mpc_alpha_k x the peak) and the peak the car is still on the rising part of the curve:
-        # normal driving at the limit, unchanged
+        # open only in a slide: a tyre past its peak slip angle or an axle outside its friction ellipse
         self.band_lo = None
         apk_f = float(self.lim_info["apk_f"])
         a0 = abs(float(T["alpha_f"]))
@@ -1168,18 +1049,14 @@ class MpcDriver:
                  or max(float(T["ell_f"]), float(T["ell_r"])) > 1.0)
         band = float(self.params["mpc_front_band"]) > 0.0
         if band or float(self.params["mpc_front_trim"]) > 0.0:
-            # front-slide state: from past the peak until back under the planning limit (hysteresis). In between,
-            # the plan linearizes the tyre at its peak, where the force barely depends on the slip angle: released
-            # to the symmetric limit there, one RTI step swung the plan's front slip to the other side
+            # front-slide state: from past the peak until back under the planning limit (hysteresis)
             if front and not self.front_hold:
-                # a front-only slide: at its onset the rear is still under its peak (else the whole car slides: a
-                # sideslip step, an oversteer)
+                # a front-only slide: at its onset the rear is still under its peak
                 self.front_only = ar_s <= float(self.lim_info["apk_r"])
             self.front_hold = front or (self.front_hold and af_s > float(lim[1]))
         hold = band and self.front_hold and not front
-        # an understeer: a front-only slide in a corner, the front's slip angle on the corner's side (not a
-        # countersteer) and the car turning less than the path (yaw rate under vx kappa). A whole-car sideslip, on
-        # a straight or in the ring, and an oversteer the plan countersteers stay with the MPC
+        # an understeer: a front-only slide in a corner, the front's slip angle on the corner's side and the yaw rate
+        # under vx kappa
         kap = float(stage[0, 0])
         under = kap * (float(x0[IX["r"]]) - float(x0[IX["vx"]]) * kap) < 0.0
         self.understeer = bool(self.front_hold and self.front_only and abs(kap) > 1e-3
@@ -1189,16 +1066,11 @@ class MpcDriver:
         g = self.FUNNEL_HEADROOM * np.exp(-self.t_nodes / max(float(self.params["mpc_recover_tau"]), 1e-3))
         L = np.tile(lim, (len(self.t_nodes), 1))
         L[:, 0] = np.sqrt(lam2 + ex[0] * g)
-        # the front slip angle follows the steering: its excess closes as fast as the wheel-angle rate allows (in
-        # understeer: steer back toward the peak, never more lock), not with the chassis time constant
+        # the front slip angle's excess closes at the wheel-angle rate, not with the chassis time constant
         t_f = max(float(ex[1]) / max(float(self.cfg.ddelta_max), 1e-3), float(self.t_nodes[1]))
         if front and float(self.params["mpc_front_band"]) > 0.0:
-            # front past its peak slip angle: the plan holds the front's lateral force instead of the funnel. Its slip
-            # angle stays between mpc_front_band x the peak and the peak (from the measured one down at the steering
-            # rate: what the actuator can reach), for the time that takes plus the chassis time constant; beyond,
-            # the planning limit. The model's tyre falls past the peak, and its linearization there reads less slip
-            # as more force: without a floor the plan unwound the steering far below the peak, with the funnel's
-            # 1.2 x headroom it held the front past the peak frame after frame (docs/10 section 15.8)
+            # front past its peak slip angle: its slip angle is held between mpc_front_band x the peak and the peak
+            # (from the measured one down at the steering rate) for that time plus the chassis time constant
             a0 = abs(float(T["alpha_f"]))
             t_hold = max(t_f, float(self.params["mpc_recover_tau"]))
             on = self.t_nodes <= t_hold
@@ -1209,8 +1081,7 @@ class MpcDriver:
             self.band_lo = math.copysign(1.0, float(T["alpha_f"])) * lo     # signed, in units of the node's alim_f
             log["front_band"] = 1
         elif hold:
-            # back under the peak, still above the planning limit: the peak bounds the front for the chassis time
-            # constant, and its slip angle keeps the corner's sign (floor 0)
+            # back under the peak, above the planning limit: the peak bounds the front, keeping the corner's sign
             on = self.t_nodes <= float(self.params["mpc_recover_tau"])
             L[on, 1] = apk_f
             self.band_lo = np.where(on, math.copysign(1e-6, float(T["alpha_f"])), 0.0)
@@ -1226,9 +1097,8 @@ class MpcDriver:
     DIST_MAX = (3.0, 2.0, 2.0)               # m/s^2, m/s^2, rad/s^2
 
     def _observe(self, x0: np.ndarray) -> None:
-        """Offset-free tracking: the one-step prediction error of vx, vy, r over the step actually elapsed,
-        as an acceleration, low-passed with time constants DIST_TAU_S (frame-rate independent: the game's
-        frame rate is not locked)."""
+        """Offset-free tracking: the one-step prediction error of vx, vy, r over the elapsed step, as an
+        acceleration, low-passed with time constants DIST_TAU_S."""
         h = self.dt_step
         if self.X is None or self.first or self.mode != "mpc" or x0[IX["vx"]] < 6.0:
             self.dist *= math.exp(-h / self.DIST_DECAY_S)
@@ -1240,10 +1110,8 @@ class MpcDriver:
             self.dist[i] = float(np.clip(self.dist[i] + a * acc_err[i], -self.DIST_MAX[i], self.DIST_MAX[i]))
 
     def _grip_update(self, x0: np.ndarray) -> None:
-        """Online grip (friction scale) estimate, mpc_grip_tau > 0 (time constant, s): near the friction limit the
-        measured lateral acceleration (model + the observer's lateral disturbance) over the model's tells how much
-        of the modelled grip there is. One scale for both axles; it scales the runtime friction parameters and the
-        speed target (sqrt). Off (1.0) by default."""
+        """Online grip scale estimate (mpc_grip_tau > 0, time constant s): near the friction limit, measured over
+        modelled lateral acceleration. Scales the runtime friction parameters and the speed target (sqrt)."""
         tau = float(self.params["mpc_grip_tau"])
         if tau <= 0.0 or self.X is None or self.first or self.mode != "mpc" or x0[IX["vx"]] < 6.0:
             return
@@ -1263,9 +1131,8 @@ class MpcDriver:
         self.grip = float(np.clip(self.grip + a * (target - self.grip), GRIP_MIN, GRIP_MAX))
 
     def _mu_cmd(self, t_run: float) -> float:
-        """The grip scale the MPC plans with (mpc_grip_bayes): mu_eff = max(mean - k sd, the best grip already
-        reached without saturating). While probing (mpc_grip_probe > 0, sd above mpc_grip_sigma_done) it ramps over
-        mpc_grip_probe_s from mu_eff to mean + probe x sd: deliberate excitation, so the tyres show their limit."""
+        """The grip scale the MPC plans with: max(mean - k sd, the best unsaturated grip). While probing
+        (mpc_grip_probe > 0, sd above mpc_grip_sigma_done) it ramps over mpc_grip_probe_s to mean + probe x sd."""
         p = self.params
         mu, var, low = self.post
         sd = math.sqrt(var)
@@ -1277,23 +1144,14 @@ class MpcDriver:
         return float(np.clip(m, MU_MIN, MU_MAX))
 
     def _grip_bayes(self, x0: np.ndarray, t: float, spin: bool = False) -> None:
-        """Grip posterior (mean, variance) of one friction scale for both axles; the variance only shrinks with
-        informative excitation:
-        - near the limit (model utilisation at the grip in use > 0.7): the measured lateral acceleration (model +
-          the observer's lateral disturbance) over the model's, a Kalman update with noise mpc_grip_r / weight;
-        - below the limit (both slip angles under 85 % of the peak slip): the lateral acceleration reached without
-          saturating bounds the grip from below (x 0.95 margin), a truncated-normal update, once per new best bound.
-        Neither while a wheel spins or locks (spin: slip ratio above mpc_grip_sr_max). With the yaw disturbance at
-        its bound (the model's axle balance is off): the lateral acceleration reached over the model's limit at grip
-        1, read as the limit (a DR plant with a 14 % weaker rear spun otherwise; never seen on the game car).
-        Random-walk drift mpc_grip_q per sqrt(s). The MPC plans with _mu_cmd (friction parameters and the speed
-        target, sqrt, up to mpc_grip_vref_max)."""
+        """Grip posterior (mean, variance) of one friction scale: Kalman updates near the limit, truncated-normal
+        lower bounds below it, none while a wheel spins or locks; random-walk drift mpc_grip_q per sqrt(s). With
+        the yaw disturbance at its bound the lateral acceleration reached is read as the limit."""
         p = self.params
         mu, var, low = self.post
         var += float(p["mpc_grip_q"]) ** 2 * self.dt_step
         vx = float(x0[IX["vx"]])
-        # recovery (mpc_recover): no grip evidence while the funnel is open (the car is beyond its slip / friction
-        # limits: what it reaches in a slide is not the limit the posterior is about)
+        # no grip evidence while the recovery funnel is open
         slide = float(p["mpc_recover"]) > 0.0 and self.funnel_on
         if not (self.X is None or self.first or self.mode != "mpc" or vx < 6.0 or spin or slide):
             P = self.st.as_dict()
@@ -1308,9 +1166,8 @@ class MpcDriver:
                 a_meas, a_lat = self._ay_measured(x0, t, a_lat)
             ell = max(float(T["ell_f"]), float(T["ell_r"]))
             w = min(max((ell - 0.7) / 0.25, 0.0), 1.0)
-            # the yaw disturbance at its bound: the model no longer explains the car's yaw (its axle balance is off,
-            # e.g. a weaker rear than modelled). Its utilisation then says nothing; the lateral acceleration reached
-            # is read as the limit instead (z = a / the model's limit at grip 1), and no lower-bound evidence.
+            # the yaw disturbance at its bound: the model's axle balance is off; the lateral acceleration reached is
+            # read as the limit (z = a / the model's limit at grip 1), and no lower-bound evidence
             yaw_off = abs(float(self.dist[2])) >= 0.95 * self.DIST_MAX[2]
             if yaw_off and a_meas is not None and abs(a_meas) >= 3.0:
                 z = abs(a_meas) / float(np.interp(vx, self.ay_cap1[0], self.ay_cap1[1]))
@@ -1338,8 +1195,8 @@ class MpcDriver:
         self.grip = self._mu_cmd(0.0 if self.t_mpc0 is None else t - self.t_mpc0)
 
     def _ay_measured(self, x0: np.ndarray, t: float, a_model: float) -> tuple[float | None, float]:
-        """The lateral acceleration of the state (vx r + dvy/dt, the frame difference of vy) and the model's, both
-        low-passed with mpc_grip_ay_tau (the same phase). (None, model) on the first frame of a stretch."""
+        """Lateral acceleration of the state (vx r + dvy/dt) and the model's, both low-passed with mpc_grip_ay_tau.
+        (None, model) on the first frame of a stretch."""
         vx, vy, r = float(x0[IX["vx"]]), float(x0[IX["vy"]]), float(x0[IX["r"]])
         prev = self.ay_f
         if prev is not None and t <= prev[0]:        # the same frame again (the game's clock): no new information
@@ -1350,8 +1207,8 @@ class MpcDriver:
         a_now = vx * r + (vy - prev[1]) / (t - prev[0])
         if float(self.params["mpc_recover"]) > 0.0 and abs(a_now) > 2.0 * float(np.interp(vx, self.ay_cap1[0],
                                                                                             self.ay_cap1[1])):
-            # twice the model's lateral limit at grip 1: no tyre force does that in one frame (a jump of the state:
-            # an estimate reset, a kick, the game's teleport). Not evidence; a new stretch starts here
+            # over twice the model's lateral limit in one frame: a state jump (estimate reset, teleport), not
+            # evidence; a new stretch starts here
             self.ay_f = (t, vy, None, a_model)
             return None, a_model
         k = 1.0 - math.exp(-(t - prev[0]) / max(float(self.params["mpc_grip_ay_tau"]), 1e-3))
@@ -1361,9 +1218,8 @@ class MpcDriver:
         return (a_f if prev[2] is not None else None), m_f
 
     def _early_slack(self, horizon_s: float = 0.4) -> float:
-        """Largest slack of the vehicle constraints (bounds, friction, slip, power; normalized, the Fx bound in kN)
-        in the first horizon_s of the plan. The corridor is left out: a plan that cuts a cone line is still the
-        best way back, the trim driver (which only follows the path) does worse from there (logged as corr)."""
+        """Largest normalized slack of the vehicle constraints (bounds, friction, slip, power; Fx in kN) in the first
+        horizon_s of the plan. The corridor is left out (logged as corr)."""
         sl, su = self.sol.slacks()
         # intermediate nodes carry 2 bound + 6 h slacks each (node 0 none)
         ns = 8

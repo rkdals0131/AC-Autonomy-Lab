@@ -2,12 +2,8 @@
 
   pixi run python apps/laplab/perception_check.py [--camera C_NOSE_WIDE] [--lidar L_NOSE] [--seconds 5]
 
-Prints:
-  - /ac/sensors/config: camera_stamp ("capture" = the relay stamps the render time), mount variant, lidar keys;
-  - camera stamp age: (newest /ac/vehicle/state stamp when the camera_info arrives) - (camera stamp). A
-    capture-stamping relay + app give about one game frame (16.7 ms at 60 FPS) or more; an old pair gives ~0;
-  - the LiDAR cloud's fields (x y z range ring time) and the span of the per-point time (scan_period_s * fov/360
-    with a sweep, else 0).
+Prints /ac/sensors/config, the camera stamp age (newest vehicle-state stamp at camera_info arrival minus the camera
+stamp; a capture-stamping relay gives about one game frame) and the LiDAR fields and per-point time span.
 Exit code 0 when the config says "capture" and the median age is at least half a frame.
 """
 from __future__ import annotations

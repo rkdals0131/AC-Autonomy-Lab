@@ -1,39 +1,10 @@
 """Episode environment on top of ac_relay (the real game, or mock_ac on an isolated namespace).
 
-reset(): teleport (sim command) -> settle at standstill -> arm (DriveControl, new epoch).
-step():  publish one DriveCommand, block until the next ground-truth frame (sim clock).
-set_velocity(vx, vy): the SET_VELOCITY sim command, not waited for (a velocity kick while driving: the car's body
-velocity in its base_link axes where it is; the drive override stays armed); the result lands in sim_results.
-A human takeover (USER_BRAKE / USER_STEER / PANIC_F11) and the real car's RES / FAULT raise
-Interrupted(human=True); the caller must not re-arm on its own. Everything else (game paused, lease timeout, stale
-frames) raises Interrupted(human=False).
-
-platform="realcar" (docs/16 section 2, contract.py): only the contract topics. No sim command: reset() waits until
-the car stands still where people put it, then arms. The vehicle comes from `config` (the /ac/sensors/config-shaped
-dict of vehicle_spec.platform_config) when the platform does not publish /ac/sensors/config. odom_topic: the pose
-input (an INS or an estimated odom instead of the game's GT). Privileged channels the car reports as NaN (wheel
-slips, loads) reach the drivers as None.
-
-platform="ac" with odom_topic other than the GT (e.g. /ac/estimation/odom from localization.py, docs/07 section 8):
-the GT stays the frame clock and the harness (reset/step return the GT frame: timer, cone hits), and observe(obs)
-returns the estimate of that frame (stamp = its header stamp) without the privileged wheel signals (slip angles and
-loads are None). With the GT as odom_topic, or on the real car (no GT: odom_topic is the frame clock), observe(obs)
-is obs.
-
-as_gate=True (contract v2, as_state.py, docs/16 section 2.3): the stack's AS node decides when the driver may drive.
-The env sends a heartbeat "laplab" (0.2 s, with ready / mission / armed) on /diagnostics. reset() before
-mark_ready() only waits for the standstill (the look at the start: step() then sends nothing, the car's brakes hold
-it); after mark_ready() reset() waits until /ac/as/state is DRIVING (the start button), then arms. While armed, a
-state other than DRIVING (or no AsState for 0.5 s) makes step() send zero throttle + full brake (the driver's steer)
-until the car stands, then disarm and raise Interrupted('as:<state>', human=True): no re-arm. episode_end(result)
-(episode.run_episode, before its release) reports the mission done / failed and holds the brake until the AS node
-answers FINISHED (or EMERGENCY). release() clears ready.
-
-slip (slipmeas.py): the slip ratios the driver sees. 'game' = the platform's WheelState.slip_ratio (NaN on the car:
-None, no traction control); 'measured' = from the wheel speeds, the odometry's vx (its twist covariance as the vx
-sigma) and the effective rolling radius (slip_geom: localization.Geometry of the estimator's model with the
-calibrated radius scale; without it WheelState.radius_m x radius_scale), with the IMU's ax from VehicleState.
-Default: measured when the driver's state is an estimate (an estimated odom in the game, the real car), else game.
+reset(): teleport (sim command) -> settle at standstill -> arm (DriveControl, new epoch). step(): publish one
+DriveCommand, block until the next ground-truth frame. A human takeover or the real car's RES / FAULT raises
+Interrupted(human=True) and the caller must not re-arm; anything else raises Interrupted(human=False).
+platform="realcar": contract topics only, reset() waits for standstill. odom_topic: the driver's pose input (observe);
+as_gate: the AS node decides when the driver may drive. slip: 'game' or 'measured' slip ratios (slipmeas.py).
 """
 from __future__ import annotations
 
@@ -416,13 +387,9 @@ class AcRosEnv:
             self.gc_ms.append((int(info.get("generation", -1)), (time.monotonic() - self._gc_t0) * 1e3))
 
     def cmd_gap_summary(self) -> dict:
-        """The command gaps while armed (since the last arm): max / p99 (ms), how many exceeded half the lease, the
-        loop's sections per frame (p50 / p99 / max ms: act = the caller's work between two frames (driver, timer,
-        recorder), send = after_send (shadows), wait = for the next frame, spin = the longest single spin_once in
-        that wait, drain = the callbacks waiting behind the frame), the garbage collector's longest pause per
-        generation, and the late commands (> 50 ms): the section they fell in ('act': the frame's command, act_ms
-        the caller's work before it / 'wait': a re-send while waiting), the previous frame's sections [act, send,
-        wait, spin, drain, callbacks], the other threads alive and the GC time since the command before."""
+        """The command gaps while armed: max / p99 (ms), how many exceeded half the lease, the loop's sections per frame
+        (act, send, wait, spin, drain; p50 / p99 / max ms), the garbage collector's longest pause per generation, and
+        the late commands (> 50 ms) with the section they fell in and the frame before them."""
         from contract import COMMAND_LEASE_S
         g = sorted(self.cmd_gaps)
         if not g:

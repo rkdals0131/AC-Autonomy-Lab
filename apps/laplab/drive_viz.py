@@ -1,27 +1,11 @@
-"""What the drive loop does, on ROS for Foxglove (docs/20): the controller's internals, its plan and its reference.
+"""What the drive loop does, on ROS for Foxglove: the controller's internals, its plan and its reference.
 
     viz = DriveViz(env.node)       # drive.py --env ros (AcRosEnv's node); --viz off: none
     viz.episode(sd, timer)         # before the arm: the reference path (latched)
-    viz.frame()                    # drive.py's after_send slot: after each command is out, after the shadows and
-                                   # before the young collection (lowprio.LoopGC.tick) takes the frame's garbage
-    viz.stats(env)                 # per episode, next to AcRosEnv's loop sections
-    viz.close()
-
-Topics (frame_id: the pose input's frame, the game's "world"):
-- /ac/viz/drive/debug  ac_msgs/DriveDebug, every controller frame, best effort. The fields are the driver's own
-  per-frame log (the frame log's log__<key>, same values) of the controller: the executed driver, or the first shadow
-  that is an MPC when the executed one is not. An install without the message: the debug topic is off (one warning),
-  the rest runs.
-- /ac/viz/drive/plan   visualization_msgs/Marker LINE_STRIP: the MPC's predicted path, one point per node (N + 1),
-  every plan_every (3: 20 Hz) frames (a plan costs ~0.4 ms, the debug message ~0.2 ms); a DELETE while no plan of
-  this frame drives (launch, trim, tail, stop).
-- /ac/viz/drive/ref    visualization_msgs/Marker LINE_STRIP: the path the controller follows (at most REF_POINTS
-  points), latched; sent again when the driver's path changed (perception refits) by more than REF_MOVE_M.
-The publishing runs in the drive loop's thread after the command is out, while the next frame is in flight (no
-thread: a second Python thread would contend for the GIL with the solver call); its wall time is the next message's
-pub_ms and stats() (per episode, with AcRosEnv's "send" section that contains it). The automatic garbage collector
-is off while the loop drives (lowprio.LoopGC): the messages are built once and filled in place, so a frame leaves
-next to nothing for the young collection (stats(): young_objs_per_frame).
+    viz.frame()                    # after each command is out, after the shadows, before the young collection
+    viz.stats(env); viz.close()
+Topics: /ac/viz/drive/debug (ac_msgs/DriveDebug, every frame), /ac/viz/drive/plan (the MPC's predicted path, every
+plan_every frames), /ac/viz/drive/ref (the followed path, latched). Publishing runs in the loop's thread (GIL).
 """
 from __future__ import annotations
 
@@ -184,11 +168,9 @@ class DriveViz:
         self._ref()
 
     def stats(self, env=None) -> dict | None:
-        """Wall time of the publishing per frame this episode (ms): mean, p50 / p99 / max (all frames, the frames
-        with a plan, the debug-only frames), the slowest frame (max_at); the objects a frame left to the young
-        collection (young_objs_per_frame: mean, max); with env (AcRosEnv): its "send" section, the whole after_send
-        slot that contains the publishing (shadows + this + the young collection), p50 / p99 / max ms, and this
-        publishing's share of it; sent counts."""
+        """Wall time of the publishing per frame this episode (ms): mean, p50 / p99 / max (all, plan, debug-only
+        frames), the slowest frame, the objects a frame left to the young collection; with env (AcRosEnv) its "send"
+        section (the whole after_send slot) and this publishing's share of it; sent counts."""
         if not self.ms:
             return None
         send = {}

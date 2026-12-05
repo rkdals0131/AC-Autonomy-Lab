@@ -1,23 +1,11 @@
-"""PolicyDriver: an ONNX policy of contract `ac-drive-policy` (docs/09_policy_contract.md) as a laplab driver.
+"""PolicyDriver: an ONNX policy of contract `ac-drive-policy` as a laplab driver.
 
     drv = PolicyDriver("bridge/recordings/models/policy/x.onnx", path, vehicle, course=course)
     drv.reset(); cmd = drv.act(seen)            # seen: the ESTIMATOR output (bench: est=<the model's spec>)
-
-Bench candidate (bench.make_factory 'module:attr'; the model path from the candidate's model= field, or else
-from the environment):
     --cand name=pol,driver=policy.driver:make,est=st,events=skidpad,model=bridge/recordings/models/policy/x.onnx
-    set LAPLAB_POLICY_ONNX=bridge/recordings/models/policy/x.onnx      (instead of model=)
-`est=` must be the model's obs_source spec (contract.estimator_spec_of(drv.meta)); make() checks it when
-LAPLAB_POLICY_EST is set too (the bench does not tell the factory its estimator).
 
-The model's metadata is checked against contract.py at load: any mismatch rejects the model (ContractError).
-v2 models carry act_steer_rate: propose() moves the steering at most that x dt from the last EXECUTED steering
-(contract.slew_steer); v1 models run unlimited. A deployment states what it runs with expect_version= /
-expect_steer_rate= (or the vehicle profile: profile=) - bench candidates through $LAPLAB_POLICY_CONTRACT,
-$LAPLAB_POLICY_STEER_RATE or $LAPLAB_POLICY_PROFILE - and a model that differs is refused, as for obs_source.
-onnxruntime runs on the CPU with one thread by default (gpu=True puts CUDA first; not worth it for a small MLP).
-Shadow use: propose(seen) -> (Command, action, obs) without side effects on the action history, then
-executed(cmd) with the command that was actually sent.
+The model's metadata is checked against contract.py at load (ContractError on any mismatch, also against
+expect_version / expect_steer_rate). Shadow use: propose(seen) without side effects, then executed(cmd).
 """
 from __future__ import annotations
 
@@ -35,11 +23,9 @@ ENV_PROFILE = "LAPLAB_POLICY_PROFILE"            # or the car's vehicle profile 
 
 
 def profile_steer_rate(profile) -> float:
-    """The v2 slew limit of a vehicle profile (path or dict): the fastest the actuator can steer anywhere, i.e.
-    the largest actuator.steer_rate(profile, v, ay=0) over v = 0..40 m/s (normalized steer / s, 3 significant
-    digits); 0 when the profile does not limit the steering rate. The policy never asks for more than the actuator
-    can deliver; the load-dependent derating stays the plant's. Training (dagger / train --steer-profile) and
-    deployment use this same function."""
+    """The v2 slew limit of a vehicle profile (path or dict): the largest actuator.steer_rate(profile, v, ay=0)
+    over v = 0..40 m/s (normalized steer / s, 3 significant digits); 0 when the profile does not limit the steering
+    rate. Training (dagger / train --steer-profile) and deployment use this same function."""
     import math
 
     import actuator as A
@@ -64,7 +50,7 @@ def make_session(model_path, gpu: bool = False, threads: int = 1):
 
 class PolicyDriver:
     # drive.py shadow (and estimator.EstimatedDriver.commit_executed): the command that was really sent replaces
-    # the policy's own in the action history (docs/09 section 8)
+    # the policy's own in the action history
     external_commit = True
     def __init__(self, model_path, path, vehicle, course=None, event: str | None = None, corridor="auto",
                  estimator=None, gpu: bool = False, threads: int = 1, stop_brake: float = 0.6,

@@ -1,26 +1,10 @@
-"""Generate the "ACL Proving Ground" Assetto Corsa track: a flat asphalt pad with an acceleration lane,
-a skidpad, a procedural cone course and a large open area for vehicle-dynamics identification.
+"""Generate the "ACL Proving Ground" Assetto Corsa track: a flat asphalt pad with an acceleration lane, a skidpad, a
+procedural cone course and an open area for vehicle-dynamics identification (outputs under tools/trackgen/build/ and
+the git-ignored tracks/; nothing tracked by git).
 
-  pixi run python tools/trackgen/generate.py                      # build into tools/trackgen/build/
-  pixi run python tools/trackgen/generate.py --seed 11            # another endurance layout
-  pixi run python tools/trackgen/generate.py --install            # also copy into <AC>/content/tracks
+  pixi run python tools/trackgen/generate.py [--seed 11] [--install]   # --install also copies into <AC>/content/tracks
   pixi run python tools/trackgen/validate.py tools/trackgen/build/acl_proving_ground
-
-Outputs (all generated, nothing tracked by git):
-  tools/trackgen/build/acl_proving_ground/   complete AC track folder (kn5 models, models_<layout>.ini,
-                                             <layout>/data/*.ini, <layout>/map.png, ui/<layout>/*)
-  tools/trackgen/build/lab_json/             lab track JSONs, also written to tracks/ (git-ignored)
-                                             as acl_proving_ground-<layout>.json
-
-Layouts: accel, skidpad, endurance, all (the three events side by side plus a 250 x 320 m open area),
-open (the bare 480 x 320 m pad). With --import-endurance <cone2track json> an extra local-only layout
-'endurance_import' is built from that course (placed in the open area; its outputs stay in the
-git-ignored build folder, tracks/ and the game folder).
-
-Physics: the pad is one mesh named 1ACLPAD (surface key ACLPAD, FRICTION 1.05: the wheel surfaceGrip
-the lab's fitted car models recorded on the road surface of its reference skidpad track, see
-bridge/recordings/models/*.json meta.fit_info.surface_grip_values), surrounded by a 60 m grass apron
-(1ACLTURF, FRICTION 0.70, the value recorded off the road). Cones and painted lines are visual only.
+Layouts: accel, skidpad, endurance, all, open; --import-endurance <json> adds a local-only 'endurance_import'.
 """
 from __future__ import annotations
 
@@ -118,12 +102,9 @@ def layout_events(layout: str, events: dict[str, L.Event]) -> list[L.Event]:
             "endurance_import": [events.get("endurance_import")]}[layout]
 
 
-# AC_TIME_0 of the multi-event layouts ('all', 'open'): on the grass apron beyond the pad's south-east corner,
-# where no event, open-area maneuver or spawn drives (a car would have to be >= 10 m off the pad on both axes).
-# AC crashed (fail-fast in msvcr120, CSP on the stack) the first time a car crossed the old line (the
-# endurance start line) 7 h 41 min into a session; at 57 min the same crossing was fine. With the gate parked
-# here AC never completes a lap on these layouts; the lab times everything from GT, so nothing is lost.
-# Left end first (to the left of a car heading north). Stays inside the minimap (pad + 20 m margin).
+# AC_TIME_0 of the multi-event layouts ('all', 'open'): parked on the grass apron beyond the pad's south-east corner,
+# where no car drives (the lab times from GT). Left end first; inside the minimap (pad + 20 m margin).
+# EXT(AC): AC crashed (fail-fast in msvcr120, CSP on the stack) when a car crossed the timing line hours into a session.
 PARKED_GATE = (np.array([250.0, -170.0]), np.array([256.0, -170.0]))
 
 

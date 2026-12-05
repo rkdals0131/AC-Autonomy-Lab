@@ -4,14 +4,8 @@
   pixi run python apps/laplab/mpc/evaluate.py scen --dyn-model bridge/recordings/models/ucm_2016_dyn_v0.json \
       --track FSK-2026-Skidpad --scoring ksae --transitions clothoid \
       --params bridge/recordings/laptune/dyn_robust1/best.json --driver mpc --est st --scenarios nominal
-  pixi run python apps/laplab/mpc/evaluate.py scen --dyn-model ..._v1.json --track acl_proving_ground-all \
-      --event circuit --params bridge/recordings/laptune/map_circuit2/trials.jsonl:t00008 --scenarios check
 
-A scenario run mirrors robust.run_scenario (robust.SCENARIOS perturbation of the DynEnv model, shifted start);
-the driver stack is built here: 'mpc' (mpc.driver.MpcDriver), 'trim' or 'path', optionally behind a
-StateEstimator that knows the NOMINAL model (as bench.py does). Each row adds the peak front slip angle of the
-scored part (true per-wheel values, mean of the two fronts), and for the MPC its timing / fallback summary.
-Workers (<= 3) run at below-normal priority; the solver is built once in the parent.
+A scenario run mirrors robust.run_scenario; the driver ('mpc', 'trim' or 'path') may sit behind a StateEstimator.
 """
 from __future__ import annotations
 
@@ -131,9 +125,8 @@ def _parse_set(s: str) -> dict:
 
 
 def cmd_fit(args) -> int:
-    """Fits (and caches, as the driver would: run it before a game slot so the driver does not fit on its first
-    frame) the single-track model of each DynEnv model JSON and prints the fit quality. 'driver': the models the
-    driver will use (mpc.driver.DEFAULT_MODEL or LAPLAB_MPC_MODEL, + LAPLAB_MPC_LIMIT_MODELS)."""
+    """Fits and caches the single-track model of each DynEnv model JSON ('driver': the driver's models) and prints
+    the fit quality."""
     from dynenv import default_params as dyn_defaults, load_params
     from mpc.driver import _default_model_paths, fitted
     models = []

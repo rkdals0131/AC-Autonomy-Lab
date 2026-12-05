@@ -1,12 +1,10 @@
-"""Smoke test of the learning / optimal-control part of the pixi env.
+"""Check of the learning / optimal-control part of the pixi env (generated files go to a temp directory).
 
     pixi run check-env                 # torch CUDA + ONNX + acados
     pixi run check-env --skip-acados
 
-torch: CUDA available, a GPU matmul, a tiny MLP exported to ONNX and run with
-onnxruntime (CUDA and CPU providers). acados: a kinematic-bicycle OCP rendered by
-acados_template (t_renderer), compiled with CMake/Ninja/MSVC and solved with
-SQP + HPIPM. All generated files go to a temp directory, never into the repo.
+torch: CUDA, a GPU matmul, a tiny MLP exported to ONNX and run with onnxruntime (CUDA and CPU). acados: a
+kinematic-bicycle OCP rendered by acados_template, compiled with CMake/Ninja/MSVC and solved with SQP + HPIPM.
 """
 import argparse
 import os

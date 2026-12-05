@@ -18,19 +18,9 @@ class EpisodeConfig:
 
 def run_episode(env, driver: PathDriver, timer, start_pose: tuple[float, float, float],
                 cfg: EpisodeConfig | None = None, recorder=None) -> dict:
-    """Runs one episode and returns a JSON-able result. Raises Interrupted (nothing to score).
-
-    timer: update(obs) each frame, .done, .result() -> dict (with 'cost'), .lateral(obs) -> offset for logs.
-    The timer always gets the true frame from env.step; when the env has observe(obs) (noise.NoisyEnv), the
-    driver gets that estimate instead.
-
-    recorder (optional, e.g. frames.FrameRecorder): every frame where a command is computed,
-        recorder.on_frame(t, obs_true, obs_seen, cmd, shadows, driver_log)
-    with shadows = driver.shadow_cmds ({name: Command or None}; drive.ShadowedDriver) or {}, driver_log =
-    driver.log (dict or None), recorded after env.step(cmd) has sent the command (also when it raises), so
-    whatever the recorder reads (drive.ShadowedDriver's shadows) does not delay the command. Optional hooks:
-    on_episode_start(start_pose), on_phase('stop') when the scored part ends (the stop frames are recorded too),
-    on_episode_end(result), on_episode_abort(reason) on Interrupted."""
+    """Runs one episode, returns a JSON-able result; raises Interrupted. The timer sees the true frame, the driver
+    env.observe(obs) when the env has it. recorder (frames.FrameRecorder): on_frame(t, obs_true, obs_seen, cmd,
+    shadows, driver_log) after env.step, optional on_episode_start / on_phase / on_episode_end / on_episode_abort."""
     cfg = cfg or EpisodeConfig()
     if recorder is not None:
         try:
@@ -84,10 +74,9 @@ def _run(env, driver, timer, start_pose, cfg: EpisodeConfig, recorder) -> dict:
                               "sa_f", "sa_r", "sr_f", "sr_r"]
         out["traj"] = traj
 
-    # Stop (keep steering along the path), then give control back. The score is already decided:
-    # an interruption here is reported with the result instead of discarding it.
-    # stop_m / stop_s: distance and time from the end of the scored part to a standstill (rules: stop inside a
-    # zone after the finish line); stop_d_max: largest lateral offset from the path while braking.
+    # Stop along the path, then release; the score is decided, so an interruption here keeps the result.
+    # stop_m / stop_s: distance and time from the end of the scored part to standstill; stop_d_max: largest lateral
+    # offset while braking.
     try:
         driver.stop_mode = True
         if recorder is not None and hasattr(recorder, "on_phase"):

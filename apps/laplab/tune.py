@@ -1,27 +1,11 @@
 """Automatic lap-time tuning: CMA-ES over the driver's parameters, one episode per candidate.
 
-  # offline dry run (no game): kinematic stand-in
-  pixi run tune-dry -- --track FSK-2026-Skidpad --generations 10
-  pixi run tune-dry -- --track FSK-2026-Endurance --generations 10
-  # in the game (relay running, Practice on the track, no other driver armed); the track comes from the game
-  pixi run tune -- --hours 8
-  # drive the best parameters found so far, e.g. to watch them
+  pixi run tune-dry -- --track FSK-2026-Skidpad --generations 10        # offline kinematic stand-in
+  pixi run tune -- --hours 8                                            # in the game (takes the game lock)
   pixi run tune -- --replay bridge/recordings/laptune/<session>/best.json --repeats 3
-  pixi run tune -- --replay <best.json> --repeats 10 --set launch_hold_s=1.5       # with overrides
 
-Courses: closed tracks (timed lap(s) from a standing start) and the FS skidpad (mean of the two timed laps).
-Noise-robust tuning in the fitted model (--env dyn --robust --robust-set mix): the cost of a candidate is the mean
-(or CVaR) over bench.py conditions that mix model perturbations with sensing noise, the seeds fixed per condition
-so that every candidate sees the same noise; --estimator st puts estimator.py between the observation and the
-driver (in every mode).
-
-Circuits: --driver trim drives trim.TrimDriver (default: path); --friction-circle sets the speed profile (auto: on
-for trim). In the game (--env ros) the tuner takes the game lock (gamelock.py) and refuses to start while another
-live process holds it.
-
-Output: bridge/recordings/laptune/<session>/ with trials.jsonl (every evaluation), traj/<trial>.json,
-cma_state.json (resume), best.json and REPORT.md. Rerunning with the same --session resumes.
-A human takeover stops the tuner (exit code 2); run the same command again to continue.
+--env dyn --robust: the cost is the mean (or CVaR) over bench.py conditions. Output under
+bridge/recordings/laptune/<session>/ (rerun resumes); a human takeover stops the tuner (exit code 2).
 """
 from __future__ import annotations
 

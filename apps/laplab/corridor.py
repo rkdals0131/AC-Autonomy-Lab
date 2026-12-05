@@ -3,10 +3,8 @@
     cor = course.corridor(path)          # Corridor(s, left, right)
     left, right = cor.at(s)              # interpolated at arc length s of the path
 
-s: the path's own arc length at its points (path.s); left / right: signed lateral offsets in metres from the
-path (+ = left of the driving direction), normally left > 0 > right. The edges are the cone lines (cone
-centres), so a consumer subtracts the car's half width, the cone radius and its own margin. Closed paths
-(circuits) wrap around at `length`.
+left / right: signed lateral offsets (m, + left), normally left > 0 > right, at the cone centres: a consumer
+subtracts its half width, the cone radius and its margin. Closed paths wrap around at `length`.
 """
 from __future__ import annotations
 

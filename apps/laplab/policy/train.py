@@ -1,20 +1,11 @@
-"""Behaviour cloning of a driving teacher (contract ac-drive-policy, docs/09 and docs/11_imitation.md).
+"""Behaviour cloning of a driving teacher (contract ac-drive-policy).
 
   pixi run python apps/laplab/policy/train.py --data skid_bc0 --name skid_bc0_mlp
   pixi run python apps/laplab/policy/train.py --data skid_bc0 skid_dg1 skid_dg2 --name skid_dg2_mlp   # DAgger aggregate
 
-Small MLP (PolicyMLP, default 2 x 256, ELU, tanh output) on the normalized observation; normalization from
-Dataset.stats() of the training data (inside the exported graph). Loss: mean squared action error with a weight on
-steering (steer_w). Validation: 10 % of the episodes (by episode, never frames of a training episode).
-Labels: act_teacher (the teacher's command, executed or in shadow).
-Output: bridge/recordings/models/policy/<name>.onnx (+ <name>.train.json), ONNX parity checked (<= 1e-5).
-Device: CUDA when available and no live process holds the game lock; otherwise the CPU with 2 threads.
-
-Stabilizers (docs/11 section 8): --recency r weights the frames of the k-th newest dataset by r^k (1: uniform);
---ensemble n trains n nets (seeds seed..seed+n-1) and exports their mean action as one graph; --checkpoints
-10,20,30 keeps copies at those epochs (dagger.py picks one on the validation set).
-Research inputs: --extra slip,slipf,... appends policy/features.py groups from the dataset extras and exports an
-experimental 'ac-drive-policy-x' ONNX (not a v1 policy).
+MLP on the normalized observation (normalization inside the exported graph), labels act_teacher, validation on 10 %
+of the episodes. Output: bridge/recordings/models/policy/<name>.onnx (+ .train.json), ONNX parity checked.
+--recency, --ensemble, --checkpoints stabilize; --extra appends policy/features.py groups (experimental ONNX).
 """
 from __future__ import annotations
 

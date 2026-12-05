@@ -1,13 +1,9 @@
-"""Map-stage handling of cone-on-ray ghosts (docs/17 section 9.2): a LiDAR cone detector puts a second, spurious
-cluster on the sensor ray of a real cone, mostly about +1 m behind it (mixed pixels / beam divergence), at a new
-place each frame. In a map those land next to the real cones and pull the ring / lane fits.
+"""Map-stage handling of cone-on-ray ghosts: a LiDAR cone detector puts a second, spurious cluster on the sensor ray
+of a real cone, mostly about 1 m behind it, at a new place each frame; in a map those pull the ring / lane fits.
 
-Two filters, both GT-free and usable live:
-- `shadow_filter` (one scan): of two detections on (nearly) the same sensor ray, between `dr_min` and `dr_max`
-  apart, the farther one is dropped. Two real cones that close on one ray mostly occlude each other anyway.
-- `GhostAwareMapper` (ConeMapper): every hit records whether, at that moment, the detection lay in the ray shadow
-  of a nearer, better established map cone (or of a nearer detection of the same scan). A map cone whose hits are
-  mostly shadowed is reported as a ghost and left out of `cones()`; `ghosts()` lists them.
+- `shadow_filter` (one scan): of two detections on nearly the same ray, dr_min..dr_max apart, the farther is dropped.
+- `GhostAwareMapper` (ConeMapper): a map cone whose hits mostly lay in the ray shadow of a nearer, established cone
+  is a ghost: left out of `cones()`, listed by `ghosts()`.
 """
 from __future__ import annotations
 

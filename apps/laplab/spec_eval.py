@@ -1,23 +1,11 @@
-"""How far is a spec-built DynEnv model from the game (and from identified models)? Sensitivity of the model to the
-spec's uncertain items, and which spec blocks explain the gap (block substitution from an identified model).
+"""How far is a spec-built DynEnv model from the game and from identified models? Sensitivity to the spec's
+uncertain items (--sens) and which spec blocks explain the gap (--subst, block substitution).
 
   pixi run python apps/laplab/spec_eval.py --spec <spec.json> --ref bridge/recordings/models/<identified>.json
       [--ref ...] [--limit-session sysid_map1] [--holdout <npz> ...] [--sens] [--subst] [--workers 2]
-      [-o bridge/recordings/vehicle_spec/eval_<name>.json]
 
-Metrics per model (the same for the spec model, its variants and the identified references):
-  limit_ay   the identification session's circle ramps driven in DynEnv (dynfit.limit_table_game / model_limit_table,
-             gapeval's definition), error vs the game's median per radius (m/s^2)
-  holdout    open-loop rollouts with the recorded commands on held-out game data (dynfit.validate_rollouts): position
-             error after 2 s, median per episode kind (m)
-  accel_s    75 m from standstill in DynEnv with a fixed slip-limiting launch control (model-to-model only; the
-             game's accel runs use a tuned launch staging)
-Sensitivity (--sens): every DR leaf of the spec set to its range ends, one at a time; rank by the change of the
-limit-ay error and the 2 s rollout error. Substitution (--subst): each block of the spec model replaced by the first
-reference model's block; the share of the gap it closes.
-
-Data policy: with a proxy spec from game files the output holds game-derived numbers -> keep it under
-bridge/recordings/ (git-ignored); report relative errors only.
+Metrics: limit_ay (circle ramps vs the game), holdout (2 s rollout error), accel_s (75 m, model-to-model only).
+Output from a game-derived proxy spec stays under bridge/recordings/ (gitignored).
 """
 from __future__ import annotations
 

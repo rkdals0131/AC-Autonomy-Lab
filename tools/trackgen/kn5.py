@@ -1,28 +1,19 @@
 """Minimal writer for the Assetto Corsa .kn5 model container (static track geometry only).
 
-Written from the community-documented layout of the format (as used by open-source kn5 readers and
-exporters); no game or mod file was decoded to build it. All values are little-endian:
-
-    header      : b"sc6969", int32 version (5; version 6 adds one extra int32)
-    textures    : int32 count, then per texture: int32 active(1), str name, int32 size, bytes[size]
-    materials   : int32 count, then per material:
-                  str name, str shader, u8 blend mode, u8 alpha tested, int32 depth mode,
-                  int32 property count, per property: str name, f32 A, f32[2] B, f32[3] C, f32[4] D,
-                  int32 texture-mapping count, per mapping: str slot name, int32 slot, str texture name
-    nodes       : one root node, children follow their parent depth-first:
-                  int32 class (1 = dummy, 2 = static mesh), str name, int32 child count, u8 active,
-                  class 1: f32[16] local matrix (row-major, DirectX row-vector convention:
-                           rows 0..2 = local X/Y/Z axes in parent space, row 3 = translation)
-                  class 2: u8 cast shadows, u8 visible, u8 transparent,
-                           int32 vertex count, per vertex f32[3] pos, f32[3] normal, f32[2] uv, f32[3] tangent,
-                           int32 index count, u16 indices, int32 material id, int32 layer,
-                           f32 lod in, f32 lod out, f32[3] bounding-sphere centre, f32 radius, u8 renderable
-    str         : int32 byte length + UTF-8 bytes (no terminator)
-
-Coordinates are AC world coordinates (X east, Y up, Z south; see docs/01). Triangles are written so that
-cross(p1 - p0, p2 - p0) points along the vertex normals (counter-clockwise seen from the front side); the
-generator can flip this with --winding cw if a test in the game shows the opposite convention.
+Coordinates are AC world coordinates (X east, Y up, Z south). Triangles are written so that cross(p1 - p0, p2 - p0)
+points along the vertex normals (counter-clockwise seen from the front); --winding cw flips this.
 """
+# EXT(AC): .kn5 layout from community documentation (no game or mod file decoded); little-endian, str = int32 byte
+# length + UTF-8 bytes. header: b"sc6969", int32 version (5; version 6 adds one extra int32).
+# textures: int32 count; per texture: int32 active(1), str name, int32 size, bytes[size].
+# materials: int32 count; per material: str name, str shader, u8 blend mode, u8 alpha tested, int32 depth mode,
+#   int32 property count (str name, f32 A, f32[2] B, f32[3] C, f32[4] D), int32 mapping count (str slot name,
+#   int32 slot, str texture name).
+# nodes: one root, children depth-first after their parent: int32 class (1 dummy, 2 static mesh), str name,
+#   int32 child count, u8 active; class 1: f32[16] local matrix (row-major, DirectX row-vector: rows 0..2 = local
+#   X/Y/Z axes in parent space, row 3 = translation); class 2: u8 cast shadows, u8 visible, u8 transparent, int32
+#   vertex count, per vertex f32[3] pos, f32[3] normal, f32[2] uv, f32[3] tangent, int32 index count, u16 indices,
+#   int32 material id, int32 layer, f32 lod in, f32 lod out, f32[3] bounding-sphere centre, f32 radius, u8 renderable.
 from __future__ import annotations
 
 import struct

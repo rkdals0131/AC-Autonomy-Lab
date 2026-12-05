@@ -1,18 +1,7 @@
 """Course from a live cone topic (perception_node.py, or any ac_msgs/ConeArray in base_link at the capture stamp)
 instead of GT + noise: the same ConeMapper / CourseEstimator / OnlineRefit as bench.py's perception conditions.
-
-  ConeFeed       scans (stamp, xy base_link, labels) + a pose history -> mapper.add at the pose of each scan's
-                 stamp (interpolated; a scan newer than the newest pose waits for it)
-  RosConeFeed    ConeFeed on an rclpy node: subscribes the cone topic and an odometry topic (default the GT one;
-                 drive.py --odom /ac/estimation/odom: the localization.py estimate, no privileged input)
-  FeedEnv        env wrapper: after every reset / step the feed is pumped (so the map grows during the run and
-                 OnlineRefit refits on it)
-  look()         the static protocol in the game: stand (brake) at the start for look_s of sim time, mapping
-  PerceptionSetup.course()  the estimated course and the OnlineRefit wrapper for drive.py --perception
-
-Offline (`replay`): a perception_bench-style run (ConePipeline on the bag's C_FRONT frames, or a saved run_*.npz)
-through ConeFeed with the bag's GT poses: static map at the start, then the whole run with refits; course errors
-against GT. Same classes as the game path, no ROS.
+ConeFeed maps scans at the pose of their stamp, RosConeFeed subscribes the cone and odometry topics, FeedEnv pumps
+the feed every step, look() is the static protocol, PerceptionSetup.course() builds drive.py --perception's course.
 
   pixi run python apps/laplab/perception_live.py replay --bag <bag> [--run <run_*.npz>] [--mapper ghost]
 """
@@ -273,12 +262,9 @@ def _sub_drivers(d) -> list[str]:
 
 
 class PreparedPath:
-    """A path swap computed off the control thread.
-    PreparedPath(d) (control thread, between two act calls): shallow copies of the driver and of its sub-drivers,
-    and a snapshot of their attributes. prepare(path, course) (worker): the copy's set_path (for a PathDriver: the
-    speed profile). apply() (control thread): only the attributes the copy's set_path replaced go onto the live
-    driver; the projection hint (a path index the driver moves every step) is re-mapped then to the same arc
-    length on the new path."""
+    """A path swap computed off the control thread: PreparedPath(d) copies the driver and its sub-drivers (control
+    thread), prepare(path, course) runs the copy's set_path (worker), apply() moves the replaced attributes onto the
+    live driver and re-maps its projection hint to the same arc length on the new path (control thread)."""
 
     def __init__(self, d):
         import copy as _copy
@@ -320,9 +306,8 @@ class PreparedPath:
             for kk, v in vars(c).items():
                 if kk not in snap or v is not snap[kk]:
                     setattr(sub, kk, v)
-            # a sub-driver's projection hint (its state, shared with the copy) by arc length as well: the old path's
-            # index put its search window metres off on the new path (the stop phase braked early, then crept on
-            # past the skidpad's stop line; G1, docs/10 13.12)
+            # a sub-driver's projection hint (shared with the copy) is re-mapped by arc length too: a path index
+            # would put its search window metres off on the new path
             st = getattr(sub, "state", None)
             new_track = getattr(sub, "track", None)
             if (st is not None and getattr(st, "hint", None) is not None and new_track is not old_track
@@ -335,11 +320,9 @@ class PreparedPath:
 
 
 class LiveRefit(P.OnlineRefit):
-    """OnlineRefit for a live loop. With background=True a refit (map snapshot -> course fit -> change limit ->
-    path -> the driver's set_path on a copy) runs on a worker thread and the loop swaps the result in at the start
-    of the next act() (PreparedPath.apply), so the commands do not pause. max_step_m: limit_course_change per
-    refit. keeper (LeaseKeeper): only for refits that run in the loop (background=False or a driver with neither
-    set_path nor _profile)."""
+    """OnlineRefit for a live loop. With background=True a refit (map snapshot -> course fit -> change limit -> path
+    -> set_path on a copy) runs on a worker and the loop swaps it in at the next act() (PreparedPath.apply).
+    max_step_m: limit_course_change per refit. keeper (LeaseKeeper): only for refits that run in the loop."""
 
     def __init__(self, *a, keeper=None, background: bool = True, max_step_m: float = 0.0, **kw):
         super().__init__(*a, **kw)
@@ -506,7 +489,7 @@ class CourseClient:
 
 class RosCourseClient(CourseClient):
     """CourseClient on an rclpy node: ac_msgs/CourseCommand out, ac_msgs/CourseEstimate in (perception_course
-    payload_to_msg / msg_to_payload); transport json: the old std_msgs/String JSON topics (one release)."""
+    payload_to_msg / msg_to_payload); transport json: std_msgs/String JSON topics."""
 
     def __init__(self, node, course_topic: str = "/ac/perception/course", cmd_topic: str = "/ac/perception/course_cmd",
                  transport: str = "auto"):
@@ -612,9 +595,9 @@ class RemoteRefit(LiveRefit):
         if self.t_first is None:
             self.t_first = o.t
         p = self.client.newer(self.seq)
-        # hold_s: the payloads that came while the drivers were built wait until the launch is under way (the swap
-        # work shares the GIL with the controller; the newest payload is taken). Also in the stop phase: a skidpad's
-        # exit-lane end (the stop line) enters the map only as the car drives towards it (G1, docs/10 13.12)
+        # hold_s: payloads that came while the drivers were built wait until the launch is under way (the swap work
+        # shares the GIL with the controller; the newest payload wins). The stop phase takes refits too: the exit
+        # lane's end enters the map only as the car drives towards it.
         if p is not None and self.job is None and o.t - self.t_first >= self.hold_s:
             self.seq = p["seq"]
             self._launch_payload(p)
@@ -710,7 +693,7 @@ class PerceptionSetup:
         keeper: LeaseKeeper of the live env (refits keep the command lease alive)."""
         est = P.CourseEstimator(gt_course, vehicle)
         # standing still a real cone is seen in nearly every scan: the static fit takes only the cones seen in at
-        # least static_frac of them (the stray low-hit clusters pulled the ring fit by 4-13 cm in the game)
+        # least static_frac of them
         mh = max(int(getattr(feed.mapper, "min_hits", 3)), math.ceil(self.static_frac * feed.scans))
         xy, labs, _ = feed.mapper.cones(min_hits=mh)
         course, diag = est.build(xy, labs, pose0, **P.map_cov_kw(feed.mapper, mh))

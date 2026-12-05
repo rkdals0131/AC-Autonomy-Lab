@@ -1,35 +1,15 @@
 """End-to-end command latency in the game: DriveCommand publish -> in-game pickup -> first measurable response.
 
-  # in the game (relay running, Practice on a map with an open area, e.g. ACL Proving Ground `all`)
-  pixi run python apps/laplab/latency.py --session lat1 --repeats 20
-  pixi run python apps/laplab/latency.py --session lat1 --only steer --repeats 40
-  pixi run python apps/laplab/latency.py --session lat1 --analyse       # re-analyse the saved frames and marks
+  pixi run python apps/laplab/latency.py --session lat1 --repeats 20 [--only steer] [--analyse]
 
-Commands go through the normal path (ROS /ac/drive/command -> ac_relay -> control MMF -> CSP Lua
-ac.overrideCarControls), published right after a ground-truth frame arrives, as AcRosEnv.step() does. Besides the
-relay's ROS topics the tool reads the in-game state MMF (Local\\AC_Autonomy_State) read-only, every ~0.2 ms, which
-gives per frame the Lua-side write time, the last command sequence the game consumed and the physics values
-(car.steer/gas/brake, rpm, wheel speeds and angles, accelerations). Nothing is written to the MMF.
-
-Trials (each after a teleport into the open area, standing start, gear 1):
-- steer:  standing, brake held; steering steps 0 -> +a -> 0 -> -a ... (each step one sample).
-- launch: standing, brake released; throttle step 0 -> thr.
-- moving: accelerate to v, hold speed, steering step on and off, throttle-off step, brake step.
-
-Per step and signal: frames from the trigger frame (the frame whose arrival triggered the command) to the first frame
-that shows the change, and milliseconds from publish. "delay_frames" in DynEnv/estimator convention = response
-frame - trigger frame - 1 (a command computed on obs k with delay d first shows in obs k + 1 + d).
-
-Clock note: the Lua side's QueryPerformanceCounter-based qpc_ns runs at the right rate but with a different origin
-than the host QPC (perf_counter_ns); the offset is estimated as the minimum of (read time - qpc_ns) over all frames
-(biased late by the reader's poll interval, < 0.3 ms).
-
-The game's frame rate is not locked (sim time advances by the graphics frame time; 60 Hz and ~160 Hz were both seen
-in one session), so every step is classed by the frame rate at its trigger frame and summarized per class.
-
-Output: bridge/recordings/latency/<session>/{steps.jsonl, frames.npz, marks.jsonl, summary.json}. Exit code 2 on a human
-takeover, 3 when the relay is not ready.
+Commands take the normal path (ROS -> ac_relay -> control MMF -> CSP Lua); the in-game state MMF is read (read-only)
+every ~0.2 ms. delay_frames in DynEnv convention = response frame - trigger frame - 1. Output under
+bridge/recordings/latency/<session>/; exit 2 on a human takeover, 3 when the relay is not ready.
 """
+# EXT(AC): the game's frame rate is not locked (sim time follows the graphics frame time; 60 and ~160 Hz seen in one
+# session), so every step is classed by the frame rate at its trigger frame
+# EXT(CSP): the Lua side's QPC-based qpc_ns has another origin than the host perf_counter_ns; the offset is the
+# minimum of (read time - qpc_ns), biased late by the poll interval
 from __future__ import annotations
 
 import argparse
@@ -404,9 +384,7 @@ def analyse(rec: Recorder) -> tuple[list[dict], dict]:
                                 "ms_write": round((t_write[j] - mk.t_pub_ns) * 1e-6, 2),
                                 "ms_rx": round((rx - mk.t_pub_ns) * 1e-6, 2) if rx else None}
         steps.append(row)
-    # timing over every frame seen
-    # timing over every frame seen, per frame-rate class (the game's frame rate is not locked: sim time advances
-    # by the graphics frame time, and the frame rate has been seen to jump between 60 and ~160 Hz)
+    # timing over every frame seen, per frame-rate class
     dw = np.diff(t_write) * 1e-6
     dsim = np.diff(F["psim_us"]) * 1e-3
     contiguous = np.diff(fidx) == 1

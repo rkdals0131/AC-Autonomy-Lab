@@ -1,10 +1,7 @@
 """Pad and event geometry for the ACL Proving Ground, in the lab's ENU frame (x east, y north, metres).
 
-All events run north (+y), so every spawn dummy has the symmetric rotation diag(-1, 1, -1) (see meshes.py).
-
-Pad (480 x 320 m asphalt) arrangement used by every layout (the single-event layouts keep the same
-positions, so one event's lab JSON is also valid on the 'all' layout):
-
+All events run north (+y): every spawn dummy has the symmetric rotation diag(-1, 1, -1) (meshes.py). Every layout
+keeps the same positions on the 480 x 320 m pad, so one event's lab JSON is also valid on the 'all' layout:
     x: -240 ........ -200 ............. -30 . -10 ................................ 240
        | accel lane | skidpad (south) /    |   open area 250 x 320 m (sysid)      |
        | (x = -220) | endurance (north)    |                                      |
@@ -113,15 +110,10 @@ def skidpad_event(crossing=SKIDPAD_CROSSING, centre_dist=SKID_CENTRE_DIST, inner
                   outer_d=SKID_OUTER_D, n_inner=16, n_outer=13, outer_arc_deg=130.0, inner_gap_deg=30.0,
                   lane_w=SKID_LANE_W,
                   lane_cones=(9.5, 12.5, 15.5, 18.5, 21.5), start_dist=15.0, finish_dist=15.0) -> Event:
-    """FS skidpad: two pairs of concentric circles, centres `centre_dist` apart on an east-west line through
-    the crossing; the car enters from the south, drives the right (east) circle clockwise twice, then the
-    left circle counter-clockwise twice and leaves to the north.
-
-    Cone centres sit on the circles: 16 per inner circle (one of them, on the crossing side, is the big orange
-    timing cone), 13 per outer circle spread over +-`outer_arc_deg` around the side away from the crossing
-    (the rest of the outer circle is open for the other lane and the entry/exit lanes), small orange cones
-    along the entry/exit lanes. Colours follow the driving side: right circle inner yellow / outer blue,
-    left circle inner blue / outer yellow."""
+    """FS skidpad: two pairs of concentric circles, centres `centre_dist` apart on an east-west line through the
+    crossing, entry from the south. 16 cones per inner circle (one big orange timing cone on the crossing side), 13 per
+    outer circle over +-`outer_arc_deg` away from the crossing, small orange cones along the entry/exit lanes; right
+    circle inner yellow / outer blue, left circle inner blue / outer yellow."""
     X = np.asarray(crossing, dtype=float)
     east = np.array([1.0, 0.0])
     fwd = np.array([0.0, 1.0])
@@ -135,11 +127,9 @@ def skidpad_event(crossing=SKIDPAD_CROSSING, centre_dist=SKID_CENTRE_DIST, inner
             p = c + r * np.array([math.cos(a), math.sin(a)])
             cones.append(Cone(float(p[0]), float(p[1]), colour, side, "skidpad"))
 
-    # Inner circle: the big orange timing cone on the crossing side, the other 15 spread evenly over the
-    # rest of the circle leaving `inner_gap_deg` either side of it (21.4 deg apart instead of 22.5). With an
-    # even 22.5 deg pattern the cones next to the timing cone fall inside the other circle's outer-ring
-    # distance window of SkidpadGeometry.from_json and bias its centre fit by ~0.12 m; with the gap the
-    # fit recovers the rulebook geometry exactly.
+    # Inner circle: the timing cone on the crossing side, the other 15 spread leaving `inner_gap_deg` either side of
+    # it; an even 22.5 deg pattern puts its neighbours in the other circle's outer-ring window of
+    # SkidpadGeometry.from_json and biases the centre fit.
     g = math.radians(inner_gap_deg)
     inner = np.linspace(g, 2 * math.pi - g, n_inner - 1)
     ring(cR, r_in, [math.pi], "orange_large", "orange_large")      # right circle: crossing side is west

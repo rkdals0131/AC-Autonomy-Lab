@@ -1,30 +1,11 @@
-"""The driving policy's inputs and outputs in one place: contract `ac-drive-policy`, docs/09_policy_contract.md.
-Change that document first, then this file, and bump CONTRACT_VERSION on ANY change of the observation, the
-action, the timing or the ONNX interface (a model with another version is rejected, never adapted).
-Loadable versions: SUPPORTED_VERSIONS (v1: 74 inputs, no steering slew limit; v2: v1 + the policy-side steering
-slew limit act_steer_rate from the vehicle profile, docs/09 section 11; v3: v2 + the measured (applied) steering and
-its rate as inputs 74-75, docs/09 section 12). A v1/v2 model gets the first 74 inputs (obs_size(version)). A
-deployment that states the version or the slew limit it runs (expect_version / expect_steer_rate) refuses a model
-that differs.
+"""The driving policy's inputs and outputs in one place: contract `ac-drive-policy`. Bump CONTRACT_VERSION on ANY
+change of the observation, the action, the timing or the ONNX interface; a model of another version is rejected.
 
     hist = ObsHistory(event="skidpad")
     seen = est.update(obs)                          # ALWAYS the estimator output (train = deploy)
-    x = build_obs(seen, path, corridor, hist)       # float32[OBS_SIZE] (v3), once per frame; version=2: [74]
-    cmd = action_to_command(policy(x), seen.gear, vehicle)
-    hist.push(command_to_action(executed_cmd))      # the EXECUTED command (shadow mode: the other driver's)
-    est.commit(executed_cmd)
-
-Observation (raw physical units; the model normalizes inside its graph with the mean/std in its metadata):
-  0-4   ego: vx, vy (m/s, body frame, as Obs), r (rad/s), ax, ay (m/s^2, body frame, from the history filter)
-  5-10  last 3 executed actions, newest first: steer_1, long_1, steer_2, long_2, steer_3, long_3
-  11-.. path preview at PREVIEW_M (m ahead of the car's projection on the path), per point:
-        e_y (m, path point in the car frame, + = left of the car), e_psi (rad, path heading - car yaw),
-        kappa (1/m, + = left), w_left, w_right (m, path to the left / right corridor edge, positive inside)
-  71-73 event one-hot (EVENTS)
-  74    v3: steer_meas, the applied steering in command units (Obs.steer_meas: the steering encoder; missing: the
-        last executed steer, counted in hist.meas_missing)
-  75    v3: steer_meas_rate (1/s), its frame difference (no low-pass)
-The car's reference point is the Obs pose (base_link: rear-axle ground point).
+    x = build_obs(seen, path, corridor, hist)       # float32[obs_size(version)], once per frame
+    cmd = action_to_command(policy(x), seen.gear, vehicle); hist.push(command_to_action(executed_cmd))
+Observation in raw units: ego (vx, vy, r, ax, ay), 3 executed actions, path preview, event one-hot, v3: steer_meas.
 """
 from __future__ import annotations
 

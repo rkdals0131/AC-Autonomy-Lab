@@ -1,33 +1,9 @@
 """Real-car sensor mode for dynfit (`dynfit.py --sensors realcar`).
 
-The default dynfit stages read per-wheel loads, slip angles, slip ratios and tyre forces straight from the game's
-telemetry. A real formula-student car has none of those. This module
-  1. emulates the sensors a real car has from a logged game run (`emulate`), with realistic noise and biases, and
-     removes every privileged channel (the arrays are set to NaN, so an accidental use fails loudly);
-  2. fits the model from those signals only (`fit`), with physically structured stages and rollout error.
-
-Signals in realcar mode (what a car with an IMU, a GNSS/INS, wheel-speed sensors, a steering encoder, inverters
-and brake pressure sensors measures):
-  measured   IMU ax, ay, yaw rate (white noise + a residual bias after the standstill calibration);
-             INS position, heading, vx, vy (vy: white noise + a slow AR(1) estimator error);
-             four wheel speeds; steering encoder (mean front road-wheel angle, ratio error + noise);
-             motor torque per axle (inverter estimate: gain error + noise); brake command;
-             corner weights on scales at standstill (mass, static axle loads).
-  inverter   motor torque per axle: emulated from the privileged model's torque maps (see emulate()), so the
-             realcar fit does not test the torque maps themselves.
-  design     data a team has from its own CAD / spec sheets, emulated here from a privileged reference model
-             with an error: wheel + motor rotating inertia, limited-slip coupling, front/rear brake torque ratio
-             (pressure sensors x caliper geometry). The realcar fit does not validate these.
-  not used   wheel loads, slip angles, slip ratios, tyre forces, suspension travel, the surface grip.
-
-Fit stages (realcar): statics from the scales; free-rolling wheel radius; steering map + compliance from the
-encoder; drive torque tables from the inverter torque; drag and rolling resistance from the longitudinal balance
-(IMU ax, inverter torque); total brake torque from braking decelerations (split by the design ratio); quasi-static
-loads from the textbook statics with a CG-height prior (no load sensor: load transfer and downforce are not
-observable from loads); tyres and the downforce per axle from axle forces reconstructed from the IMU (m ay, Iz r_dot)
-and the inverter torques, against kinematic slips from the INS + gyro + wheel speeds (load sensitivity <= 1); the drive-side friction scale by
-the speed error of launch rollouts; then Iz and the relaxation length by rollout error (lf stays at the scales), the tyres again with the new Iz;
-the limit-table calibration then adds the lateral speed grip (as in --structured).
+`emulate` turns a logged game run into what a real car measures (IMU, GNSS/INS, wheel speeds, steering encoder,
+inverter torque, brake command, corner weights on scales, design data with an error) with realistic noise and biases,
+and sets every privileged channel (wheel loads, slip angles and ratios, tyre forces) to NaN. `fit` identifies the
+model from those signals only, in physically structured stages and by rollout error.
 """
 from __future__ import annotations
 
@@ -128,10 +104,9 @@ def emulate(d: dict, ref: dict, draws: dict, noise: float = 1.0, seed: int = 0) 
     enc = 0.5 * (d["w_steering_angle_rad"][:, 0] + d["w_steering_angle_rad"][:, 1])
     enc = np.nan_to_num(enc) * draws["steer_scale"] + rng.normal(0.0, N["steer"], n)
     e["w_steering_angle_rad"] = np.c_[enc, enc, np.zeros(n), np.zeros(n)]
-    # inverter torque per axle. The game does not log its motor torque, and reconstructing it from the reported wheel
-    # forces (R F + J w_dot) fails below ~3 m/s, where the game's transient tyre model makes the reported forces lag
-    # (measured: 40-80 % of the launch torque). A real inverter reports the torque it makes; the closest stand-in is
-    # the privileged model's torque maps (fitted jointly with the wheel inertias, validated by launch rollouts).
+    # EXT(AC): the game does not log its motor torque, and its reported wheel forces (R F + J w_dot) lag below ~3 m/s
+    # (transient tyre model). The stand-in for a real inverter's torque is the privileged model's torque maps (fitted
+    # jointly with the wheel inertias, validated by launch rollouts).
     rm = DynModel(ref)
     tf, tr = rm.drive_torques(np.asarray(d["throttle"], float), np.asarray(d["vx"], float), d["gear"] >= 1)
     tq = np.c_[2.0 * tf, tr]
@@ -335,13 +310,9 @@ def fit_tyre_axle_rc(smp: dict, axle: int, fz_ref: float, shared_lat_shape: dict
                      speed_grip: bool | float = False, x0: dict | None = None,
                      downforce: bool = True, prior: dict | None = None, n_eff: float = 0.0,
                      prior_weight: float = 1.0) -> tuple[dict, dict]:
-    """One axle's tyre from axle-sum forces: longitudinal (wheel frame) and lateral (body frame).
-    downforce: also fits this axle's downforce (per-wheel load + k v^2): without load sensors the speed effect
-    shows only as more force at speed; as load it acts on both directions (braking, traction, cornering), which
-    separates it from a lateral-only grip term. The returned dict carries it as `_k_v2`.
-    prior: {q: (value, sigma)} with q in mu_y700 / mu_x700 (friction at 700 N), ls_y, ls_x, alpha_pk_deg, k_v2
-    (dynfit.load_spec_prior()['tyre'][axle]): residuals sqrt(prior_weight n_eff s2) (q - value) / sigma are added,
-    s2 = the mean squared data residual at x0 (the prior's weight is that of n_eff independent samples)."""
+    """One axle's tyre from axle-sum forces: longitudinal (wheel frame) and lateral (body frame). downforce: also fits
+    this axle's downforce as load (k v^2, returned as `_k_v2`). prior: {q: (value, sigma)} for mu_y700 / mu_x700 /
+    ls_y / ls_x / alpha_pk_deg / k_v2, added as residuals weighted like n_eff independent samples."""
     from scipy.optimize import least_squares
     from dynfit import SHAPE_Y, TYRE_HI, TYRE_KEYS, TYRE_LO, V2_HI, V2_LO, r2, tyre_from_vec, tyre_predict
     wh = slice(0, 2) if axle == 0 else slice(2, 4)
@@ -578,7 +549,7 @@ TYRE_IDENT_REL = {"mu_y700": 0.03, "mu_x700": 0.05, "alpha_pk_deg": 0.10}   # ve
 def _tyre_with_prior(smp, axle: int, unpen: dict, spec: dict, n_eff: float, pw: float, info: dict, it: int,
                      shared: dict | None = None):
     """Penalized axle tyre fit started at the unpenalized one; priors in conflict with the unpenalized value
-    (dynfit.prior_conflicts: V1's 3-sigma rule) are dropped and flagged."""
+    (dynfit.prior_conflicts: the 3-sigma rule) are dropped and flagged."""
     import dynfit as F
     name = "front" if axle == 0 else "rear"
     pr = dict(spec["tyre"][name])
