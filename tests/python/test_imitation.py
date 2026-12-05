@@ -199,11 +199,12 @@ class TestTraining(unittest.TestCase):
 
     @pytest.mark.slow
     def test_dagger_episode_in_dynenv(self):
-        """A random student drives (beta 0) on the synthetic skidpad, the trim teacher labels in shadow."""
+        """A student fitted to the synthetic labels (it pulls away from standstill) drives (beta 0) on the synthetic
+        skidpad, the trim teacher labels in shadow along the student's trajectory."""
         with tempfile.TemporaryDirectory() as d:
             root = synthetic_dataset(Path(d) / "ds", episodes=2, frames=30)
             ds = T.load_many([str(root)])
-            cfg = T.TrainConfig(hidden=(16,), epochs=1, device="cpu", threads=1, val_frac=0.0)
+            cfg = T.TrainConfig(hidden=(16,), epochs=100, lr=3e-3, device="cpu", threads=1, val_frac=0.0)
             net, mean, std, rep = T.train(ds, cfg, verbose=False)
             onnx, _ = T.export_policy(net, mean, std, "rnd", ds, rep, out_dir=Path(d) / "m", verbose=False)
             teacher = "name=t,driver=trim,transitions=clothoid"
@@ -223,6 +224,7 @@ class TestTraining(unittest.TestCase):
             self.assertFalse(np.allclose(got.act_teacher, got.act_exec))   # labels = teacher, not the student
             for k in ("af", "ar", "beta", "rerr", "af_f", "hist", "t_ie", "t_alpha_f", "t_thr", "true_af"):
                 self.assertIn(k, got.x)
+            self.assertGreater(float(got.obs[:, 0].max()), 3.0)
             self.assertFalse(np.all(got.x["t_alpha_f"] == 0.0))
             # validation mode: the student alone, nothing recorded
             v = K.run_job({**job, "student_only": True, "root": None})
