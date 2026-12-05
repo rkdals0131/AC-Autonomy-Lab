@@ -20,6 +20,9 @@ a start-button press before any mission (must do nothing), the skidpad mission, 
   0.3 s and only that until the disarm, standstill within 6 s, EMERGENCY latched after the RES is released.
 - heartbeat: the course node stopped while the car drives -> EMERGENCY (heartbeat:perception_course) within the
   heartbeat timeout + 0.5 s, the same braking.
+- estimated state: the mission with --localization cones (course node and driver on /ac/estimation/odom) against
+  the mission on the platform's state; every verdict check (stop in the area on the GT included), no cones and the
+  judge's KSAE time within EST_TIME_TOL of the GT-state run's, localization lateral RMS under EST_LAT_RMS_M.
 - load: the mission while LOAD_PROCS busy processes at normal priority compete for the CPU (other jobs on the car
   computer / the dev PC; U1's game run lost the lease in the stop phase: K1, docs/16 section 2.2). The same mission
   verdict (stopped in the area, FINISHED), no lease expiry on the platform, and every command within half the
@@ -55,6 +58,8 @@ def _missing() -> str:
 
 
 LOAD_PROCS = 4      # busy processes for the load scenario (the dev PC's usual batch-work budget)
+EST_TIME_TOL = 0.01
+EST_LAT_RMS_M = 0.15
 
 
 @contextlib.contextmanager
@@ -70,7 +75,8 @@ def _cpu_load(n: int):
             p.wait(timeout=10)
 
 
-def _run(test: unittest.TestCase, scenario: str, timeout_s: float = 420.0, record: str = "") -> tuple[dict, str, int]:
+def _run(test: unittest.TestCase, scenario: str, timeout_s: float = 420.0, record: str = "",
+         extra: tuple = ()) -> tuple[dict, str, int]:
     sys.path.insert(0, str(REPO / "apps" / "laplab"))
     import realcar_bringup
     test.assertNotIn(realcar_bringup.MOCK_DOMAIN, ("43", "52"), "the mock run joins neither the game's nor 52")
@@ -82,11 +88,12 @@ def _run(test: unittest.TestCase, scenario: str, timeout_s: float = 420.0, recor
                             "--mock", TRACK, "--vehicle", str(REPO / "docs" / "profiles" / "fs_spec_example.json"),
                             "--mission", "skidpad", "--scenario", scenario, "--episodes", "1",
                             "--record", record or f"test_realcar_bringup_{scenario}", "--out", tmp, "--report", str(report),
-                            "--timeout-s", str(timeout_s)],
+                            "--timeout-s", str(timeout_s), *extra],
                            cwd=str(REPO), env=env, capture_output=True, text=True, timeout=timeout_s + 300)
         test.assertTrue(report.exists(), r.stdout[-3000:] + r.stderr[-3000:])
         s = json.loads(report.read_text(encoding="utf-8"))
-    test.assertEqual((s["ros_domain_id"], s["node_domain_id"]), ("54", 54))   # seen from inside a node
+    dom = realcar_bringup.MOCK_DOMAIN
+    test.assertEqual((s["ros_domain_id"], s["node_domain_id"]), (dom, int(dom)))
     return s, r.stdout[-5000:], r.returncode
 
 
@@ -146,6 +153,24 @@ class TestRealcarBringup(unittest.TestCase):
         g = ep["cmd_gaps"]
         self.assertGreater(g["n"], 1000, g)                     # the whole mission was driven by commands
         self.assertLess(g["max_ms"], 0.5 * COMMAND_LEASE_S * 1e3, g)
+
+    def test_skidpad_mission_on_the_estimated_state(self):
+        runs = {}
+        for name, extra in (("gt", ()), ("est", ("--localization", "cones", "--seed", "1"))):
+            s, out, code = _run(self, "mission", record=f"test_realcar_bringup_{name}", extra=extra)
+            failed = [k for k, ok in s["verdict"]["checks"].items() if not ok]
+            self.assertEqual(failed, [], (name, out))
+            self.assertEqual(code, 0, out)
+            runs[name] = s
+        est = runs["est"]
+        self.assertEqual(est["localization"]["state_odom"], "/ac/estimation/odom")
+        self.assertEqual(est["graph"]["violations"], [])
+        loc = est["localization"]["err_vs_gt"]
+        self.assertGreater(loc["frames"], 1000, loc)
+        self.assertLess(loc["lat_rms_m"], EST_LAT_RMS_M, loc)
+        j_gt, j_est = runs["gt"]["judge"], est["judge"]
+        self.assertEqual(j_est["cones"], 0, j_est)
+        self.assertLess(j_est["timed_s"], (1.0 + EST_TIME_TOL) * j_gt["timed_s"], (j_est, j_gt))
 
     def test_emergency_while_driving_on_the_mock(self):
         for scenario, reason in (("res", "emergency_stop"), ("heartbeat", "heartbeat:perception_course")):

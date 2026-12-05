@@ -25,6 +25,8 @@ Processes (each with its own hidden console, stopped with Ctrl+C, all in a kill-
   perception_course.py               the map + course fit (CourseEstimate), --odom, --vehicle
   drive.py --platform realcar        MPC (+ the st estimator) on the course node's course; no teleport, no game lock;
                                      --as-gate: arms only in AS DRIVING, brakes + disarms when the AS leaves it
+  localization.py node               --localization <package>: the state estimate the course node and driver run on
+  judge.py (--mock only)             official time, cone hits and stop from the platform's GT
 Remaps (what the car may name differently): --odom, --cones, --lidar, --camera. The course topics are the stack's.
 --vehicle: a vehicle spec (laplab-vehicle-spec/1: built here into the DynEnv model the MPC distils, the estimator
 model and the MPC's actuator rate limits) or a sensor fragment (then --model is needed). Drive-by-wire, RES, DSB and
@@ -52,7 +54,9 @@ if str(SUP) not in sys.path:
 
 STACK_NODES = {"drive": ("laplab", "/"), "course": ("perception_course", "/"), "perception": ("perception_cones", "/"),
                "as": ("as_supervisor", "/")}
-MOCK_DOMAIN = "54"          # never the game's 43 (pixi.toml activation sets 43: this is set in-process)
+LOC_NODE = "localization"
+EST_ODOM = "/ac/estimation/odom"
+MOCK_DOMAIN = os.environ.get("LAPLAB_MOCK_DOMAIN", "54")
 GAME_DOMAIN = "43"
 # AS timeline bounds (the sim car_bridge's presses -> the AS node's state, seen on the topics)
 AS_RES_S = 0.3              # RES / stop button -> EMERGENCY
@@ -173,8 +177,9 @@ def place_car(track: str, event: str, timeout_s: float = 30.0) -> dict:
         node.destroy_node()
 
 
-def graph_check(seconds: float, names: list[str], platform: str = "realcar") -> dict:
-    """The stack nodes' topics / services (seen from a probe node) against the contract."""
+def graph_check(seconds: float, names: list[str], platform: str = "realcar", remaps: dict | None = None) -> dict:
+    """The stack nodes' topics / services (seen from a probe node) against the contract. remaps: {topic the stack
+    uses: the contract's name} (--odom / --cones: what the car may name differently)."""
     import rclpy
     import contract
     if not rclpy.ok():
@@ -191,9 +196,31 @@ def graph_check(seconds: float, names: list[str], platform: str = "realcar") -> 
         live = {n for n, _ in node.get_node_names_and_namespaces()}
         want = [STACK_NODES[k] for k in names if STACK_NODES[k][0] in live]
         g = contract.node_graph(node, want)
+        for ent in g.values():
+            for what in ("sub", "pub", "cli", "srv"):
+                if what in ent:
+                    ent[what] = [((remaps or {}).get(t, t), ty) for t, ty in ent[what]]
         return {"nodes": sorted(g), "missing": sorted(STACK_NODES[k][0] for k in names if STACK_NODES[k][0] not in live),
                 "violations": contract.check_graph(g, platform), "graph": g,
                 "contract_version": contract.CONTRACT_VERSION}
+    finally:
+        node.destroy_node()
+
+
+def wait_nodes(names: list[str], timeout_s: float, alive=lambda: True) -> list[str]:
+    """Wait until these ROS node names are in the graph (a starting node's imports take seconds under load); returns
+    the ones still missing."""
+    import rclpy
+    if not rclpy.ok():
+        rclpy.init()
+    node = rclpy.create_node("realcar_node_probe")
+    try:
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end and alive():
+            rclpy.spin_once(node, timeout_sec=0.1)
+            if set(names) <= {n for n, _ in node.get_node_names_and_namespaces()}:
+                return []
+        return sorted(set(names) - {n for n, _ in node.get_node_names_and_namespaces()})
     finally:
         node.destroy_node()
 
@@ -535,6 +562,22 @@ def _gt_stop_course(summary: dict):
     return course if course.stop_area[2] == "cones" else None
 
 
+def judge_result(d: Path) -> dict | None:
+    """The mock judge's logged run (judge.py --log-dir): official time, laps, cones, stop, and timed_s (the timed
+    laps + cone penalty, also for a run its stop check failed); None without one."""
+    runs = []
+    for f in sorted(d.glob("*.jsonl")) if d.exists() else []:
+        runs += [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines() if x.strip()]
+    if not runs:
+        return None
+    r = runs[-1]
+    out = {k: r.get(k) for k in ("event", "phase", "reason", "official_s", "laps", "cones", "penalty_s", "stop")}
+    timed = [x["t_s"] for x in r.get("laps") or [] if x.get("timed")]
+    need = 2 if r.get("event") == "skidpad" else 1
+    out["timed_s"] = round(sum(timed) + float(r.get("penalty_s") or 0.0), 4) if len(timed) == need else None
+    return out
+
+
 def verdict(summary: dict, record: str, n_episodes: int) -> dict:
     """Did the stack really drive? Every process stayed up until the drive was done and it exited 0; from the
     drive's frame log (bridge/recordings/frames/<record>) every episode finished (status ok, no cones), its feed
@@ -602,6 +645,12 @@ def verdict(summary: dict, record: str, n_episodes: int) -> dict:
             bool(e.get("stopped")) and bool((e.get("stop_area") or {}).get("in"))
             and (e.get("stop_area_gt") or {"in": True})["in"] for e in v["episodes"])
     c["mpc_drove"] = bool(res) and all(e.get("mpc_share", 0.0) >= MPC_SHARE_MIN for e in v["episodes"])
+    if summary.get("mock"):
+        j = summary.get("judge") or {}
+        v["judge"] = j or None
+        stop_guess = (j.get("stop") or {}).get("area_source") != "cones"
+        c["judge_clean"] = (j.get("timed_s") is not None and not j.get("cones")
+                            and (j.get("official_s") is not None or stop_guess))
     c["closed_loop"] = bool(res) and all(e.get("distance_m", 0) > 20.0 and e.get("v_max", 0) > 3.0
                                          for e in v["episodes"])
     v["pass"] = all(c.values())
@@ -617,6 +666,13 @@ def main(argv: list[str] | None = None) -> int:
                                                 "(skidpad:skidpad_std:ksae, accel:accel_std); required with --no-as")
     ap.add_argument("--no-as", action="store_true", help="contract v1: no AS node, the driver arms at standstill")
     ap.add_argument("--odom", default="/ac/ground_truth/ego/odom", help="pose input (INS or an estimated odom)")
+    ap.add_argument("--localization", default="", choices=["", "cones", "gnss", "dr"],
+                    help="start the localization node with this sensor package (localization.py node; its sensors "
+                         "emulated from --odom with realcar.NOISE) and run the course node and driver on its "
+                         f"{EST_ODOM}")
+    ap.add_argument("--loc-seed", type=int, default=-1, help="--localization: sensor noise seed (default --seed)")
+    ap.add_argument("--wheel-cal", default="", help="localization.py calibrate's JSON (the car's effective rolling "
+                                                    "radius): for the localization node and the driver's slip ratios")
     ap.add_argument("--cones", default="", help="a platform cone detector topic (e.g. /ac/sensing/cones); default: "
                                                 "run perception_node --source lidar -> /ac/perception/cones")
     ap.add_argument("--lidar", default="L_NOSE")
@@ -682,6 +738,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.game:
         os.environ.pop("AC_AUTONOMY_SHM_NAMESPACE", None)
     py = sys.executable
+    state_odom = EST_ODOM if a.localization else a.odom
+    summary_loc = {"package": a.localization or None, "state_odom": state_odom}
     cones = a.cones or "/ac/perception/cones"
     if sim and not a.cones:
         cones = "/ac/sensing/cones"          # the relay's virtual detector (mock_ac renders no images)
@@ -693,12 +751,12 @@ def main(argv: list[str] | None = None) -> int:
     summary = {"vehicle": a.vehicle, "mission": a.mission or None, "event": a.event or None, "odom": a.odom,
                "cones": cones, "mock": a.mock or None, "game": a.game or None, "scenario": a.scenario,
                "with_as": with_as, "ros_domain_id": env.get("ROS_DOMAIN_ID"), "files": files, "logs": str(log_dir),
-               "record": record}
+               "record": record, "localization": summary_loc}
     mon = car = lock = None
 
     def early_exit() -> str:
         return ", ".join(f"{k} exited {p.p.poll()}" for k, p in procs.items()
-                         if k != "drive" and k not in expected_exit and not p.running())
+                         if k not in ("drive", "judge") and k not in expected_exit and not p.running())
 
     try:
         summary["node_domain_id"] = joined_domain()
@@ -771,23 +829,39 @@ def main(argv: list[str] | None = None) -> int:
             summary["mission_id"], summary["event"] = m_id, event
         if sim:
             summary["placed"] = place_car(a.mock or a.game, event)
+        if a.mock:
+            jev = "skidpad" if bench_kind(event) == "skidpad" else "acceleration"
+            procs["judge"] = Proc("judge", [py, str(HERE / "judge.py"), "--event", jev, "--track", a.mock,
+                                            "--vehicle", files["vehicle"], "--driver", "stack", "--runs", "1",
+                                            "--log-dir", str(log_dir / "judge")], env, log_dir, job)
+        if a.localization:
+            la = [py, str(HERE / "localization.py"), "node", "--package", a.localization, "--est-model",
+                  files["model"], "--odom", a.odom, "--cones", cones, "--out", EST_ODOM,
+                  "--seed", str(a.loc_seed if a.loc_seed >= 0 else a.seed),
+                  "--summary", str(log_dir / "localization.json"), "--dump", str(log_dir / "localization.npz")]
+            la += ["--wheel-cal", a.wheel_cal] if a.wheel_cal else []
+            procs["localization"] = Proc("localization", la, env, log_dir, job,
+                                         priority=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
         if not a.cones and not sim:
             procs["perception"] = Proc("perception", [py, str(HERE / "perception_node.py"), "--source", "lidar",
                                                       "--lidar", a.lidar, "--camera", a.camera, "--topic", cones,
                                                       "--below-normal"], env, log_dir, job)
         course_log = log_dir / "course.jsonl"
         procs["course"] = Proc("course", [py, str(HERE / "perception_course.py"), "--event", event, "--cones", cones,
-                                          "--odom", a.odom, "--vehicle", files["vehicle"], "--below-normal",
+                                          "--odom", state_odom, "--vehicle", files["vehicle"], "--below-normal",
                                           "--log", str(course_log)], env, log_dir, job)
+        up = [STACK_NODES["course"][0]] + ([LOC_NODE] if a.localization else [])
+        summary["late_nodes"] = wait_nodes(up, 60.0, alive=lambda: not early_exit()) or None
         from spec_stack import SKID_TRANSITIONS
         cand = (f"name=mpc,driver=mpc.driver:make,est=st,model={files['model']},params={files['params']}"
                 + (f",transitions={SKID_TRANSITIONS}" if bench_kind(event) == "skidpad" else ""))
-        dargs = [py, str(HERE / "drive.py"), "--env", "ros", "--platform", "realcar", "--odom", a.odom, "--vehicle",
+        dargs = [py, str(HERE / "drive.py"), "--env", "ros", "--platform", "realcar", "--odom", state_odom, "--vehicle",
                  files["vehicle"], "--event", event, "--cand", cand, "--est-model", files["model"],
                  "--perception", f"ros:{cones},protocol=online,remote=1", "--episodes", str(a.episodes),
                  "--record", record, "--overwrite"] + (["--as-gate"] if with_as else [])
         for sh in a.shadow:
             dargs += ["--shadow", sh]
+        dargs += ["--wheel-cal", a.wheel_cal] if a.wheel_cal else []
         # the controller is the real-time process (the car computer's first task): above the batch work
         procs["drive"] = Proc("drive", dargs, env, log_dir, job, priority=subprocess.ABOVE_NORMAL_PRIORITY_CLASS)
         names = ["drive", "course"] + (["perception"] if "perception" in procs else []) + (["as"] if with_as else [])
@@ -796,7 +870,7 @@ def main(argv: list[str] | None = None) -> int:
         while procs["drive"].running() and time.monotonic() < end and not early_exit() and not mon.courses:
             mon.spin(0.5)
         if procs["drive"].running() and not early_exit():
-            summary["graph"] = graph_check(8.0, names)
+            summary["graph"] = graph_check(8.0, names, remaps={state_odom: "/ac/ground_truth/ego/odom"})
         while procs["drive"].running() and time.monotonic() < end and not early_exit():
             if car is not None:             # the operators: go once RTAD shows, then the scenario's event
                 now = time.monotonic()
@@ -828,7 +902,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:  # noqa: BLE001
         summary["error"] = f"{type(e).__name__}: {e}"
     finally:
-        for k in ("drive", "perception", "course", "as", "platform", "relay", "mock"):
+        if "judge" in procs:
+            end = time.monotonic() + 10.0
+            while procs["judge"].running() and time.monotonic() < end:
+                time.sleep(0.2)
+        for k in ("drive", "perception", "course", "localization", "judge", "as", "platform", "relay", "mock"):
             if k in procs:
                 summary.setdefault("exit", {})[k] = procs[k].stop()
         if mon is not None:
@@ -837,6 +915,9 @@ def main(argv: list[str] | None = None) -> int:
             lock.release()
         log = (log_dir / "drive.log").read_text(encoding="utf-8", errors="replace") if (log_dir / "drive.log").exists() else ""
         summary["drive_tail"] = log.strip().splitlines()[-6:]
+        summary["judge"] = judge_result(log_dir / "judge") if "judge" in procs else None
+        if (log_dir / "localization.json").exists():
+            summary_loc.update(json.loads((log_dir / "localization.json").read_text(encoding="utf-8")))
         ps = log_dir / "platform_stats.json"
         if ps.exists():
             summary["platform_stats"] = json.loads(ps.read_text(encoding="utf-8"))

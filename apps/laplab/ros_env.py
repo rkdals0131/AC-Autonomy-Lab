@@ -64,6 +64,21 @@ GT_ODOM = "/ac/ground_truth/ego/odom"
 SIM_OK, SIM_NOT_VERIFIED, SIM_PENDING = 1, 4, 0
 
 
+def _vy_sd(m) -> float | None:
+    """The odometry's vy sigma from its twist covariance (localization.py fills u / v; a GT odom leaves it 0)."""
+    var = float(m.twist.covariance[7])
+    return math.sqrt(var) if var > 0.0 and math.isfinite(var) else None
+
+
+def _pos_sd(m) -> float | None:
+    """The odometry's position sigma along its heading, from its pose covariance (None when it gives none)."""
+    c = m.pose.covariance
+    y = _yaw(m.pose.pose.orientation)
+    cy, sy = math.cos(y), math.sin(y)
+    var = cy * cy * float(c[0]) + 2.0 * cy * sy * float(c[1]) + sy * sy * float(c[7])
+    return math.sqrt(var) if var > 0.0 and math.isfinite(var) else None
+
+
 def _yaw(q) -> float:
     return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
@@ -232,7 +247,8 @@ class AcRosEnv:
         slip = self._measured_slip(m) if self.slip_source == "measured" else o.slip_ratio
         return Obs(t=o.t, x=m.pose.pose.position.x, y=m.pose.pose.position.y, yaw=_yaw(m.pose.pose.orientation),
                    vx=tw.linear.x, vy=tw.linear.y, yaw_rate=tw.angular.z, gear=o.gear, rpm=o.rpm, slip_ratio=slip,
-                   slip_angle_deg=None, wheel_load_n=None, stamp=_stamp(m.header), steer_meas=o.steer_meas)
+                   slip_angle_deg=None, wheel_load_n=None, stamp=_stamp(m.header), steer_meas=o.steer_meas,
+                   vy_sd=_vy_sd(m), pos_sd=_pos_sd(m))
 
     def _measured_slip(self, m: Odometry) -> tuple | None:
         """slipmeas.MeasuredSlip on the newest wheel speeds and odometry m (None without finite wheel speeds)."""
@@ -334,7 +350,7 @@ class AcRosEnv:
                                else _finite(w.slip_ratio) if w else None),
                    slip_angle_deg=_finite(w.slip_angle_deg) if w else None,
                    wheel_load_n=_finite(w.load_n) if w else None,
-                   steer_meas=self._steer_meas(vs))
+                   steer_meas=self._steer_meas(vs), vy_sd=_vy_sd(m), pos_sd=_pos_sd(m))
 
     def _steer_meas(self, vs) -> float | None:
         """Applied steering in command units (+ left): AC's steering angle (+ right, degrees) over the steer lock."""

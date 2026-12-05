@@ -111,8 +111,11 @@ class GhostAwareMapper(ConeMapper):
         hits = np.maximum(self.n + self.shadowed * (1 if self.frame_filter else 0), 1)
         return self.shadowed / hits > self.max_shadow_frac
 
+    def _mask(self, min_hits: int | None = None) -> np.ndarray:
+        return (self.n >= (self.min_hits if min_hits is None else min_hits)) & ~self._ghost()
+
     def cones(self, min_hits: int | None = None):
-        m = (self.n >= (self.min_hits if min_hits is None else min_hits)) & ~self._ghost()
+        m = self._mask(min_hits)
         if not m.any():
             return np.zeros((0, 2)), [], np.zeros(0, dtype=int)
         xy = self.sum[m] / self.n[m][:, None]

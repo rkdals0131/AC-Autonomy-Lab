@@ -487,7 +487,7 @@ def run_job(job: dict) -> dict:
         pose0 = proc.pose(*start, 0.0)             # the car's own estimate of where it stands
         xy, labs, _ = mapper.cones()
         try:
-            course, diag = est.build(xy, labs, pose0)
+            course, diag = est.build(xy, labs, pose0, **P.map_cov_kw(mapper))
             path = course.path(params)
         except (ValueError, np.linalg.LinAlgError) as e:
             return {**row, "status": "dnf", "reason": f"no_course: {e}", "cost": DNF_NO_COURSE, "cones": 0,

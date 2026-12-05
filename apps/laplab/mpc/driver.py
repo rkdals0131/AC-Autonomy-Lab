@@ -849,6 +849,7 @@ class MpcDriver:
         pr = self.path.project(X, Y, self.hint)
         self.hint = pr.index
         vy = o.vy - o.yaw_rate * (st.obs_ref - st.lr)
+        self.vy_sd = float(o.vy_sd) if o.vy_sd is not None and math.isfinite(o.vy_sd) else 0.0
         d_exec = st.steer_delta(self.last.steer)
         delta = d_exec
         band = float(self.params["mpc_exec_band"])
@@ -1065,7 +1066,8 @@ class MpcDriver:
                     "n": float(x0[IX["n"]]), "v_ref": float(stage[0, 5]), "vx": float(x0[IX["vx"]]),
                     "alpha_f0": self._alpha_f(x0), "alpha_r0": math.degrees(alpha_r), "delta0": float(x0[IX["delta"]]),
                     "dax": float(self.dist[0]), "day": float(self.dist[1]), "dr": float(self.dist[2]),
-                    "grip": float(self.grip), "mu_hat": float(self.post[0]), "mu_sd": math.sqrt(self.post[1])})
+                    "grip": float(self.grip), "mu_hat": float(self.post[0]), "mu_sd": math.sqrt(self.post[1]),
+                    "vy_sd": float(getattr(self, "vy_sd", 0.0))})
         why = ("hung" if status == STATUS_HUNG else "slide" if status == STATUS_SLIDE else "nan" if not ok_num else "status" if status not in (0, 2) else
                "time" if t_dec > self.params["mpc_budget_ms"] * iters else
                "slack" if slack_early > self.params["mpc_slack_max"] and not self.funnel_on else "")
@@ -1095,7 +1097,7 @@ class MpcDriver:
             return trim_cmd
         # recovery: no tail while the front is past its peak slip angle: the previous plan was linearized on the
         # tyre's falling side, and repeating it unwound the steering (docs/10 section 15.8)
-        front_slide = recover and math.radians(abs(self._alpha_f(x0))) > self.lim_info["apk_f"]
+        front_slide = recover and math.radians(abs(self._alpha_f(x0))) - self._slip_sd(x0) > self.lim_info["apk_f"]
         if self.mode == "mpc" and self.X is not None and self.tail < TAIL_FRAMES and not front_slide:
             self.tail += 1
             t = (self.tail + 1) * self.dt_meas
@@ -1129,6 +1131,13 @@ class MpcDriver:
         return self.SIM_HANG_S if self._sim_timing() else float(self.params["mpc_deadline_s"])
 
     FUNNEL_HEADROOM = 1.2                   # the measured excess x this at the first node (the slide may still grow)
+    FUNNEL_Z = 2.0
+
+    def _slip_sd(self, x0: np.ndarray) -> float:
+        """FUNNEL_Z x the slip angles' sigma (rad) from the state's vy sigma (Obs.vy_sd): sigma_alpha = sigma_vy / vx
+        on either axle. 0 for an exact state. The funnel and the front-slide / understeer tests use the slip angles
+        less this, so estimate noise within FUNNEL_Z sigma of a limit is not taken for a slide."""
+        return self.FUNNEL_Z * float(getattr(self, "vy_sd", 0.0)) / max(float(x0[IX["vx"]]), 1.0)
 
     def _funnel(self, x0: np.ndarray, stage: np.ndarray, log: dict) -> np.ndarray | None:
         """Recovery funnel (mpc_recover, docs/10 section 15): when the measured state is already beyond the slip or
@@ -1144,16 +1153,18 @@ class MpcDriver:
         P = dict(zip(P_NAMES, self.sol.params(stage)[0]))
         T = st_terms(x0, np.zeros(NU), P, float(stage[0, 0]), NP)
         lam2 = lim[0] * lim[0]
+        sa = self._slip_sd(x0)
+        af_s, ar_s = max(0.0, abs(float(T["alpha_f"])) - sa), max(0.0, abs(float(T["alpha_r"])) - sa)
         ex = np.array([max(0.0, max(float(T["ell_f"]), float(T["ell_r"])) - lam2),
-                       max(0.0, abs(float(T["alpha_f"])) - lim[1]), max(0.0, abs(float(T["alpha_r"])) - lim[2])])
+                       max(0.0, af_s - lim[1]), max(0.0, ar_s - lim[2])])
         # open only in a slide: a tyre past its peak slip angle or an axle outside its friction ellipse. Between the
         # planning limit (mpc_alpha_k x the peak) and the peak the car is still on the rising part of the curve:
         # normal driving at the limit, unchanged
         self.band_lo = None
         apk_f = float(self.lim_info["apk_f"])
         a0 = abs(float(T["alpha_f"]))
-        front = a0 > apk_f
-        slide = (front or abs(float(T["alpha_r"])) > self.lim_info["apk_r"]
+        front = af_s > apk_f
+        slide = (front or ar_s > self.lim_info["apk_r"]
                  or max(float(T["ell_f"]), float(T["ell_r"])) > 1.0)
         band = float(self.params["mpc_front_band"]) > 0.0
         if band or float(self.params["mpc_front_trim"]) > 0.0:
@@ -1163,8 +1174,8 @@ class MpcDriver:
             if front and not self.front_hold:
                 # a front-only slide: at its onset the rear is still under its peak (else the whole car slides: a
                 # sideslip step, an oversteer)
-                self.front_only = abs(float(T["alpha_r"])) <= float(self.lim_info["apk_r"])
-            self.front_hold = front or (self.front_hold and a0 > float(lim[1]))
+                self.front_only = ar_s <= float(self.lim_info["apk_r"])
+            self.front_hold = front or (self.front_hold and af_s > float(lim[1]))
         hold = band and self.front_hold and not front
         # an understeer: a front-only slide in a corner, the front's slip angle on the corner's side (not a
         # countersteer) and the car turning less than the path (yaw rate under vx kappa). A whole-car sideslip, on

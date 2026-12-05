@@ -355,7 +355,7 @@ class CourseServer:
             mh = max(int(getattr(self.feed.mapper, "min_hits", 3)), math.ceil(self.static_frac * self.feed.scans))
             xy, labs, _ = self.feed.mapper.cones(min_hits=mh)
             try:
-                course, diag = self.est.build(xy, labs, self.pose0)
+                course, diag = self.est.build(xy, labs, self.pose0, **P.map_cov_kw(self.feed.mapper, mh))
             except (ValueError, np.linalg.LinAlgError) as e:
                 self.stats["failures"] += 1
                 self.t0 = now - self.look_s + 0.5             # try again in 0.5 s with more scans
@@ -370,7 +370,7 @@ class CourseServer:
             return None
         self.n_cones = len(xy)
         try:
-            course, diag = self.est.build(xy, labs, self.pose0, refine=True)
+            course, diag = self.est.build(xy, labs, self.pose0, refine=True, **P.map_cov_kw(self.feed.mapper))
         except (ValueError, np.linalg.LinAlgError):
             self.stats["failures"] += 1
             return None

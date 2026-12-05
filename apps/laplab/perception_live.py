@@ -355,18 +355,18 @@ class LiveRefit(P.OnlineRefit):
         d = self.inner
         return self.background and (hasattr(d, "set_path") or hasattr(d, "_profile"))
 
-    def _fit(self, cones, labs):
-        course, _ = self.est.build(cones, labs, self.pose0, refine=True)
+    def _fit(self, cones, labs, cov=None):
+        course, _ = self.est.build(cones, labs, self.pose0, refine=True, **({"cov": cov} if cov is not None else {}))
         return limit_course_change(self.est, self.course, course, self.max_step)
 
-    def _launch(self, cones, labs) -> None:
+    def _launch(self, cones, labs, cov=None) -> None:
         prep = PreparedPath(self.inner)          # on the control thread, between two act calls
         self.pending = None
 
         def run():
             t0 = time.perf_counter()
             try:
-                course, lim = self._fit(cones, labs)
+                course, lim = self._fit(cones, labs, cov)
                 prep.prepare(course.path(self.params), course)
                 self.pending = (prep, course, lim)
             except (ValueError, np.linalg.LinAlgError):
@@ -402,17 +402,18 @@ class LiveRefit(P.OnlineRefit):
             if len(cones) != self.n_cones:
                 self.last_t = o.t
                 self.n_cones = len(cones)
+                cov = P.map_cov_kw(self.mapper, est=self.est).get("cov")
                 if self._can_bg():
-                    self._launch(cones, labs)
+                    self._launch(cones, labs, cov)
                 else:
-                    self._refit_sync(cones, labs)
+                    self._refit_sync(cones, labs, cov)
         return self.inner.act(o)
 
-    def _refit_sync(self, cones, labs) -> None:
+    def _refit_sync(self, cones, labs, cov=None) -> None:
         ctx = self.keeper() if self.keeper is not None else contextlib.nullcontext()
         with ctx:
             try:
-                course, lim = self._fit(cones, labs)
+                course, lim = self._fit(cones, labs, cov)
                 self._swap(course.path(self.params), course)
                 self.course = course
                 self.refits += 1
@@ -712,7 +713,7 @@ class PerceptionSetup:
         # least static_frac of them (the stray low-hit clusters pulled the ring fit by 4-13 cm in the game)
         mh = max(int(getattr(feed.mapper, "min_hits", 3)), math.ceil(self.static_frac * feed.scans))
         xy, labs, _ = feed.mapper.cones(min_hits=mh)
-        course, diag = est.build(xy, labs, pose0)
+        course, diag = est.build(xy, labs, pose0, **P.map_cov_kw(feed.mapper, mh))
         path = course.path(params)
         diag = {**diag, **est.errors(course, params), "map_cones": int(len(xy)), **self.describe()}
         wrap = None

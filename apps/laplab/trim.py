@@ -137,7 +137,7 @@ class TrimDriver(PathDriver):
         self.steer_prev = steer
 
         # ---- speed: profile + PI (base class), with the front-slip cut on the target
-        v_t, u_max = self.stop_speed(pr.s, v, wrap_pi(o.yaw - pr.heading)) if self.stop_mode else (
+        v_t, u_max = self.stop_speed(pr.s, v, wrap_pi(o.yaw - pr.heading), o.pos_sd) if self.stop_mode else (
             trk.interp(self.profile, pr.s + v * p["t_preview"]), 1.0)
         if not self.stop_mode and self.ilc is not None and "dv" in self.ilc:
             v_t = max(0.0, v_t + float(np.interp(pr.s + v * p["t_preview"], self.ilc["s"], self.ilc["dv"],

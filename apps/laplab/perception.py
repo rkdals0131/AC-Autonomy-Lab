@@ -180,9 +180,12 @@ class ConeMapper:
     """Nearest-neighbour association within `gate_m`, running mean per cone, label votes. A cone counts once it has
     `min_hits` detections (drops most random false positives)."""
 
+    COV_FLOOR_M = 0.02
+
     def __init__(self, gate_m: float = 0.6, min_hits: int = 3):
         self.gate, self.min_hits = gate_m, min_hits
         self.sum = np.zeros((0, 2))
+        self.sq = np.zeros((0, 2, 2))
         self.n = np.zeros(0, dtype=int)
         self.votes: list[dict[str, int]] = []
         self.frames = 0
@@ -205,17 +208,42 @@ class ConeMapper:
                     j = k
             if j < 0:
                 self.sum = np.vstack([self.sum, p[None, :]])
+                self.sq = np.concatenate([self.sq, np.outer(p, p)[None]])
                 self.n = np.append(self.n, 1)
                 self.votes.append({lab: 1})
                 used.add(len(self.n) - 1)
             else:
                 self.sum[j] += p
+                self.sq[j] += np.outer(p, p)
                 self.n[j] += 1
                 self.votes[j][lab] = self.votes[j].get(lab, 0) + 1
                 used.add(j)
 
+    def _mask(self, min_hits: int | None = None) -> np.ndarray:
+        return self.n >= (self.min_hits if min_hits is None else min_hits)
+
+    POOL_PRIOR_N = 5.0
+
+    def cone_cov(self, min_hits: int | None = None) -> np.ndarray:
+        """(k, 2, 2) covariance of each map cone's mean, in the order of cones(min_hits): S / n_i + COV_FLOOR_M^2,
+        S the cone's detection scatter with the scatter pooled over all cones as a prior worth POOL_PRIOR_N
+        detections, S = ((n_i - 1) S_i + k S_pool) / (n_i - 1 + k). A cone of a few hits (a track split off at the
+        association gate) then gets the pooled scatter, not its own gate-truncated one."""
+        n_all = self.n.astype(float)
+        mean_all = self.sum / np.maximum(n_all, 1.0)[:, None]
+        scat = self.sq - n_all[:, None, None] * mean_all[:, :, None] * mean_all[:, None, :]
+        dof = np.maximum(n_all - 1.0, 0.0)
+        if (dof > 0).any():
+            pool = scat[dof > 0].sum(axis=0) / float(dof.sum())
+        else:
+            pool = np.eye(2) * (0.5 * self.gate) ** 2
+        m = self._mask(min_hits)
+        k = self.POOL_PRIOR_N
+        S = (scat[m] + k * pool) / (dof[m] + k)[:, None, None]
+        return S / n_all[m][:, None, None] + np.eye(2) * self.COV_FLOOR_M ** 2
+
     def cones(self, min_hits: int | None = None) -> tuple[np.ndarray, list[str], np.ndarray]:
-        m = self.n >= (self.min_hits if min_hits is None else min_hits)
+        m = self._mask(min_hits)
         if not m.any():
             return np.zeros((0, 2)), [], np.zeros(0, dtype=int)
         xy = self.sum[m] / self.n[m][:, None]
@@ -258,13 +286,39 @@ def _template_search(cones: np.ndarray, pose: tuple[float, float, float], tpl: d
     return cR[k], cL[k], float(score[k])
 
 
+RING_OUTLIER_SIGMA = 3.0
+
+
+def ring_radii(d: np.ndarray, var: np.ndarray | None) -> tuple[np.ndarray, float]:
+    """Empirical-Bayes radii: each pulled toward the ring's inverse-variance mean by s^2 / (s^2 + var_i), s^2 the
+    ring's spread less the cones' noise, both from the cones within RING_OUTLIER_SIGMA (iterated). The ring's extreme
+    cone (the course bound) is then not its noisiest one. var None or 0: radii unchanged. Returns (radii, mean)."""
+    d = np.asarray(d, float)
+    if var is None or len(d) < 2 or not np.any(var > 0.0):
+        return d, float(d.mean()) if len(d) else float("nan")
+    var = np.maximum(np.asarray(var, float), 1e-8)
+    keep = np.ones(len(d), bool)
+    mu, s2 = float(np.median(d)), 0.0
+    for _ in range(5):
+        w = 1.0 / var[keep]
+        mu = float((w * d[keep]).sum() / w.sum())
+        nk = int(keep.sum())
+        spread = float((w * (d[keep] - mu) ** 2).sum() / w.sum()) * nk / max(nk - 1.0, 1.0)
+        s2 = max(0.0, spread - float(var[keep].mean()))
+        new = np.abs(d - mu) <= RING_OUTLIER_SIGMA * np.sqrt(s2 + var)
+        if new.sum() < 3 or (new == keep).all():
+            break
+        keep = new
+    return mu + (d - mu) * (s2 / (s2 + var)), mu
+
+
 def _ring_fit(cones: np.ndarray, cR: np.ndarray, cL: np.ndarray, tol: float, tpl: dict = FS_SKIDPAD,
-              iters: int = 20, k_sigma: float | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Both circles at once. Each cone belongs to the nearest of the four rings (inner/outer of either circle;
-    radii start at the template and follow the fit), cones more than `tol` (optionally also more than k_sigma
-    robust sigmas) off their ring are dropped; per circle, Gauss-Newton on the centre minimizes the spread of each ring's radii (as
-    SkidpadGeometry.from_json, which picks the rings with fixed windows instead). Returns (c_right, c_left,
-    inner radii, outer radii, outliers)."""
+              iters: int = 20, k_sigma: float | None = None, cov: np.ndarray | None = None
+              ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Both circles: each cone on the nearest of the four rings, cones `tol` (or k_sigma robust sigmas) off dropped;
+    per circle Gauss-Newton on the centre minimizes each ring's radius spread. cov (N, 2, 2, ConeMapper.cone_cov):
+    cones weighted by their radial sigma, radii through ring_radii; None: equal weights, raw radii.
+    Returns (c_right, c_left, inner radii, outer radii, outliers)."""
     C = [np.array(cR, float), np.array(cL, float)]
     radii = np.array([[tpl["r_in"], tpl["r_out"]], [tpl["r_in"], tpl["r_out"]]])
     keep = np.ones(len(cones), dtype=bool)
@@ -291,8 +345,14 @@ def _ring_fit(cones: np.ndarray, cR: np.ndarray, cL: np.ndarray, tol: float, tpl
                     if m.sum() < 3:
                         continue
                     u = (cones[m] - c) / dc[m][:, None]
-                    rows.append(-u)
-                    rr.append(dc[m] - dc[m].mean())
+                    if cov is None:
+                        rows.append(-u)
+                        rr.append(dc[m] - dc[m].mean())
+                    else:
+                        sr = np.sqrt(np.maximum(np.einsum("ki,kij,kj->k", u, cov[m], u), 1e-8))
+                        mu = float((dc[m] / sr ** 2).sum() / (1.0 / sr ** 2).sum())
+                        rows.append(-u / sr[:, None])
+                        rr.append((dc[m] - mu) / sr)
                 if not rows:
                     break
                 step = np.clip(np.linalg.lstsq(np.vstack(rows), -np.concatenate(rr), rcond=None)[0], -1.0, 1.0)
@@ -306,10 +366,16 @@ def _ring_fit(cones: np.ndarray, cR: np.ndarray, cL: np.ndarray, tol: float, tpl
                 if m.any():
                     radii[ci, ri] = dc[m].mean()
     d = np.stack([np.linalg.norm(cones - c, axis=1) for c in C])
-    idx = np.arange(len(cones))
-    inner = np.concatenate([d[k // 2, keep & (ring == k)] for k in (0, 2)])
-    outer = np.concatenate([d[k // 2, keep & (ring == k)] for k in (1, 3)])
-    del idx
+    rad = []
+    for k in range(4):
+        m = keep & (ring == k)
+        var = None
+        if cov is not None and m.any():
+            u = (cones[m] - C[k // 2]) / d[k // 2, m][:, None]
+            var = np.einsum("ki,kij,kj->k", u, cov[m], u)
+        rad.append(ring_radii(d[k // 2, m], var)[0])
+    inner = np.concatenate([rad[0], rad[2]])
+    outer = np.concatenate([rad[1], rad[3]])
     return C[0], C[1], inner, outer, int((~keep).sum())
 
 
@@ -377,11 +443,10 @@ def prior_check(cR: np.ndarray, cL: np.ndarray, pose: tuple[float, float, float]
 
 def fit_skidpad(cones: np.ndarray, labels: list[str], pose: tuple[float, float, float], layout: dict,
                 init: tuple[np.ndarray, np.ndarray] | None = None, ring_tol_m: float = 0.5,
-                track_id: str = "") -> tuple[SkidpadGeometry, dict]:
-    """Skidpad geometry from estimated cones. pose: the car's estimated pose when the map was started (the
-    template search looks ahead of it, within the layout prior); init: previous centres (online refits skip the
-    search). A first fit whose rings disagree with the prior falls back to the template placement ("prior" in
-    diag["gate"]); a refit that disagrees raises ValueError (OnlineRefit keeps the previous course)."""
+                track_id: str = "", cov: np.ndarray | None = None) -> tuple[SkidpadGeometry, dict]:
+    """Skidpad geometry from estimated cones. pose: the car's estimated pose at map start (search ahead of it);
+    init: previous centres (refits skip the search); cov: the cones' covariances (_ring_fit). A first fit off the
+    prior falls back to the template ("prior" in diag["gate"]); a refit off it raises ValueError."""
     if len(cones) < 6:
         raise ValueError(f"too few cones for a skidpad fit ({len(cones)})")
     has_prior = "start" in layout
@@ -396,7 +461,7 @@ def fit_skidpad(cones: np.ndarray, labels: list[str], pose: tuple[float, float, 
         (cR0, cL0), score = init, float("nan")
 
     def attempt(c1, c2):
-        a, b, i, o, k = _ring_fit(cones, c1, c2, ring_tol_m)
+        a, b, i, o, k = _ring_fit(cones, c1, c2, ring_tol_m, cov=cov)
         why = ("rings not found" if len(i) < 3 or len(o) < 3 else
                prior_check(a, b, pose, layout, float(i.max()), float(o.min())) if has_prior else "")
         return (a, b, i, o, k), why
@@ -501,6 +566,24 @@ def accel_layout(course: AccelCourse) -> dict:
 
 
 # ----------------------------------------------------------------------------------------------- course estimator
+def map_cov_kw(mapper, min_hits: int | None = None, est=None) -> dict:
+    """{"cov": the map cones' covariances} for CourseEstimator.build when the mapper keeps them (ConeMapper and
+    its subclasses) and the estimator's build takes them, else {} (any other mapper / estimator: its plain call)."""
+    f = getattr(mapper, "cone_cov", None)
+    if not callable(f) or (est is not None and not _takes_kw(getattr(est, "build", None), "cov")):
+        return {}
+    return {"cov": f(min_hits)}
+
+
+def _takes_kw(fn, name: str) -> bool:
+    import inspect
+    try:
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in ps or any(p.kind is p.VAR_KEYWORD for p in ps.values())
+
+
 def gt_cones(course) -> tuple[np.ndarray, list[str]]:
     if isinstance(course, SkidpadCourse):
         return course.geo.cones_xy, list(course.geo.cone_sides)
@@ -524,12 +607,14 @@ class CourseEstimator:
             raise ValueError(f"no perception support for {type(gt_course).__name__} yet")
         self.prev_centres = None
 
-    def build(self, cones: np.ndarray, labels: list[str], pose: tuple[float, float, float], refine: bool = False):
-        """(course, diag). refine: start from the previous fit (online refits)."""
+    def build(self, cones: np.ndarray, labels: list[str], pose: tuple[float, float, float], refine: bool = False,
+              cov: np.ndarray | None = None):
+        """(course, diag). refine: start from the previous fit (online refits). cov: ConeMapper.cone_cov."""
         g = self.gt
         if self.kind == "skidpad":
             geo, diag = fit_skidpad(cones, labels, pose, self.layout,
-                                    init=self.prev_centres if refine else None, track_id=g.track_id + "~est")
+                                    init=self.prev_centres if refine else None, track_id=g.track_id + "~est",
+                                    cov=cov if cov is not None and len(cov) == len(cones) else None)
             self.prev_centres = (geo.c_right, geo.c_left)
             course = SkidpadCourse(geo, self.vehicle, driver=g.driver, scoring=g.scoring, transitions=g.transitions,
                                    run_out_m=g.run_out_m)
@@ -648,7 +733,8 @@ class OnlineRefit:
             if len(cones) != self.n_cones:
                 self.n_cones = len(cones)
                 try:
-                    course, _ = self.est.build(cones, labs, self.pose0, refine=True)
+                    course, _ = self.est.build(cones, labs, self.pose0, refine=True,
+                                               **map_cov_kw(self.mapper, est=self.est))
                     self._swap(course.path(self.params), course)
                     self.course = course
                     self.refits += 1

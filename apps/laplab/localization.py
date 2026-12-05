@@ -425,7 +425,10 @@ class Localizer:
             kw = {"slip_angle_deg": None, "wheel_load_n": None}
         if slip == "measured":
             kw["slip_ratio"] = self.slip_ratios(f)
-        return replace(o, x=s["x"], y=s["y"], yaw=s["yaw"], vx=s["u"], vy=vy, yaw_rate=s["r"], stamp=f.t, **kw)
+        c, sn = math.cos(s["yaw"]), math.sin(s["yaw"])
+        var_lon = c * c * f.P[IX, IX] + 2.0 * c * sn * f.P[IX, IY] + sn * sn * f.P[IY, IY]
+        return replace(o, x=s["x"], y=s["y"], yaw=s["yaw"], vx=s["u"], vy=vy, yaw_rate=s["r"], stamp=f.t,
+                       vy_sd=math.sqrt(max(float(f.P[IV, IV]), 0.0)), pos_sd=math.sqrt(max(float(var_lon), 0.0)), **kw)
 
     def slip_ratios(self, f: _Frame | None = None) -> tuple:
         """Measured slip ratios of frame f (slipmeas.MeasuredSlip): the frame's wheel speeds and encoder angle, the
@@ -1082,6 +1085,9 @@ def node_main(a) -> int:
         if not jump and abs(vx) > 0.5:
             st["err"].add(Obs(t=t, x=s["x"], y=s["y"], yaw=s["yaw"], vx=s["u"], vy=out.twist.twist.linear.y,
                               yaw_rate=s["r"]), tru)
+        if a.dump:
+            st.setdefault("dump", []).append((t, s["x"], s["y"], s["yaw"], s["u"], out.twist.twist.linear.y, s["r"],
+                                               x, y, yaw, vx, tw.linear.y, tw.angular.z, math.sqrt(max(tcov[7], 0.0))))
         st["proc_ms"].append((time.perf_counter() - t1) * 1e3)
 
     def on_cones(m):
@@ -1153,8 +1159,13 @@ def node_main(a) -> int:
         print(json.dumps(summ), flush=True)
         if a.summary:
             Path(a.summary).write_text(json.dumps(summ, indent=1), encoding="utf-8")
+        if a.dump and st.get("dump"):
+            np.savez_compressed(a.dump, frames=np.array(st["dump"], float),
+                                cols=np.array(["t", "x", "y", "yaw", "vx", "vy", "r", "gx", "gy", "gyaw", "gvx", "gvy",
+                                               "gr", "vy_sd"]))
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
     return 0
 
 
@@ -1254,6 +1265,7 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--seed", type=int, default=0)
     n.add_argument("--seconds", type=float, default=0.0)
     n.add_argument("--summary", default="")
+    n.add_argument("--dump", default="", help="per-frame estimate, truth and vy sigma (npz) on exit (diagnostics)")
     n.add_argument("--idle-exit", type=float, default=0.0, help="exit when no GT odometry came for this many s "
                    "(after the first; 0 = never)")
     n.add_argument("--below-normal", action="store_true")
