@@ -434,6 +434,10 @@ class TestSolverGuard(unittest.TestCase):
 @pytest.mark.slow
 @unittest.skipUnless(acados_available(), "acados / acados_template not available")
 class TestOcpOval(unittest.TestCase):
+    # EXT(Windows): a scheduler or full-GC stall of the shared pytest process can outlast the drive's 0.1 s
+    # deadline; with this one only the mpc_hang_at call misses it
+    HOOK_DEADLINE_S = 1.0
+
     def test_build_and_drive_oval(self):
         from mpc.driver import MpcDriver, shared_solver
         from mpc.ocp import ensure_built
@@ -498,7 +502,7 @@ class TestOcpOval(unittest.TestCase):
         dyn = dyn_defaults()
         env = DynEnv(dyn)
         course = make_course("oval", env.vehicle, driver="trim")
-        p = {**default_params(), "mpc_hang_at": 3.0}
+        p = {**default_params(), "mpc_hang_at": 3.0, "mpc_deadline_s": self.HOOK_DEADLINE_S}
         path = course.path(p)
         st = fit_st(dyn, seconds=4.0, validate=False)
         drv = MpcDriver(path, env.vehicle, p, course=course, st=st, dyn=dyn, cfg=cfg)
@@ -518,7 +522,8 @@ class TestOcpOval(unittest.TestCase):
         dyn = dyn_defaults()
         env = DynEnv(dyn)
         course = make_course("oval", env.vehicle, driver="trim")
-        p = {**default_params(), "mpc_hang_at": 3.0, "mpc_hang_s": 0.1, "mpc_rearm_max": 0.0}
+        p = {**default_params(), "mpc_hang_at": 3.0, "mpc_hang_s": 0.1, "mpc_rearm_max": 0.0,
+             "mpc_deadline_s": self.HOOK_DEADLINE_S}
         path = course.path(p)
         st = fit_st(dyn, seconds=4.0, validate=False)
         drv = MpcDriver(path, env.vehicle, p, course=course, st=st, dyn=dyn, cfg=cfg)
